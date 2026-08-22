@@ -1,5 +1,6 @@
 package ai.passman.domain.user.lock
 
+import ai.passman.domain.base.CoroutineScopeFacade
 import ai.passman.domain.crypto.model.EncryptedData
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.crypto.repository.CryptoPreferences
@@ -16,13 +17,17 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -163,20 +168,126 @@ class IdleSessionLockTest {
         assertEquals(1, world.locks.size)
     }
 
+    /**
+     * A lock that nobody was listening for still has to reach the UI.
+     *
+     * The timer does not care what the screen is doing: on Android it can fire while the activity is
+     * being recreated, and on any platform before the navigation root has subscribed. With a
+     * replay-0 flow that event simply vanished, and the user came back to a Home screen whose
+     * session had been destroyed minutes earlier.
+     */
+    @Test
+    fun `a lock that fires before anyone is listening is delivered to the next collector`() = runTest {
+        val world = world(collectLocks = false)
+
+        world.start(this)
+        advanceTimeBy(TIMEOUT + 1.seconds)
+        runCurrent()
+        assertEquals(1, world.repository.logouts)
+
+        val late = mutableListOf<Unit>()
+        backgroundScope.launch { world.lockPersistence.events().toList(late) }
+        runCurrent()
+
+        assertEquals(1, late.size, "the navigation root subscribed late and must still be told")
+    }
+
+    /** ...but it must not throw the user out of the session they started afterwards. */
+    @Test
+    fun `a new session clears a lock the UI never consumed`() = runTest {
+        val world = world(collectLocks = false)
+
+        world.start(this)
+        advanceTimeBy(TIMEOUT + 1.seconds)
+        runCurrent()
+        world.userEvents.update(UserEvent.LoginChanged(loggedIn()))
+        runCurrent()
+
+        val late = mutableListOf<Unit>()
+        backgroundScope.launch { world.lockPersistence.events().toList(late) }
+        runCurrent()
+
+        assertTrue(late.isEmpty(), "the stale lock belongs to the session that ended, not this one")
+    }
+
+    /**
+     * A collector that dies takes the whole feature with it — no lock for the rest of the process,
+     * and nothing on screen to say so. The watch re-subscribes instead.
+     */
+    @Test
+    fun `the timer recovers when the user flow fails`() = runTest {
+        val world = world(failFirstCollection = true)
+
+        world.start(this)
+        // The first subscription throws immediately; the re-subscribe is behind a short delay.
+        advanceTimeBy(2.seconds)
+        runCurrent()
+        world.userEvents.update(UserEvent.LoginChanged(loggedIn()))
+        runCurrent()
+
+        advanceTimeBy(TIMEOUT + 1.seconds)
+        runCurrent()
+
+        assertEquals(1, world.repository.logouts, "a failed subscription must not end the feature")
+    }
+
+    /**
+     * Winding the clock back must not buy unlocked time. Reporting zero idle is not enough on its
+     * own — the stamp has to move too, or every later measurement reads zero as well and the vault
+     * stays open until the clock catches up.
+     */
+    @Test
+    fun `a backwards clock jump does not postpone the lock`() = runTest {
+        val world = world()
+
+        world.start(this)
+        advanceTimeBy(1.minutes)
+        runCurrent()
+        // A clock rolled back an hour, expressed the way the class would actually meet it: activity
+        // was stamped while the clock read an hour later than it does now.
+        world.clock.offsetMs = 1.hours.inWholeMilliseconds
+        world.activityClock.touch()
+        world.clock.offsetMs = 0
+
+        // The countdown restarts from the moment the jump is noticed, so the lock lands within two
+        // timeouts of the rollback — not the hour the future-dated stamp would otherwise have bought.
+        advanceTimeBy(TIMEOUT * 2 + 1.seconds)
+        runCurrent()
+
+        assertEquals(1, world.repository.logouts, "an hour in the future must not mean an hour unlocked")
+        assertTrue(
+            testScheduler.currentTime < 1.hours.inWholeMilliseconds,
+            "the lock has to happen long before the clock catches up with the stamp",
+        )
+    }
+
     // ---------------------------------------------------------------- fixture
 
-    private fun TestScope.world(initialUser: AppUser = loggedIn()): World {
+    private fun TestScope.world(
+        initialUser: AppUser = loggedIn(),
+        collectLocks: Boolean = true,
+        failFirstCollection: Boolean = false,
+    ): World {
         // One clock for the timer and the activity stamp, reading the scheduler's virtual time, so
         // `advanceTimeBy` moves the deadline and the idle measurement together.
         val scheduler = testScheduler
-        val clock = object : Clock {
-            override fun now(): Instant = Instant.fromEpochMilliseconds(scheduler.currentTime)
-        }
-        return World(clock, initialUser)
+        return World(TestClock { scheduler.currentTime }, initialUser, collectLocks, failFirstCollection)
+            .also { it.build(this) }
     }
 
-    private class World(clock: Clock, initialUser: AppUser) {
-        val userEvents = FakeUserEvents()
+    /** Virtual time, plus an offset so a test can express a clock that jumped. */
+    private class TestClock(private val currentTimeMs: () -> Long) : Clock {
+        var offsetMs: Long = 0
+        override fun now(): Instant = Instant.fromEpochMilliseconds(currentTimeMs() + offsetMs)
+    }
+
+    private class World(
+        val clock: TestClock,
+        initialUser: AppUser,
+        private val collectLocks: Boolean = true,
+        failFirstCollection: Boolean = false,
+    ) {
+        val userEvents = FakeUserEvents(failFirstCollection)
         val preferences = FakeUserPreferences(initialUser)
         val repository = RecordingUserRepository()
         val cryptoPreferences = RecordingCryptoPreferences()
@@ -184,33 +295,55 @@ class IdleSessionLockTest {
         val lockPersistence = InMemorySessionLockPersistence()
         val locks = mutableListOf<Unit>()
 
-        private val lock = IdleSessionLock(
-            getAppUser = GetAppUser(userPreferences = preferences, userEvents = userEvents),
-            logoutUser = LogoutUser(
-                userPreferences = preferences,
-                cryptoPreferences = cryptoPreferences,
-                userRepository = repository,
-                userEvents = userEvents,
-            ),
-            activityClock = activityClock,
-            sessionLockPersistence = lockPersistence,
-            timeout = TIMEOUT,
-        )
+        lateinit var lock: IdleSessionLock
+            private set
 
-        fun start(scope: TestScope) {
-            scope.backgroundScope.launch { lockPersistence.events().toList(locks) }
-            scope.backgroundScope.launch { lock.initialize() }
+        fun build(scope: TestScope) {
+            lock = IdleSessionLock(
+                getAppUser = GetAppUser(userPreferences = preferences, userEvents = userEvents),
+                logoutUser = LogoutUser(
+                    userPreferences = preferences,
+                    cryptoPreferences = cryptoPreferences,
+                    userRepository = repository,
+                    userEvents = userEvents,
+                ),
+                activityClock = activityClock,
+                sessionLockPersistence = lockPersistence,
+                scopeFacade = BackgroundScopeFacade(scope.backgroundScope),
+                timeout = TIMEOUT,
+            )
+        }
+
+        /**
+         * `initialize()` is *called*, not launched — the point is that it returns. It runs inside
+         * `InitializeApplication`'s joining `coroutineScope`, under `runBlocking` in Android's
+         * `Application.onCreate`, so a version of it that collected inline would hang the app on
+         * launch. If this ever regresses, `runTest` fails on its own deadline rather than passing.
+         */
+        suspend fun start(scope: TestScope) {
+            if (collectLocks) scope.backgroundScope.launch { lockPersistence.events().toList(locks) }
+            lock.initialize()
             scope.runCurrent()
         }
     }
 
-    private class FakeUserEvents : UserEventPersistence {
+    /** Hands the timer the test's own background scope, which `runTest` cancels at the end. */
+    private class BackgroundScopeFacade(override val globalScope: CoroutineScope) : CoroutineScopeFacade {
+        override var transferScope: CoroutineScope = globalScope
+    }
+
+    private class FakeUserEvents(private val failFirstCollection: Boolean = false) : UserEventPersistence {
         private val flow = MutableSharedFlow<UserEvent>(
             extraBufferCapacity = 64,
             onBufferOverflow = BufferOverflow.DROP_OLDEST,
         )
+        private var collections = 0
 
-        override fun events(): Flow<UserEvent> = flow
+        override fun events(): Flow<UserEvent> = flow {
+            collections++
+            if (failFirstCollection && collections == 1) error("the user flow died")
+            emitAll(this@FakeUserEvents.flow)
+        }
         override suspend fun update(event: UserEvent) {
             flow.emit(event)
         }

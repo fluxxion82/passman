@@ -14,18 +14,32 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 interface SessionLockPersistence {
     fun events(): Flow<Unit>
     suspend fun update()
+
+    /** Forget a lock the UI never consumed. Called when a new session starts. */
+    fun clearPending()
 }
 
 /**
- * Buffered and drop-oldest, so emitting can never suspend the timer.
+ * Replayed, buffered and drop-oldest.
  *
- * The bufferless `InMemoryForegroundEventPersistence` next door is the counter-example this avoids:
- * its `update` suspends until somebody is collecting, which is why its events are silently lost.
- * Two locks queued behind a slow collector are the same lock as far as the user is concerned, so
- * dropping the older one is right.
+ * **Replay, because a missed lock is worse than a late one.** The lock fires from a timer that does
+ * not care what the UI is doing: on Android it can land while the activity is being recreated, and
+ * on any platform before the navigation root has subscribed. With a replay-0 flow that event
+ * vanishes and the user comes back to a Home screen whose session was destroyed minutes ago — the
+ * vault is safe, but the app is lying about where they are. A replayed event navigates them the
+ * moment somebody is listening.
+ *
+ * [clearPending] is the other half: a replayed lock must not throw the user out of the *next*
+ * session, so starting one clears it.
+ *
+ * The bufferless `InMemoryForegroundEventPersistence` next door is the counter-example for the
+ * buffer: its `update` suspends until somebody is collecting, which is why its events are silently
+ * lost. Two locks queued behind a slow collector are the same lock as far as the user is concerned,
+ * so dropping the older one is right.
  */
 class InMemorySessionLockPersistence : SessionLockPersistence {
     private val events = MutableSharedFlow<Unit>(
+        replay = 1,
         extraBufferCapacity = 1,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
@@ -35,4 +49,6 @@ class InMemorySessionLockPersistence : SessionLockPersistence {
     override suspend fun update() {
         events.emit(Unit)
     }
+
+    override fun clearPending() = events.resetReplayCache()
 }

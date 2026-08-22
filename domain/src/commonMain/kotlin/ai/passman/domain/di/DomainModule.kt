@@ -351,6 +351,7 @@ val domainModule = module {
             logoutUser = get(),
             activityClock = get(),
             sessionLockPersistence = get(),
+            scopeFacade = get(),
         )
     } bind AppInitializer::class
 }

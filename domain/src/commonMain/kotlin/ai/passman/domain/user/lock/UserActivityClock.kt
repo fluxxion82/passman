@@ -31,12 +31,20 @@ class UserActivityClock(
     /**
      * Time since the last [touch], never negative.
      *
-     * A backwards clock jump (manual change, NTP correction) would otherwise read as negative idle
-     * time and push the deadline out by however far the clock moved — an attacker-friendly way to
-     * keep a vault open. Treating it as "no idle time yet" restarts the three minutes instead.
+     * A backwards clock jump (manual change, NTP correction) reads as negative idle time and would
+     * push the deadline out by however far the clock moved — set the clock back an hour and the
+     * vault stays open for an hour. **Reporting zero is not enough on its own:** the stamp would
+     * still be in the future, so every subsequent measurement would read zero too and the timer
+     * would idle until the clock caught up. The stamp is moved to now instead, which restarts the
+     * countdown from the moment the jump was noticed.
      */
     fun idleFor(): Duration {
-        val elapsed = clock.now().toEpochMilliseconds() - lastActivityMs
-        return if (elapsed <= 0) Duration.ZERO else elapsed.milliseconds
+        val now = clock.now().toEpochMilliseconds()
+        val elapsed = now - lastActivityMs
+        if (elapsed <= 0) {
+            lastActivityMs = now
+            return Duration.ZERO
+        }
+        return elapsed.milliseconds
     }
 }
