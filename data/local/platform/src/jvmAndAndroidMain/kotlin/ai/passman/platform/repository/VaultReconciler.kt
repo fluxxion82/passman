@@ -44,7 +44,13 @@ internal class VaultReconciler(
     suspend fun executeReconcileAction(reconcileAction: ReconcileAction): Outcome<Unit> {
         return when (reconcileAction) {
             ReconcileAction.Delete -> {
-                File(tmpDir).listFiles()?.forEach { it.delete() }
+                // Only the staged vault. This directory is also k2k's upload temp dir, and it
+                // requires its `.part` file to still be there when the transfer completes — wiping
+                // the directory made an unrelated push fail with a 400 the peer could not explain.
+                val user = userPreferences.getUser() as? AppUser.LoggedIn
+                File(tmpDir).listFiles()
+                    ?.filter { user != null && VaultStaging.isStagedVault(it.name, user.userName) }
+                    ?.forEach { it.delete() }
                 Outcome.Success(Unit)
             }
 
@@ -53,8 +59,19 @@ internal class VaultReconciler(
                 val user = userPreferences.getUser() as AppUser.LoggedIn
                 var failedCount = 0
 
-                tmpDirFile.listFiles()?.forEach { newDb ->
-                    if (VaultStaging.isStagedVault(newDb.name, user.userName) && passwordDatabaseStorage.exists(user.userName)) {
+                tmpDirFile.listFiles()?.forEach { staged ->
+                    if (VaultStaging.isStagedVault(staged.name, user.userName) && passwordDatabaseStorage.exists(user.userName)) {
+                        // Captured by rename before a single byte is read, because the delete at the
+                        // end of this block removes a file by name and the receive handler writes to
+                        // that same name. A push landing mid-reconcile would otherwise be deleted
+                        // unread, after k2k had already answered its sender 200. After the rename
+                        // every decision here is about a file no other writer knows the name of, and
+                        // a new arrival is simply the next reconcile's payload.
+                        val newDb = capture(staged)
+                        if (newDb == null) {
+                            KLogger.w { "reconcile: could not capture ${staged.name}; another pass has it" }
+                            return@forEach
+                        }
                         val result = runCatching {
                             val newJsonString = openVault(newDb.readBytes()).decodeToString()
                             // Read, merge and publish under a compare-and-swap, retried - the shape
@@ -194,6 +211,20 @@ internal class VaultReconciler(
         }
         val legacyKey = legacyKeyHandle()
         return vaultCipher.decryptVault(bytes, sessionKey(), legacyKey).plaintext
+    }
+
+    /**
+     * Move a staged vault aside so this reconcile owns it.
+     *
+     * Returns null when the rename fails, which means the file is gone or another pass took it —
+     * either way this pass has nothing to do with it. A file already under the working name is a
+     * capture from a run that died before it could publish; it is taken as it stands rather than
+     * renamed onto itself.
+     */
+    private fun capture(staged: File): File? {
+        if (staged.name == VaultStaging.RECONCILING_VAULT) return staged
+        val working = File(staged.parentFile, VaultStaging.RECONCILING_VAULT)
+        return if (staged.renameTo(working)) working else null
     }
 
     /**

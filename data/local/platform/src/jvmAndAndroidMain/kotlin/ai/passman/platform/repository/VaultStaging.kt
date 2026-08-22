@@ -22,12 +22,27 @@ internal object VaultStaging {
     const val INBOUND_VAULT = "inbound-vault"
 
     /**
+     * Where a staged vault is moved the moment a reconcile decides to consume it.
+     *
+     * **Capture first, act second** — the same rule the conflict store follows. A reconcile reads the
+     * staged bytes, spends a decrypt and a merge on them, and then deletes the file; without the
+     * rename, a push that lands in that window is written to the same name and deleted unread, after
+     * its sender was already told 200. Renaming means the delete can only ever remove the bytes that
+     * were actually merged, and the new arrival is simply the next reconcile's payload.
+     */
+    const val RECONCILING_VAULT = "inbound-vault.reconciling"
+
+    /**
      * True for a file the reconcile action should consider.
      *
-     * Accepts the receiver-hash name that older builds wrote as well, so a vault staged before this
-     * fix — which is to say, one staged by a peer whose account happened to share this device's
-     * username — is still reconcilable rather than being stranded a second time.
+     * Three names, for three reasons. [INBOUND_VAULT] is what the receive handler writes.
+     * [RECONCILING_VAULT] is a capture that never finished — the process died mid-merge — and it is
+     * still the peer's vault, so a later pass must be able to pick it up rather than leave it
+     * stranded. The receiver-hash name is what builds before this fix wrote, which is reconcilable
+     * only when the two devices' usernames happened to match.
      */
     fun isStagedVault(fileName: String, userName: String): Boolean =
-        fileName == INBOUND_VAULT || fileName == userName.hashCode().toString()
+        fileName == INBOUND_VAULT ||
+            fileName == RECONCILING_VAULT ||
+            fileName == userName.hashCode().toString()
 }

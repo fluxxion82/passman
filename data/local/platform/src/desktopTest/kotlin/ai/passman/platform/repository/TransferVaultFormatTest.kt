@@ -480,8 +480,10 @@ class TransferVaultFormatTest {
             storage.read(user),
             "an unretained legacy vault must not be converted by a reconcile either",
         )
-        // The staged payload is still there, so the user can simply try again.
-        assertTrue(File(root, "database/tmp/${user.hashCode()}").isFile)
+        // The staged payload is still there, so the user can simply try again — under the working
+        // name, because a reconcile captures the file by rename before it reads it. What matters is
+        // that a failed action never destroys the peer's vault, not which name it is holding.
+        assertTrue(File(root, "database/tmp/${VaultStaging.RECONCILING_VAULT}").isFile)
         assertIs<Outcome.Success<Unit>>(repository().executeReconcileAction(ReconcileAction.Merge))
         assertTrue(isSuiteFive(storage.read(user)))
     }
@@ -607,6 +609,49 @@ class TransferVaultFormatTest {
         )
 
         assertEquals(listOf("from-peer"), entryNames(storage.read(user)))
+    }
+
+    /**
+     * A push that lands while a reconcile is running must not be thrown away.
+     *
+     * The reconcile reads the staged bytes, then spends a decrypt and a merge on them, and finally
+     * deletes the file it consumed — by name. The receive handler writes to that same name, so
+     * without a capture the delete removes a payload nobody ever read, after k2k has already told
+     * its sender the upload succeeded. Here the interference writes a second inbound vault during
+     * the merge; it has to still be there afterwards, ready for the next reconcile.
+     */
+    @Test
+    fun `a push that arrives mid-reconcile is not deleted unread`() = runBlocking<Unit> {
+        storage.create(user, vaultCipher.encryptVault(json(entry("gmail")), sessionKey))
+        stageInbound(vaultCipher.encryptVault(json(entry("from-peer")), sessionKey))
+        val secondPush = vaultCipher.encryptVault(json(entry("from-second-peer")), sessionKey)
+        val interfering = InterferingStorage(storage) { stageInbound(secondPush) }
+
+        assertIs<Outcome.Success<Unit>>(repository(storage = interfering).executeReconcileAction(ReconcileAction.Merge))
+
+        assertEquals(listOf("from-peer", "gmail"), entryNames(storage.read(user)))
+        assertContentEquals(
+            secondPush,
+            File(root, "database/tmp/${VaultStaging.INBOUND_VAULT}").readBytes(),
+            "the vault that arrived during the merge is the next reconcile's payload, not garbage",
+        )
+    }
+
+    /**
+     * Delete means "discard the inbound vault", not "empty the temp directory" — which is also
+     * k2k's upload staging area, where an in-flight transfer's `.part` file has to survive until
+     * the upload completes.
+     */
+    @Test
+    fun `delete removes the staged vault and leaves an in-flight upload alone`() = runBlocking<Unit> {
+        storage.create(user, vaultCipher.encryptVault(json(entry("gmail")), sessionKey))
+        stageInbound(vaultCipher.encryptVault(json(entry("from-peer")), sessionKey))
+        val inFlight = File(root, "database/tmp/passwords.1234.part").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+
+        assertIs<Outcome.Success<Unit>>(repository().executeReconcileAction(ReconcileAction.Delete))
+
+        assertFalse(File(root, "database/tmp/${VaultStaging.INBOUND_VAULT}").exists())
+        assertTrue(inFlight.isFile, "another transfer's temp file is not this action's to delete")
     }
 
     private fun repository(storage: PasswordDatabaseStorage = this.storage) = FileTransferRepository(
