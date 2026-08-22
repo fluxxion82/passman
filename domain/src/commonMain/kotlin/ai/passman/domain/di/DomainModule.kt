@@ -295,7 +295,7 @@ val domainModule = module {
 
     // User
     single<UserEventPersistence> { InMemoryUserEventsPersistence(contextFacade = get()) }
-    single { ChangeUserPassword(userRepository = get(), userPreferences = get()) }
+    single { ChangeUserPassword(userRepository = get(), userPreferences = get(), validateSignUpCredentials = get()) }
 
     single { GeneratePassword() }
     single { ValidateSignUpCredentials() }

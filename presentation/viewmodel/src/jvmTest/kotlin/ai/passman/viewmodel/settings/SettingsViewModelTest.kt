@@ -23,6 +23,7 @@ import ai.passman.domain.initialization.models.AppInformation
 import ai.passman.domain.initialization.models.Environment
 import ai.passman.domain.initialization.models.Version
 import ai.passman.domain.user.SetBiometricUnlock
+import ai.passman.domain.user.ValidateSignUpCredentials
 import ai.passman.domain.user.exception.AuthFailure
 import ai.passman.domain.user.models.BiometricAvailability
 import ai.passman.domain.user.models.BiometricUnlockState
@@ -82,7 +83,7 @@ class SettingsViewModelTest {
         upgradePortableVaultRecovery: UpgradePortableVaultRecovery? = null,
         biometrics: FakeBiometricUnlockRepository = biometricUnlock,
     ) = SettingsViewModel(
-        changeUserPassword = ChangeUserPassword(userRepository, RecordingUserPreferences),
+        changeUserPassword = ChangeUserPassword(userRepository, RecordingUserPreferences, ValidateSignUpCredentials()),
         getClipboardExpiry = GetClipboardExpiry(preferences),
         setClipboardExpiry = SetClipboardExpiry(preferences),
         getThemeMode = GetThemeMode(themePreferences),
@@ -170,6 +171,7 @@ class SettingsViewModelTest {
         val repository = GatedUserRepository()
         val vm = newVm(repository)
         vm.onChangePasswordDialogOpened()
+        vm.typeAcceptablePasswords()
         runCurrent()
 
         vm.onChangePasswordClicked()
@@ -192,6 +194,7 @@ class SettingsViewModelTest {
     fun `a second submit while a change is running is ignored`() = runTest {
         val repository = GatedUserRepository()
         val vm = newVm(repository)
+        vm.typeAcceptablePasswords()
         vm.onChangePasswordClicked()
         runCurrent()
 
@@ -209,6 +212,7 @@ class SettingsViewModelTest {
         val repository = GatedUserRepository()
         val vm = newVm(repository)
         vm.onChangePasswordDialogOpened()
+        vm.typeAcceptablePasswords()
         vm.onChangePasswordClicked()
         runCurrent()
 
@@ -231,6 +235,27 @@ class SettingsViewModelTest {
         // And with nothing in flight, the user can now leave.
         vm.onChangePasswordDialogDismissed()
         assertFalse(vm.changePasswordDialogVisible.value)
+    }
+
+    /**
+     * The use case refuses a new password the login path could never match — blank, too short — before
+     * the repository sees it, and what it says is what the dialog has to show. [UnusedUserRepository]
+     * throws if the change reaches it, so this also proves the refusal happens first.
+     */
+    @Test
+    fun `a refused new password keeps the dialog open with an actionable reason`() = runTest {
+        val vm = newVm()
+        vm.onChangePasswordDialogOpened()
+        vm.onOldPasswordChanged("old-master-password")
+        vm.onNewPasswordChanged("   ")
+        vm.onChangePasswordClicked()
+        runCurrent()
+
+        val reason = "Master password must be at least ${ValidateSignUpCredentials.MIN_PASSWORD_LENGTH} characters"
+        assertFalse(vm.isChangingPassword.value)
+        assertTrue(vm.changePasswordDialogVisible.value, "a refused change must not close the dialog")
+        assertEquals(reason, vm.changePasswordError.value)
+        assertEquals(reason, vm.userMessages.receive())
     }
 
     @Test
@@ -408,6 +433,7 @@ class SettingsViewModelTest {
         runCurrent()
         assertTrue(vm.biometricUnlock.value.enrolled)
 
+        vm.typeAcceptablePasswords()
         vm.onChangePasswordClicked()
         runCurrent()
         repository.finish(Outcome.Success(AppUser.LoggedIn("mia", Password(hash = "h", salt = "s"))))
@@ -458,6 +484,15 @@ class SettingsViewModelTest {
         assertEquals(listOf("mia"), biometricUnlock.disableCalls)
         assertTrue(vm.biometricUnlock.value.offerable, "the device fact from the late read still applies")
     }
+}
+
+/**
+ * The change use case refuses a blank or weak new password before the repository sees it, so the
+ * tests that exercise the repository have to type something it would accept first.
+ */
+private fun SettingsViewModel.typeAcceptablePasswords() {
+    onOldPasswordChanged("old-master-password")
+    onNewPasswordChanged("correct-horse-battery-staple")
 }
 
 private fun legacyAccess() = PortableVaultAccess(
