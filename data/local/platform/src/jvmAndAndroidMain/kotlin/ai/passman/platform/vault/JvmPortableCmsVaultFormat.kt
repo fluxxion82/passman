@@ -1,5 +1,6 @@
 package ai.passman.platform.vault
 
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.crypto.vault.VaultSessionKey
 import ai.passman.platform.recovery.JvmPortableVaultRecovery
 import java.security.Security
@@ -23,9 +24,8 @@ import org.bouncycastle.operator.jcajce.JcaDigestCalculatorProviderBuilder
 class JvmPortableCmsVaultFormat(
     private val recovery: JvmPortableVaultRecovery,
 ) : PortableVaultFormat {
-    override fun seal(username: String, plaintext: ByteArray, sessionKey: VaultSessionKey): ByteArray {
+    override fun seal(username: String, plaintext: ByteArray, sessionKey: VaultSessionKey): ByteArray = withBouncyCastle {
         val material = recovery.material(username, sessionKey)
-        ensureBouncyCastle()
         val signed = CMSSignedDataGenerator().run {
             val signer = JcaContentSignerBuilder("SHA256withRSA")
                 .setProvider(BouncyCastleProvider.PROVIDER_NAME)
@@ -37,7 +37,7 @@ class JvmPortableCmsVaultFormat(
             addCertificates(JcaCertStore(listOf(material.certificate)))
             generate(CMSProcessableByteArray(plaintext), true).encoded
         }
-        return CMSEnvelopedDataGenerator().run {
+        CMSEnvelopedDataGenerator().run {
             addRecipientInfoGenerator(
                 JceKeyTransRecipientInfoGenerator(material.certificate)
                     .setProvider(BouncyCastleProvider.PROVIDER_NAME),
@@ -51,9 +51,8 @@ class JvmPortableCmsVaultFormat(
         }
     }
 
-    override fun open(username: String, ciphertext: ByteArray, sessionKey: VaultSessionKey): ByteArray {
+    override fun open(username: String, ciphertext: ByteArray, sessionKey: VaultSessionKey): ByteArray = withBouncyCastle {
         val material = recovery.material(username, sessionKey)
-        ensureBouncyCastle()
         val envelope = CMSEnvelopedData(ciphertext)
         val recipient = envelope.recipientInfos.recipients.singleOrNull()
             ?: throw IllegalArgumentException("portable vault must have exactly one recipient")
@@ -69,16 +68,18 @@ class JvmPortableCmsVaultFormat(
         check(signer.verify(JcaSimpleSignerInfoVerifierBuilder().setProvider(BouncyCastleProvider.PROVIDER_NAME).build(material.certificate))) {
             "portable vault signature did not verify"
         }
-        return signed.signedContent?.content as? ByteArray
+        signed.signedContent?.content as? ByteArray
             ?: throw IllegalArgumentException("portable vault has detached or non-byte content")
     }
 
     override fun isPortable(ciphertext: ByteArray): Boolean =
         runCatching { CMSEnvelopedData(ciphertext); true }.getOrDefault(false)
 
-    private fun ensureBouncyCastle() {
-        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-            Security.addProvider(BouncyCastleProvider())
-        }
-    }
+    /**
+     * Every `getInstance(…, "BC")` below is a by-name resolution, and the keystore writers take BC
+     * *out* of the provider list for the duration of a SUN-flavoured operation. [BouncyCastleRegistry]
+     * is what stops the two from interleaving; without it a vault save that landed during a login
+     * probe failed with NoSuchProviderException.
+     */
+    private fun <T> withBouncyCastle(block: () -> T): T = BouncyCastleRegistry.withBouncyCastle(block)
 }

@@ -1,5 +1,6 @@
 package ai.passman.keystore
 
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import java.math.BigInteger
 import java.security.KeyPair
 import java.security.SecureRandom
@@ -20,9 +21,7 @@ object Pkcs12Certificates {
     private const val VALIDITY_DAYS = 3650L
 
     fun selfSignedRsa(keyPair: KeyPair, commonName: String): X509Certificate {
-        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-            Security.addProvider(BouncyCastleProvider())
-        }
+        BouncyCastleRegistry.ensureRegistered()
         val name = X500Name("CN=$commonName,O=Passman")
         val now = Date()
         val until = Date(now.time + VALIDITY_DAYS * 24 * 60 * 60 * 1000)

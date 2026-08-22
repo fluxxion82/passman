@@ -1,5 +1,6 @@
 package ai.passman.keystore
 
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.logging.KLogger
 import java.io.File
 import java.math.BigInteger
@@ -377,20 +378,12 @@ object LowPbePkcs12Writer {
     // ------------------------------------------------------------------ providers
 
     /** Mirrors [JvmKeyStoreClient]'s rule: demote BouncyCastle only for a SUN-flavoured keystore. */
-    private inline fun <T> withProviderMatching(keyStore: KeyStore, block: () -> T): T {
+    private fun <T> withProviderMatching(keyStore: KeyStore, block: () -> T): T {
         val needsDemote = keyStore.provider.name == "SUN" || keyStore.provider.name == "SunJSSE"
         return if (needsDemote) withBouncyCastleDemoted(block) else block()
     }
 
-    private inline fun <T> withBouncyCastleDemoted(block: () -> T): T {
-        val present = Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) != null
-        if (present) Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
-        try {
-            return block()
-        } finally {
-            if (present && Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-                Security.insertProviderAt(BouncyCastleProvider(), 1)
-            }
-        }
-    }
+    /** One implementation of the demotion, in [BouncyCastleRegistry]; this is the second caller. */
+    private fun <T> withBouncyCastleDemoted(block: () -> T): T =
+        BouncyCastleRegistry.demoted(block)
 }

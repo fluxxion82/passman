@@ -1,5 +1,6 @@
 package ai.passman.pgp.utils
 
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.Security
@@ -12,8 +13,8 @@ import org.bouncycastle.openpgp.operator.jcajce.JcePublicKeyDataDecryptorFactory
 object PGPTools {
 
     fun decryptFile(inputStream: InputStream, out: OutputStream, secretKeyIn: PGPSecretKey, passwd: CharArray) {
-        Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
-        Security.insertProviderAt(PgpHelper.BOUNCY_PROVIDER, 1)
+        // The builders take the provider instance; this only has to guarantee it is installed.
+        BouncyCastleRegistry.ensureRegistered()
 
         val decoderStream = PGPUtil.getDecoderStream(inputStream)
         var pgpObjectFactory = PGPObjectFactory(decoderStream, BcKeyFingerprintCalculator())

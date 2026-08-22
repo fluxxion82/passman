@@ -1,5 +1,6 @@
 package ai.passman.keystore
 
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.crypto.io.ArtifactDirectoryLock
 import ai.passman.crypto.io.DurableFiles
 import ai.passman.crypto.vault.IdentityStorePassword
@@ -61,8 +62,9 @@ private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
 class JvmKeyStoreClient : KeystoreClient {
 
     init {
-        Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
-        Security.insertProviderAt(BouncyCastleProvider(), 1)
+        // Registration is the registry's, so every module agrees on which BouncyCastle is installed
+        // and nothing races the demotions below.
+        BouncyCastleRegistry.ensureRegistered()
     }
 
     /**
@@ -142,24 +144,20 @@ class JvmKeyStoreClient : KeystoreClient {
      * For BC-loaded keystores, demoting BC would break the operation entirely (no BC PBE
      * implementation available). So only demote when the keystore is SUN-flavored.
      */
-    private inline fun <T> withProviderMatching(keyStore: KeyStore, block: () -> T): T {
+    private fun <T> withProviderMatching(keyStore: KeyStore, block: () -> T): T {
         val needsDemote = keyStore.provider.name == "SUN" || keyStore.provider.name == "SunJSSE"
         return if (needsDemote) withBouncyCastleDemoted(block) else block()
     }
 
-    private inline fun <T> withBouncyCastleDemoted(block: () -> T): T {
-        val bcWasPresent = Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) != null
-        if (bcWasPresent) {
-            Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
-        }
-        try {
-            return block()
-        } finally {
-            if (bcWasPresent && Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-                Security.insertProviderAt(BouncyCastleProvider(), 1)
-            }
-        }
-    }
+    /**
+     * Delegates to [BouncyCastleRegistry], which serialises this against every other thread that
+     * resolves a provider by name. This used to be an unsynchronised remove/insert pair, and a
+     * second copy of it lived in [LowPbePkcs12Writer]: a login probe demoting BC while a vault save
+     * asked for `"BC"` produced NoSuchProviderException, and BC reinserted mid-`getKey` produced a
+     * padding failure the user reads as a wrong password.
+     */
+    private fun <T> withBouncyCastleDemoted(block: () -> T): T =
+        BouncyCastleRegistry.demoted(block)
 
     override fun createKeyStore(
         keystoreType: KeyStoreType,
@@ -338,14 +336,15 @@ class JvmKeyStoreClient : KeystoreClient {
         return cipher.doFinal(envelope.ciphertext)
     }
 
-    private fun decryptLegacy(key: Key, ciphertext: ByteArray, cipherIv: ByteArray): ByteArray {
+    private fun decryptLegacy(key: Key, ciphertext: ByteArray, cipherIv: ByteArray): ByteArray =
+        BouncyCastleRegistry.withBouncyCastle {
         val cipher = Cipher.getInstance(key.algorithm, "BC")
         if (cipherIv.isNotEmpty()) {
             cipher.init(Cipher.DECRYPT_MODE, key, javax.crypto.spec.IvParameterSpec(cipherIv))
         } else {
             cipher.init(Cipher.DECRYPT_MODE, key)
         }
-        return cipher.doFinal(ciphertext)
+        cipher.doFinal(ciphertext)
     }
 
     private fun newAesKey(): SecretKey = KeyGenerator.getInstance("AES").apply {
@@ -357,12 +356,19 @@ class JvmKeyStoreClient : KeystoreClient {
     private fun unwrapContentKey(key: Key, wrappedKey: ByteArray): SecretKey =
         SecretKeySpec(rsaCipher(Cipher.DECRYPT_MODE, key).doFinal(wrappedKey), "AES")
 
-    private fun rsaCipher(mode: Int, key: Key): Cipher = Cipher.getInstance(RSA_OAEP_TRANSFORMATION, "BC").apply {
-        init(
-            mode,
-            key,
-            OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT),
-        )
+    /**
+     * Under the shared read lock: this resolves BouncyCastle *by name*, and the demotions above take
+     * it out of the provider list. Interleaving the two is a NoSuchProviderException on whichever
+     * thread loses. See [BouncyCastleRegistry].
+     */
+    private fun rsaCipher(mode: Int, key: Key): Cipher = BouncyCastleRegistry.withBouncyCastle {
+        Cipher.getInstance(RSA_OAEP_TRANSFORMATION, "BC").apply {
+            init(
+                mode,
+                key,
+                OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT),
+            )
+        }
     }
 
     private fun keyType(key: Key): Byte = when (key.algorithm.uppercase(Locale.ROOT)) {

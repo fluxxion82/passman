@@ -1,5 +1,6 @@
 package ai.passman.keystore
 
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.logging.KLogger
 import ai.passman.domain.keystore.model.KeyStoreInfo
 import ai.passman.domain.keystore.model.KeyStoreType
@@ -165,7 +166,9 @@ object KeyService {
     }
 
     fun createECKeyPair(): KeyPair {
-        val keyPairGenerator = KeyPairGenerator.getInstance("ECDH","BC")
+        // By name, so under the shared read lock — the keystore writers demote BouncyCastle out of
+        // the provider list around SUN-flavoured operations. See BouncyCastleRegistry.
+        val keyPairGenerator = BouncyCastleRegistry.withBouncyCastle { KeyPairGenerator.getInstance("ECDH", "BC") }
         keyPairGenerator.initialize(ECGenParameterSpec("brainpoolp256r1")) // secp521r1 secp256r1 brainpoolP384r1
         return keyPairGenerator.genKeyPair()
     }

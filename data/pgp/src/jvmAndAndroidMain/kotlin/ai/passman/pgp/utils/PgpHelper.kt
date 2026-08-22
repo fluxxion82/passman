@@ -1,5 +1,6 @@
 package ai.passman.pgp.utils
 
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.pgp.utils.TextUtils.processLine
 import ai.passman.pgp.utils.TextUtils.readInputLine
 import ai.passman.logging.KLogger
@@ -53,8 +54,11 @@ object PgpHelper {
     }
 
     fun decryptFile(inputStream: InputStream, out: OutputStream, secretKeyIn: PGPSecretKeyRing, passphrase: String) {
-        Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
-        Security.insertProviderAt(BOUNCY_PROVIDER, 1)
+        // Every builder below is handed [BOUNCY_PROVIDER] explicitly, so this needs BouncyCastle to
+        // exist, not to occupy slot 1. It used to remove and reinsert the provider on every call —
+        // a global mutation, per decrypt, that a keystore write on another thread could land in the
+        // middle of.
+        BouncyCastleRegistry.ensureRegistered()
 
         val decoderStream = PGPUtil.getDecoderStream(inputStream)
         var pgpObjectFactory = PGPObjectFactory(decoderStream, BcKeyFingerprintCalculator())

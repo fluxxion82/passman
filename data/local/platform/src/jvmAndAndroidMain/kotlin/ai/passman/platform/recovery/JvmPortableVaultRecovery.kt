@@ -1,5 +1,6 @@
 package ai.passman.platform.recovery
 
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.crypto.io.ArtifactDirectoryLock
 import ai.passman.crypto.io.DurableFiles
 import ai.passman.crypto.keyring.KeyFileEnvelope
@@ -415,11 +416,8 @@ class JvmPortableVaultRecovery(
         val certificate: X509Certificate,
     )
 
-    private fun ensureBouncyCastle() {
-        if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-            Security.addProvider(BouncyCastleProvider())
-        }
-    }
+    /** Registration and by-name resolution both go through the one guard. See [BouncyCastleRegistry]. */
+    private fun ensureBouncyCastle() = BouncyCastleRegistry.ensureRegistered()
 
     private companion object {
         const val ALIAS = "passmanRecovery"

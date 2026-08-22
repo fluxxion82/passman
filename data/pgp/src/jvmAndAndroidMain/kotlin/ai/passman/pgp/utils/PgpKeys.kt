@@ -1,5 +1,6 @@
 package ai.passman.pgp.utils
 
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.keys.model.*
 import ai.passman.logging.KLogger
 import ai.passman.pgp.utils.PgpHelper.BOUNCY_PROVIDER
@@ -76,10 +77,7 @@ object PgpKeys {
     )
 
     init {
-        Security.addProvider(BouncyCastleProvider())
-        if (Security.getProvider("BCPQC") == null) {
-            Security.addProvider(BouncyCastlePQCProvider())
-        }
+        BouncyCastleRegistry.ensureRegistered()
     }
 
     /**
