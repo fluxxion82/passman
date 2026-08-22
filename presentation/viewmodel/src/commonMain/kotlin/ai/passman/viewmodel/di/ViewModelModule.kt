@@ -6,6 +6,7 @@ import ai.passman.viewmodel.keystore.create.AddKeystoreKeyViewModel
 import ai.passman.viewmodel.keystore.create.CreateKeyStoreViewModel
 import ai.passman.viewmodel.keystore.crypt.KeystoreCryptViewModel
 import ai.passman.viewmodel.keystore.details.KeystoreDetailsViewModel
+import ai.passman.viewmodel.lock.SessionLockViewModel
 import ai.passman.viewmodel.login.LoginViewModel
 import ai.passman.viewmodel.passphrase.PasswordHomeViewModel
 import ai.passman.viewmodel.passphrase.add.AddPassEntryViewModel
@@ -28,6 +29,7 @@ import org.koin.dsl.module
 
 val viewModelModule = module {
     viewModel { SplashViewModel() }
+    viewModel { SessionLockViewModel(recordUserActivity = get(), observeSessionLock = get()) }
     viewModel {
         LoginViewModel(
             loginUser = get(),

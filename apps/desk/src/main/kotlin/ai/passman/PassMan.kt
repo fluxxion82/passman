@@ -14,9 +14,15 @@ import ai.passman.screens.ui.PassMan
 import ai.passman.domain.base.invoke
 import ai.passman.domain.initialization.InitializeApplication
 import ai.passman.domain.settings.GetThemeMode
+import ai.passman.domain.user.lock.RecordUserActivity
 import ai.passman.domain.settings.model.ThemeMode
 import ai.passman.viewmodel.di.viewModelModule
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.LaunchedEffect
@@ -74,16 +80,36 @@ private fun ApplicationScope.PassManApplication(app: App) {
         val stored = app.getThemeMode()
         if (!themeModeChangedByUser) themeMode = stored
     }
+    // Every key and pointer event the window sees is "somebody is still here" for the idle lock.
+    // Resolved from Koin rather than injected into the composable so the shell keeps its single
+    // dependency on `App`; it is one object for the life of the process.
+    val recordUserActivity: RecordUserActivity = remember { app.recordUserActivity }
     Window(
         onCloseRequest = ::exitApplication,
         title = "Passman",
         state = WindowState(size = DpSize(800.dp, 800.dp)),
+        // Returns false: this observes the key, it never handles it. Anything that consumed here
+        // would break the Tab/Enter form navigation in `FormKeyboard`.
+        onPreviewKeyEvent = { recordUserActivity(); false },
     ) {
         PassmanTheme(themeMode = themeMode) {
-            PassMan(onThemeModeChanged = {
-                themeModeChangedByUser = true
-                themeMode = it
-            })
+            Box(
+                Modifier.fillMaxSize().pointerInput(Unit) {
+                    // The Initial pass sees the event before any child does and does not consume
+                    // it, so clicks, scrolls and drags reach the UI unchanged.
+                    awaitPointerEventScope {
+                        while (true) {
+                            awaitPointerEvent(PointerEventPass.Initial)
+                            recordUserActivity()
+                        }
+                    }
+                }
+            ) {
+                PassMan(onThemeModeChanged = {
+                    themeModeChangedByUser = true
+                    themeMode = it
+                })
+            }
         }
     }
 }
@@ -91,6 +117,7 @@ private fun ApplicationScope.PassManApplication(app: App) {
 class App: KoinComponent {
     val initApplication: InitializeApplication by inject()
     val getThemeMode: GetThemeMode by inject()
+    val recordUserActivity: RecordUserActivity by inject()
 
     /** The profile's data directory, which is what an instance claims. */
     val localPath: String get() = platform.getLocalPath()

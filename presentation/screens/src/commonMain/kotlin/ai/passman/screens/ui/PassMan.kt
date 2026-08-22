@@ -33,6 +33,7 @@ import ai.passman.viewmodel.keystore.create.AddKeystoreKeyViewModel
 import ai.passman.viewmodel.keystore.create.CreateKeyStoreViewModel
 import ai.passman.viewmodel.keystore.crypt.KeystoreCryptViewModel
 import ai.passman.viewmodel.keystore.details.KeystoreDetailsViewModel
+import ai.passman.viewmodel.lock.SessionLockViewModel
 import ai.passman.viewmodel.login.LoginViewModel
 import ai.passman.viewmodel.passphrase.PasswordHomeViewModel
 import ai.passman.viewmodel.passphrase.details.PassDetailsViewModel
@@ -99,6 +100,20 @@ fun PassMan(
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
     val showBack = remember { mutableStateOf(false) }
+
+    // The idle lock is observed here, at the navigation root, because it can fire from any screen.
+    // The vault is already locked by the time this arrives — `IdleSessionLock` has logged the
+    // session out — so this is only the UI catching up with a decision the domain already made.
+    // The whole back stack goes with it: leaving Home underneath would let Back walk into a screen
+    // whose session no longer exists.
+    val sessionLock: SessionLockViewModel = koinViewModel()
+    LaunchedEffect(navController) {
+        sessionLock.locks.collect {
+            navController.navigate(Login) {
+                popUpTo(navController.graph.startDestinationId) { inclusive = true }
+            }
+        }
+    }
 
     Scaffold(
         topBar = {

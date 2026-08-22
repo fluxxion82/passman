@@ -2,7 +2,6 @@ package ai.passman.screens.ui.login
 
 import ai.passman.design.login.LoginContent
 import ai.passman.screens.ui.Home
-import ai.passman.screens.ui.Splash
 import ai.passman.logging.KLogger
 import ai.passman.viewmodel.login.LoginViewModel
 import ai.passman.viewvo.login.LoginNavigation
@@ -21,8 +20,12 @@ fun LoginScreen(navController: NavController, presenter: LoginViewModel, snackba
             when (navState) {
                 is LoginNavigation.GoToHome -> {
                     KLogger.i { "Go to home screen" }
+                    // Everything up to and including the graph's start destination, rather than
+                    // `popUpTo<Splash>`: after an idle lock the stack was cleared down to Login and
+                    // there is no Splash entry to pop, so the named form silently did nothing and
+                    // left the login screen sitting under Home for Back to find.
                     navController.navigate(Home) {
-                        popUpTo<Splash> {
+                        popUpTo(navController.graph.startDestinationId) {
                             inclusive = true
                         }
                     }

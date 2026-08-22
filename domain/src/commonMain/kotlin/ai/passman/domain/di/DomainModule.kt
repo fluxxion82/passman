@@ -128,6 +128,12 @@ import ai.passman.domain.user.SignUpUser
 import ai.passman.domain.user.UpdateExistingUser
 import ai.passman.domain.user.ValidateSignUpCredentials
 import ai.passman.domain.user.UserInfoInitializer
+import ai.passman.domain.user.lock.IdleSessionLock
+import ai.passman.domain.user.lock.InMemorySessionLockPersistence
+import ai.passman.domain.user.lock.ObserveSessionLock
+import ai.passman.domain.user.lock.RecordUserActivity
+import ai.passman.domain.user.lock.SessionLockPersistence
+import ai.passman.domain.user.lock.UserActivityClock
 import ai.passman.domain.user.persistences.InMemoryUserEventsPersistence
 import ai.passman.domain.user.persistences.UserEventPersistence
 import ai.passman.domain.user.services.UserAwareService
@@ -331,5 +337,20 @@ val domainModule = module {
     single { UpdateExistingUser(preferences = get(), userEventPersistence = get()) }
     single {
         UserInfoInitializer(services = getKoin().getAll<UserAwareService>().toSet(), getAppUser = get(), scopeFacade = get())
+    } bind AppInitializer::class
+
+    // Idle lock. One UserActivityClock for the whole process: the platform shells stamp it on every
+    // pointer and key event, and IdleSessionLock reads it.
+    single { UserActivityClock() }
+    single<SessionLockPersistence> { InMemorySessionLockPersistence() }
+    single { RecordUserActivity(activityClock = get()) }
+    single { ObserveSessionLock(sessionLockPersistence = get()) }
+    single {
+        IdleSessionLock(
+            getAppUser = get(),
+            logoutUser = get(),
+            activityClock = get(),
+            sessionLockPersistence = get(),
+        )
     } bind AppInitializer::class
 }

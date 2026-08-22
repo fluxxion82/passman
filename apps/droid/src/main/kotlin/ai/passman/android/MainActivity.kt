@@ -12,6 +12,7 @@ import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.PgpKeyType
 import ai.passman.domain.pgp.model.UserId
 import ai.passman.domain.settings.GetThemeMode
+import ai.passman.domain.user.lock.RecordUserActivity
 import ai.passman.domain.settings.model.ThemeMode
 import android.annotation.SuppressLint
 import android.os.Bundle
@@ -37,6 +38,19 @@ import org.koin.android.ext.android.inject
 @InternalCoroutinesApi
 class MainActivity : AppCompatActivity() {
     private val getThemeMode: GetThemeMode by inject()
+    private val recordUserActivity: RecordUserActivity by inject()
+
+    /**
+     * Every touch, key and trackball event the activity sees resets the idle-lock countdown.
+     *
+     * The framework calls this before dispatching, for the whole window, which is why the hook is
+     * here rather than in Compose: a `pointerInput` at the content root would miss anything a
+     * dialog, a system-inset area or a non-Compose view swallowed first. It stores one `Long`.
+     */
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        recordUserActivity()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // The stored mode is read synchronously and the night mode set before super.onCreate,
