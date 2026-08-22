@@ -425,7 +425,10 @@ class FileTransferRepository(
             // consumes on conflict, and on the no-conflict path below it is copied straight in as
             // the vault, so it has to be in exactly the format a vault read expects.
             val plaintext = inboundSyncPolicy.decryptInbound(inboundSyncPolicy.trustedSender(senderPin), fileBytes)
-            val tmpFile = File(tmpDir, fileName)
+            // Staged under a name this device chose, not the one the upload carried: the sender
+            // builds `fileName` from its OWN username hash, and the reconcile action looks for this
+            // device's. See VaultStaging.
+            val tmpFile = File(tmpDir, VaultStaging.INBOUND_VAULT)
             tmpFile.writeBytes(vaultCipher.encryptVault(plaintext, sessionKey()))
             val user = userPreferences.getUser() as AppUser.LoggedIn
 

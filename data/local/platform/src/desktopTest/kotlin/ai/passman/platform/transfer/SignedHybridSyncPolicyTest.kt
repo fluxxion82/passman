@@ -12,6 +12,7 @@ import ai.passman.platform.crypto.JvmSha256Service
 import ai.passman.platform.network.IpAddressProvider
 import ai.passman.platform.prefs.EncryptionSettingsFactory
 import ai.passman.platform.prefs.impl.LocalTrustedDevicesRepository
+import ai.passman.platform.repository.VaultStaging
 import ai.passman.platform.repository.FileTransferRepository
 import ai.passman.platform.repository.PasswordEntryIdentity
 import ai.passman.platform.repository.unarmedQrPairingSession
@@ -67,6 +68,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -387,12 +389,17 @@ class SignedHybridSyncPolicyTest {
     }
 
     /**
-     * The conflict half of the receive handler, previously untested. An upload landing on a
-     * non-empty vault must not import: the payload is staged — sealed as suite 5 under the *local*
-     * session key, exactly what `executeReconcileAction` will read — the vault stays byte-identical,
-     * and the transfer event says `conflict = true` so the UI offers the reconcile choice. The file
-     * name is the *sender's* (`staged-db`, not this user's hash): the receive path stages under the
-     * name it was given, and the local vault is addressed through the storage interface only.
+     * The conflict half of the receive handler. An upload landing on a non-empty vault must not
+     * import: the payload is staged — sealed as suite 5 under the *local* session key, exactly what
+     * `executeReconcileAction` will read — the vault stays byte-identical, and the transfer event
+     * says `conflict = true` so the UI offers the reconcile choice.
+     *
+     * **The staged file is named by the receiver, not by the upload.** This assertion used to say
+     * the opposite, and in saying it pinned a real defect: the sender builds its file name from its
+     * own `userName.hashCode()`, while `executeReconcileAction` only ever looked for a file named
+     * after *this* device's username. Every pair of devices whose accounts are named differently
+     * staged a file nothing would read, and Merge and Overwrite then reported success having done
+     * nothing at all. See [VaultStaging].
      */
     @Test
     fun uploadOntoANonEmptyVault_isStagedForReconcileAndTheVaultIsUntouched() = runBlocking<Unit> {
@@ -405,8 +412,12 @@ class SignedHybridSyncPolicyTest {
         repo.processUploadedFile(EnvelopeCodec.encryptHybrid(payload, localHybridPublicKey()), STAGED, SENDER_PIN)
 
         assertContentEquals(localVault, storage.read(USER), "a conflicting upload must never touch the vault")
-        val staged = File(root, "database/tmp/$STAGED")
-        assertTrue(staged.isFile, "the payload must be staged under the sender's file name")
+        val staged = File(root, "database/tmp/${VaultStaging.INBOUND_VAULT}")
+        assertTrue(staged.isFile, "the payload must be staged under the name the reconcile action reads")
+        assertFalse(
+            File(root, "database/tmp/$STAGED").exists(),
+            "the sender's file name must not decide where an inbound vault lands",
+        )
         assertContentEquals(
             payload,
             vaultCipher.decryptVault(staged.readBytes(), sessionKey) { null }.plaintext,

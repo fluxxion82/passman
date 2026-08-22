@@ -49,6 +49,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
@@ -538,6 +539,76 @@ class TransferVaultFormatTest {
 
     // ---------------------------------------------------------------- setup
 
+    /**
+     * The name an inbound vault is staged under is the **receiver's** decision.
+     *
+     * It used to be whatever the upload carried, and the sender built that from its own
+     * `userName.hashCode()` — while the reconcile action only ever looked for a file named after
+     * this device's username. Two devices with different account names therefore staged a file
+     * nothing would read: Merge and Overwrite both returned Success, the vault did not change, and
+     * the copy stayed in `database/tmp` for good. The bug hid because `stage()` in this file writes
+     * under the receiver's hash, which is the single case where the two names agree.
+     */
+    @Test
+    fun `a vault staged under the inbound name is the one reconcile consumes`() = runBlocking<Unit> {
+        storage.create(user, vaultCipher.encryptVault(json(entry("gmail")), sessionKey))
+        stageInbound(vaultCipher.encryptVault(json(entry("from-peer")), sessionKey))
+
+        assertIs<Outcome.Success<Unit>>(repository().executeReconcileAction(ReconcileAction.Merge))
+
+        assertEquals(listOf("from-peer", "gmail"), entryNames(storage.read(user)))
+        assertFalse(
+            File(root, "database/tmp/${VaultStaging.INBOUND_VAULT}").exists(),
+            "a consumed staged vault is deleted, not left to be merged again later",
+        )
+    }
+
+    /**
+     * A reconcile is a read, a decrypt, a merge and an encrypt — hundreds of milliseconds in which
+     * the person can save an entry in the foreground. The publish used to be unconditional, so that
+     * entry was computed away: it existed in the bytes the reconcile never re-read, and the write
+     * put the older set back.
+     *
+     * The interfering storage below saves a row immediately after the reconcile reads the vault,
+     * which is precisely the window. The compare-and-swap has to notice and re-run the merge against
+     * what actually landed.
+     */
+    @Test
+    fun `a merge keeps an entry saved while it was being computed`() = runBlocking<Unit> {
+        storage.create(user, vaultCipher.encryptVault(json(entry("gmail")), sessionKey))
+        stageInbound(vaultCipher.encryptVault(json(entry("from-peer")), sessionKey))
+        val interfering = InterferingStorage(storage) {
+            storage.write(user, vaultCipher.encryptVault(json(entry("gmail"), entry("typed-just-now")), sessionKey))
+        }
+
+        assertIs<Outcome.Success<Unit>>(repository(storage = interfering).executeReconcileAction(ReconcileAction.Merge))
+
+        assertEquals(
+            listOf("from-peer", "gmail", "typed-just-now"),
+            entryNames(storage.read(user)),
+            "the foreground save must survive the reconcile that ran across it",
+        )
+    }
+
+    /**
+     * Overwrite means "take the peer's copy", and it still does after a retry — the guard here is
+     * that adding the compare-and-swap did not quietly turn Overwrite into a merge.
+     */
+    @Test
+    fun `an overwrite still takes the peer copy when the vault changed underneath it`() = runBlocking<Unit> {
+        storage.create(user, vaultCipher.encryptVault(json(entry("gmail")), sessionKey))
+        stageInbound(vaultCipher.encryptVault(json(entry("from-peer")), sessionKey))
+        val interfering = InterferingStorage(storage) {
+            storage.write(user, vaultCipher.encryptVault(json(entry("gmail"), entry("typed-just-now")), sessionKey))
+        }
+
+        assertIs<Outcome.Success<Unit>>(
+            repository(storage = interfering).executeReconcileAction(ReconcileAction.Overwrite),
+        )
+
+        assertEquals(listOf("from-peer"), entryNames(storage.read(user)))
+    }
+
     private fun repository(storage: PasswordDatabaseStorage = this.storage) = FileTransferRepository(
         platform = platform,
         coroutineScopeFacade = ImmediateScopeFacade(),
@@ -561,6 +632,35 @@ class TransferVaultFormatTest {
     private fun stage(bytes: ByteArray) {
         File(root, "database/tmp").mkdirs()
         File(root, "database/tmp/${user.hashCode()}").writeBytes(bytes)
+    }
+
+    /** Where the receive handler actually puts an inbound password database — see [VaultStaging]. */
+    private fun stageInbound(bytes: ByteArray) {
+        File(root, "database/tmp").mkdirs()
+        File(root, "database/tmp/${VaultStaging.INBOUND_VAULT}").writeBytes(bytes)
+    }
+
+    /**
+     * Saves an entry in the gap between the reconcile's read and its publish, once.
+     *
+     * Hooked on `read` rather than driven from another thread because that is the deterministic form
+     * of the same race: whatever the reconcile is about to compute from is already stale by the time
+     * it has it. Only the first read interferes, so the retry sees a settled vault and can finish.
+     */
+    private class InterferingStorage(
+        private val delegate: PasswordDatabaseStorage,
+        private val onFirstRead: () -> Unit,
+    ) : PasswordDatabaseStorage by delegate {
+        private var interfered = false
+
+        override fun read(username: String): ByteArray {
+            val bytes = delegate.read(username)
+            if (!interfered) {
+                interfered = true
+                onFirstRead()
+            }
+            return bytes
+        }
     }
 
     /**

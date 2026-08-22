@@ -54,86 +54,105 @@ internal class VaultReconciler(
                 var failedCount = 0
 
                 tmpDirFile.listFiles()?.forEach { newDb ->
-                    if (newDb.name == user.userName.hashCode().toString() && passwordDatabaseStorage.exists(user.userName)) {
+                    if (VaultStaging.isStagedVault(newDb.name, user.userName) && passwordDatabaseStorage.exists(user.userName)) {
                         val result = runCatching {
                             val newJsonString = openVault(newDb.readBytes()).decodeToString()
-                            val existing = passwordDatabaseStorage.read(user.userName)
+                            // Read, merge and publish under a compare-and-swap, retried - the shape
+                            // LocalPasswordRepository.mutateVault uses for every other vault write.
+                            // This path used to read the vault, spend a decrypt, a merge and an
+                            // encrypt on it, and then write unconditionally: an entry saved in the
+                            // foreground during those milliseconds was computed from bytes that were
+                            // no longer the truth, and publishing anyway is how it disappeared.
+                            var published = false
+                            repeat(PUBLISH_ATTEMPTS) { attempt ->
+                                if (published) return@repeat
+                                val existing = passwordDatabaseStorage.read(user.userName)
 
-                            // Both sides are stabilised before anything is keyed or written. The
-                            // staged file can come from a build that has no uuid field at all, and
-                            // taking its rows verbatim would publish a vault whose entries have no
-                            // identity — silently discarding the identities the local rows already
-                            // carry, and handing the next rename a duplicate. Deriving here reaches
-                            // the same values the peer derives for itself.
-                            val entries = if (reconcileAction == ReconcileAction.Merge) {
-                                val curJsonString = openVault(existing).decodeToString()
+                                // Both sides are stabilised before anything is keyed or written. The
+                                // staged file can come from a build that has no uuid field at all, and
+                                // taking its rows verbatim would publish a vault whose entries have no
+                                // identity — silently discarding the identities the local rows already
+                                // carry, and handing the next rename a duplicate. Deriving here reaches
+                                // the same values the peer derives for itself.
+                                val entries = if (reconcileAction == ReconcileAction.Merge) {
+                                    val curJsonString = openVault(existing).decodeToString()
 
-                                // VaultJson (lenient on unknown keys): the staged file can come from
-                                // a build one field ahead of this one — see VaultJson's KDoc.
-                                val curEntries =
-                                    entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(curJsonString))
-                                val newEntries =
-                                    entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(newJsonString))
+                                    // VaultJson (lenient on unknown keys): the staged file can come from
+                                    // a build one field ahead of this one — see VaultJson's KDoc.
+                                    val curEntries =
+                                        entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(curJsonString))
+                                    val newEntries =
+                                        entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(newJsonString))
 
-                                // Keyed on uuid, like LocalPasswordRepository.mergePasswordEntries:
-                                // on two migrated vaults the uuid is a relabelling of entryName, so
-                                // this is the same merge it has always been, and it stops being the
-                                // same one only for entries created after the upgrade.
-                                //
-                                // The pairwise decision is mergeEntry, shared with that method rather
-                                // than spelled out again here. This is the second of the two merge
-                                // sites, and every rule that has to hold whichever copy wins - the
-                                // tombstone check, the activity union, the createdAt minimum - is a
-                                // rule that used to have to be written into both arms of both sites
-                                // by hand, where an else arm that does nothing looks perfectly
-                                // correct. See mergeEntry's KDoc.
-                                val byUuid = curEntries.associateBy { it.uuid }.toMutableMap()
-                                for (pass in newEntries) {
-                                    val existingEntry = byUuid[pass.uuid]
-                                    byUuid[pass.uuid] = if (existingEntry == null) pass else mergeEntry(existingEntry, pass)
-                                }
-                                byUuid.values.toList()
-                                    .withoutExpiredTombstones(Clock.System.now().toEpochMilliseconds())
-                                    .sortedBy { it.entryName.lowercase() }
-                                    .withDisplayOrdinals()
-                            } else {
-                                // Overwrite: the staged rows verbatim, local activity and all - and
-                                // the peer's tombstones with them, because "take theirs" includes
-                                // their deletions. That is inherent to what Overwrite means, not a
-                                // gap this schema step missed; there is no local row left to union
-                                // against. Expiry is left to the next read, which reaps on a path
-                                // that already writes.
-                                entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(newJsonString))
-                            }
-
-                            // A reconcile that converts a legacy vault owes the user the same
-                            // downgrade copy a login does — this is the one write path that can
-                            // replace an RSA-wrapped vault without ever going through
-                            // LocalPasswordRepository.
-                            //
-                            // Merge aborts if the copy cannot be written. The local vault decrypted
-                            // a few lines above, so there is something to lose, and refusing costs
-                            // the user only a retry — which is the compatibility policy's rule: no
-                            // suite-5 vault replaces a legacy one without `.premigration.v2` beside
-                            // it. Overwrite stays best-effort because discarding the local vault is
-                            // the entire point of it: it may not decrypt at all, and failing the
-                            // action would leave the user unable to take the peer's copy.
-                            if (!isSuiteFiveVault(existing)) {
-                                runCatching { passwordDatabaseStorage.retainPreMigration(user.userName, existing) }
-                                    .onFailure { failure ->
-                                        KLogger.e(failure) { "reconcile: could not retain the pre-migration vault" }
-                                        if (reconcileAction == ReconcileAction.Merge) throw failure
+                                    // Keyed on uuid, like LocalPasswordRepository.mergePasswordEntries:
+                                    // on two migrated vaults the uuid is a relabelling of entryName, so
+                                    // this is the same merge it has always been, and it stops being the
+                                    // same one only for entries created after the upgrade.
+                                    //
+                                    // The pairwise decision is mergeEntry, shared with that method rather
+                                    // than spelled out again here. This is the second of the two merge
+                                    // sites, and every rule that has to hold whichever copy wins - the
+                                    // tombstone check, the activity union, the createdAt minimum - is a
+                                    // rule that used to have to be written into both arms of both sites
+                                    // by hand, where an else arm that does nothing looks perfectly
+                                    // correct. See mergeEntry's KDoc.
+                                    val byUuid = curEntries.associateBy { it.uuid }.toMutableMap()
+                                    for (pass in newEntries) {
+                                        val existingEntry = byUuid[pass.uuid]
+                                        byUuid[pass.uuid] = if (existingEntry == null) pass else mergeEntry(existingEntry, pass)
                                     }
+                                    byUuid.values.toList()
+                                        .withoutExpiredTombstones(Clock.System.now().toEpochMilliseconds())
+                                        .sortedBy { it.entryName.lowercase() }
+                                        .withDisplayOrdinals()
+                                } else {
+                                    // Overwrite: the staged rows verbatim, local activity and all - and
+                                    // the peer's tombstones with them, because "take theirs" includes
+                                    // their deletions. That is inherent to what Overwrite means, not a
+                                    // gap this schema step missed; there is no local row left to union
+                                    // against. Expiry is left to the next read, which reaps on a path
+                                    // that already writes.
+                                    entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(newJsonString))
+                                }
+
+                                // A reconcile that converts a legacy vault owes the user the same
+                                // downgrade copy a login does — this is the one write path that can
+                                // replace an RSA-wrapped vault without ever going through
+                                // LocalPasswordRepository.
+                                //
+                                // Merge aborts if the copy cannot be written. The local vault decrypted
+                                // a few lines above, so there is something to lose, and refusing costs
+                                // the user only a retry — which is the compatibility policy's rule: no
+                                // suite-5 vault replaces a legacy one without `.premigration.v2` beside
+                                // it. Overwrite stays best-effort because discarding the local vault is
+                                // the entire point of it: it may not decrypt at all, and failing the
+                                // action would leave the user unable to take the peer's copy.
+                                if (!isSuiteFiveVault(existing)) {
+                                    runCatching { passwordDatabaseStorage.retainPreMigration(user.userName, existing) }
+                                        .onFailure { failure ->
+                                            KLogger.e(failure) { "reconcile: could not retain the pre-migration vault" }
+                                            if (reconcileAction == ReconcileAction.Merge) throw failure
+                                        }
+                                }
+
+                                val newData = VaultJson.encodeToString(entries)
+                                val sealed = sealAndVerify(user.userName, newData.toByteArray(), sessionKey())
+                                if (passwordDatabaseStorage.replaceIfUnchanged(user.userName, existing, sealed)) {
+                                    published = true
+                                } else {
+                                    KLogger.w {
+                                        "reconcile: the vault changed underneath this action - applying it to the " +
+                                            "newer copy instead (attempt ${attempt + 1})"
+                                    }
+                                }
+
                             }
-
-                            val newData = VaultJson.encodeToString(entries)
-                            val session = sessionKey()
-                            passwordDatabaseStorage.write(
-                                user.userName,
-                                portableVaultFormat?.seal(user.userName, newData.toByteArray(), session)
-                                    ?: vaultCipher.encryptVault(newData.toByteArray(), session),
-                            )
-
+                            // Never delete the staged copy on failure: it is the peer's vault, and
+                            // the user asked for it to be applied. Reporting the failure leaves the
+                            // action retryable; deleting would make the loss permanent.
+                            check(published) {
+                                "reconcile gave up after $PUBLISH_ATTEMPTS attempts - nothing was written"
+                            }
                             newDb.delete()
                         }.onFailure {
                             if (it is CancellationException) throw it
@@ -177,6 +196,25 @@ internal class VaultReconciler(
         return vaultCipher.decryptVault(bytes, sessionKey(), legacyKey).plaintext
     }
 
+    /**
+     * Seal, then reopen what was sealed and check it round-trips, before anything is published.
+     *
+     * The same guard [ai.passman.platform.repository.LocalPasswordRepository] applies to its own
+     * writes, and for the same reason: a vault that cannot be reopened is indistinguishable from a
+     * good one until the next login, by which point the vault it replaced is gone. This path is the
+     * other writer of the live vault, so it owes the user the identical guarantee.
+     */
+    private fun sealAndVerify(username: String, plaintext: ByteArray, session: VaultSessionKey): ByteArray {
+        val portable = portableVaultFormat
+        val sealed = portable?.seal(username, plaintext, session) ?: vaultCipher.encryptVault(plaintext, session)
+        val reopened = portable?.open(username, sealed, session)
+            ?: vaultCipher.decryptVault(sealed, session) { null }.plaintext
+        check(reopened.contentEquals(plaintext)) {
+            "the sealed vault did not reopen to the plaintext it was built from"
+        }
+        return sealed
+    }
+
     /** True for a "PMNV" version-1 suite-5 envelope — the current at-rest vault format. */
     private fun isSuiteFiveVault(bytes: ByteArray): Boolean =
         bytes.size > SUITE_OFFSET &&
@@ -185,6 +223,13 @@ internal class VaultReconciler(
             bytes[SUITE_OFFSET] == SUITE_VAULT
 
     private companion object {
+        /**
+         * Mirrors `LocalPasswordRepository.PUBLISH_ATTEMPTS`, which is file-private there. Three
+         * losses in a row against a single foreground save is not contention, it is a bug worth
+         * failing on.
+         */
+        const val PUBLISH_ATTEMPTS = 3
+
         /** Mirrors `PasswordVaultCipher`'s header layout; only used to decide "is this already v5?". */
         const val SUITE_OFFSET = 5
         const val SUITE_VAULT: Byte = 5
