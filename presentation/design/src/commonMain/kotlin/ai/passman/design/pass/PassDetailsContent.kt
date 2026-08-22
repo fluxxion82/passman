@@ -31,7 +31,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -93,12 +92,10 @@ fun PassDetailsContent(
     val letterColor = MaterialTheme.colorScheme.onSurface
     val symbolColor = MaterialTheme.passmanColors.warning
     // View-mode reveal for the stored password. Edit mode ignores it (see the field below), and
-    // leaving edit mode clears it so the secret the user was editing does not stay on screen
-    // once they are done.
-    var passwordVisible by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(editMode) {
-        if (!editMode) passwordVisible = false
-    }
+    // keying on editMode resets it synchronously when edit mode flips, so the secret the user was
+    // editing does not stay on screen once they are done. Deliberately not rememberSaveable: a
+    // revealed secret must never survive a recreation (restoring `true` would flash plaintext).
+    var passwordVisible by remember(editMode) { mutableStateOf(false) }
     Column(
         modifier = modifier
             // Without ime padding the soft keyboard covers the lower fields and the save button.
@@ -235,10 +232,13 @@ fun PassDetailsContent(
                     if (editMode) {
                         RegeneratePasswordButton(onClick = onReGenPass)
                     } else {
+                        // The field itself is disabled in view mode, so this toggle is the only
+                        // keyboard-reachable way to reveal the password.
                         PasswordVisibilityToggle(
                             visible = passwordVisible,
                             onToggle = { passwordVisible = !passwordVisible },
                             contentDescription = "Toggle password visibility",
+                            focusable = true,
                         )
                     }
                 },

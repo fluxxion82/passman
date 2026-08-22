@@ -12,19 +12,23 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusProperties
 
 /**
- * Trailing eye icon for password fields. Deliberately excluded from focus traversal: Tab through a
- * form should step field → field → primary button, not stop on every decorative trailing icon.
- * Mouse and touch still reach it.
+ * Trailing eye icon for password fields. Deliberately excluded from focus traversal by default:
+ * Tab through a form should step field → field → primary button, not stop on every decorative
+ * trailing icon. Mouse and touch still reach it.
+ *
+ * [focusable] opts a caller back into the tab ring. Only for fields that are themselves disabled
+ * or otherwise unfocusable, where the toggle is the sole keyboard path to the secret.
  */
 @Composable
 fun PasswordVisibilityToggle(
     visible: Boolean,
     onToggle: () -> Unit,
     contentDescription: String = "password visibility",
+    focusable: Boolean = false,
 ) {
     IconButton(
         onClick = onToggle,
-        modifier = Modifier.focusProperties { canFocus = false },
+        modifier = if (focusable) Modifier else Modifier.focusProperties { canFocus = false },
     ) {
         Icon(
             imageVector = if (visible) Icons.Filled.Visibility else Icons.Filled.VisibilityOff,
