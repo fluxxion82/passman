@@ -140,11 +140,7 @@ fun AddEntryContent(
                 fieldThreeTextState.value = it
             },
             colors = passmanTextFieldColors(),
-//            visualTransformation = if (passwordVisibility) {
-//                VisualTransformation.None
-//            } else {
-//                PasswordVisualTransformation()
-//            },
+            // Deliberately unmasked: the user needs to see what is generated and what is saved.
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
             trailingIcon = {
                 RegeneratePasswordButton(onClick = onReGenPass)
