@@ -6,6 +6,7 @@ import ai.passman.keys.model.EDDSA
 import ai.passman.domain.base.model.Outcome
 import java.io.File
 import java.nio.file.Files
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
@@ -80,6 +81,71 @@ class PgpClientTest : BaseTest() {
 
             is Outcome.Error -> assertTrue(false, outcomeSign.message)
         }
+    }
+
+    /**
+     * Decryption used to reassemble the plaintext line by line and then delete "the trailing
+     * newline" with `deleteAt(indexOf(last()))` — which finds the FIRST occurrence of that
+     * character, not the last. Every multi-line message came back with an interior newline missing,
+     * silently, and an empty message threw because `last()` has nothing to return.
+     */
+    @Test
+    fun `decrypting a multi-line message returns every line`() = runTest {
+        val keys = generateKeyRingFiles("Multiline Test <multi@example.com>", "multi-password")
+
+        for (original in listOf("a\nb", "a\nb\nc", "first\n\nthird", "single", "")) {
+            val encrypted = pgpService.encryptPgpMessage(original, keys.publicPath)
+            assertTrue(encrypted is Outcome.Success, "encrypt failed for ${original.replace("\n", "\\n")}")
+
+            val decrypted = pgpService.decryptPgpMessage(encrypted.value, keys.secretPath, "multi-password")
+
+            assertTrue(decrypted is Outcome.Success, "decrypt failed for ${original.replace("\n", "\\n")}")
+            assertEquals(
+                original,
+                decrypted.value,
+                "round trip changed the message ${original.replace("\n", "\\n")}",
+            )
+        }
+    }
+
+    /**
+     * Signing and verifying are reads. They used to `appendBytes("\n")` to the user's own file
+     * first, so signing a document modified it and verifying a signed file grew it by a byte every
+     * time it was checked.
+     */
+    @Test
+    fun `signing and verifying never modify the files they are given`() = runTest {
+        val keys = generateKeyRingFiles("Untouched Test <untouched@example.com>", "untouched-password")
+        val directory = Files.createTempDirectory("pgp_untouched").toFile().apply { deleteOnExit() }
+        val plain = File(directory, "message.txt").apply { writeText("line one\nline two") }
+        val plainBefore = plain.readBytes()
+        val signed = File(directory, "message.txt.asc")
+
+        assertTrue(
+            pgpService.clearSignFile(plain.absolutePath, signed.absolutePath, keys.secretPath, "untouched-password")
+                is Outcome.Success,
+        )
+        assertContentEquals(plainBefore, plain.readBytes(), "signing must not rewrite the document it signed")
+
+        val signedBefore = signed.readBytes()
+        assertTrue(pgpService.verifyClearSignatureFile(signed.absolutePath, keys.publicPath) is Outcome.Success)
+        assertContentEquals(signedBefore, signed.readBytes(), "verifying must not rewrite the signature it read")
+
+        // Twice, because the old code's damage was cumulative: each verification appended a byte.
+        assertTrue(pgpService.verifyClearSignatureFile(signed.absolutePath, keys.publicPath) is Outcome.Success)
+        assertContentEquals(signedBefore, signed.readBytes())
+
+        val encrypted = File(directory, "message.txt.gpg")
+        assertTrue(
+            pgpService.signAndEncryptFile(
+                plain.absolutePath,
+                encrypted.absolutePath,
+                keys.publicPath,
+                keys.secretPath,
+                "untouched-password",
+            ) is Outcome.Success,
+        )
+        assertContentEquals(plainBefore, plain.readBytes(), "sign-and-encrypt must not rewrite its input either")
     }
 
     @Test

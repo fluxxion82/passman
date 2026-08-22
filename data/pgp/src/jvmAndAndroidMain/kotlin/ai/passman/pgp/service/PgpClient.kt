@@ -105,6 +105,16 @@ class PgpClient {
         )
     }
 
+    /**
+     * The bytes with one trailing newline, added only if there is not one already.
+     *
+     * Clear-signing canonicalises the text it covers, and a document with no final newline signs to
+     * something a verifier reconstructs differently — which is why this was here at all. It stays,
+     * as a copy: what it must never do is edit the file on disk.
+     */
+    private fun ByteArray.withTrailingNewline(): ByteArray =
+        if (isNotEmpty() && last() == NEWLINE) this else this + NEWLINE
+
     fun decryptPgpMessage(encryptedText: String, secretKeyPath: String, keyPassword: String): Outcome<String> {
         return runCatching {
             val cryptedText = ByteArrayInputStream(encryptedText.toByteArray())
@@ -113,18 +123,14 @@ class PgpClient {
             val secretKey = PgpKeys.loadSecretKeyRing(secretKeyPath)
             PgpHelper.decryptFile(cryptedText, plainText, secretKey, keyPassword)
 
-            val plain = ByteArrayInputStream(plainText.toByteArray())
-
-            val contentBuilder = StringBuilder()
-            BufferedReader(InputStreamReader(plain)).use { br ->
-                var line: String?
-                while (br.readLine().also { line = it } != null) {
-                    contentBuilder.append(line).append("\n")
-                }
-                contentBuilder.deleteAt(contentBuilder.indexOf(contentBuilder.last()))
-            }
-
-            Outcome.Success(contentBuilder.toString())
+            // The decrypted bytes, decoded — not reassembled line by line.
+            //
+            // The old loop appended "\n" after every line and then tried to drop the one it had
+            // added with `deleteAt(indexOf(last()))`. `last()` is that trailing newline and
+            // `indexOf` finds the FIRST one, so every multi-line message came back with an interior
+            // line break missing; on an empty message `last()` threw. Decoding the bytes is also the
+            // only way the plaintext survives verbatim: the reader silently turned CRLF into LF.
+            Outcome.Success(plainText.toByteArray().decodeToString())
         }.onFailure {
             KLogger.e(it) { "failed to decrypt message, ${it.message}" }
         }.getOrDefault(
@@ -170,8 +176,14 @@ class PgpClient {
         return runCatching {
             val privKey = PgpKeys.readSecretKey(privateKeyPath)
             val fileToSign = File(plainFilePath)
-            fileToSign.appendBytes("\n".encodeToByteArray())
-            val signed = PgpHelper.clearSign(fileToSign.readBytes(), privKey, keyPassword.toCharArray(), "SHA512")
+            // The newline goes on the bytes being signed, never on the user's file. This used to
+            // `appendBytes` to the document itself, so signing something modified it.
+            val signed = PgpHelper.clearSign(
+                fileToSign.readBytes().withTrailingNewline(),
+                privKey,
+                keyPassword.toCharArray(),
+                "SHA512",
+            )
             val signedFile = File(newFilePath) // createNewFileWithAppendedName(plainFilePath, "signed")
             signedFile.writeBytes(signed)
             Outcome.Success(signedFile.absolutePath)
@@ -223,7 +235,9 @@ class PgpClient {
     fun verifyClearSignatureFile(filePath: String, publicKeyPath: String): Outcome<Unit> {
         return runCatching {
             val file = File(filePath)
-            file.appendBytes("\n".encodeToByteArray())
+            // Verification is a read. It used to append a newline to the signed file first, which
+            // grew the file by a byte on every check — cumulative damage to the very artifact whose
+            // integrity was being confirmed.
             if (PgpHelper.verifyClearSign(file.readBytes(), publicKeyPath)) {
                 Outcome.Success(Unit)
             } else {
@@ -286,11 +300,18 @@ class PgpClient {
             val publicKeyIn = PgpKeys.readPublicKey(publicKeyPath)
 
             val plainFile = File(plainFilePath)
-            plainFile.appendBytes("\n".encodeToByteArray())
 
             // val encryptedFile = createNewFileWithAppendedName(plainFilePath, "encrypted_signed")
             val encryptedFile = File(newFilePath)
-            val resultBytes = PgpHelper.signAndEncrypt(plainFile.readBytes(), privateKeyIn, keyPassword, publicKeyIn, true)
+            // In memory, like the clear-sign path: the document being encrypted is not this
+            // method's to rewrite.
+            val resultBytes = PgpHelper.signAndEncrypt(
+                plainFile.readBytes().withTrailingNewline(),
+                privateKeyIn,
+                keyPassword,
+                publicKeyIn,
+                true,
+            )
             encryptedFile.writeBytes(resultBytes)
 
             Outcome.Success(encryptedFile.absolutePath)
@@ -605,5 +626,9 @@ class PgpClient {
         val armoredPrivateKeyOutputStream = ArmoredOutputStream(FileOutputStream(File(newPrivateKeyFilePath)))
         newSecretKeyRing.encode(armoredPrivateKeyOutputStream)
         armoredPrivateKeyOutputStream.close()
+    }
+
+    private companion object {
+        const val NEWLINE: Byte = '\n'.code.toByte()
     }
 }
