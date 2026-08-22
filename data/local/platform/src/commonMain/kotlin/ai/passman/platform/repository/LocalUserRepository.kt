@@ -41,6 +41,27 @@ import org.koin.mp.KoinPlatform
 private const val SALT_BYTES = 48
 
 /**
+ * The one form of a master password that ever reaches a KDF, a keyring wrap, or a biometric seal.
+ *
+ * `LoginUser` and `SignUpUser` `trim()` the typed password before calling in, so every credential on
+ * disk is the trimmed form; `ChangeUserPassword` and `VerifyMasterPassword` trim for the same reason.
+ * The repository trims **again**, at every public method that takes a master password, because the
+ * use cases are callers and not the operation: anything that reaches this class without going
+ * through them — a test, a future sync handshake, a debug console — would otherwise store `"new "`
+ * while the next login derives from `"new"`, and since a completed change retires the biometric
+ * enrolment there would be no second way in. Four copies of `.trim()` upstream do not protect a
+ * fifth caller; this does, and it makes the invariant *the repository's* rather than a convention
+ * every caller has to know. Applied at the boundary — not inside [LocalUserRepository.verifiedCredentials]
+ * or `hashPassword` — because the password also feeds the keyring (`createSession`, `unlockSession`,
+ * `rewrapSession`), the legacy identity-store probe, and the enrolment, and one normalisation at the
+ * entry point is the only way all of those are guaranteed to see the same string.
+ *
+ * Validation (length, username, repetition) stays in `ChangeUserPassword`; this is only the
+ * normalisation that has to hold for the credential to be matchable at all.
+ */
+private fun normalizeMasterPassword(password: String): String = password.trim()
+
+/**
  * Account bootstrap: signup, login, and the migration that moves an existing account's PKCS#12
  * identity store off the login password.
  *
@@ -122,6 +143,7 @@ class LocalUserRepository(
      * device inherits them by syncing.
      */
     override suspend fun signup(username: String, password: String): Outcome<AppUser> = withContext(coroutinesContextFacade.io) {
+        val masterPassword = normalizeMasterPassword(password)
         // Before anything is created. The old order created the keystore and *then* checked for an
         // existing account, which already clobbered a live account's .pfx on a name collision; with
         // rollback in the picture that would now also delete it.
@@ -130,20 +152,21 @@ class LocalUserRepository(
         }
 
         passmanSessionScope(userPreferences.getSessionId()) { scope ->
-            bootstrapAccount(scope, username, password)
+            bootstrapAccount(scope, username, masterPassword)
         } ?: Outcome.Error("Failed to create scope", AuthFailure.SignupFailure)
     }
 
     override suspend fun login(username: String, password: String): Outcome<AppUser> = withContext(coroutinesContextFacade.io) {
         KLogger.d { "login: username=$username" }
+        val masterPassword = normalizeMasterPassword(password)
 
-        val storedCredentials = when (val verified = verifiedCredentials(username, password)) {
+        val storedCredentials = when (val verified = verifiedCredentials(username, masterPassword)) {
             is Outcome.Error -> return@withContext verified
             is Outcome.Success -> verified.value
         }
 
         passmanSessionScope(userPreferences.getSessionId()) { scope ->
-            openSession(scope, username, password) {
+            openSession(scope, username, masterPassword) {
                 Outcome.Success(AppUser.LoggedIn(userName = username, password = storedCredentials))
             }
         } ?: Outcome.Error("Failed to create scope", AuthFailure.LoginFailure)
@@ -183,9 +206,13 @@ class LocalUserRepository(
      * password?" without signing anybody in.
      */
     override suspend fun enable(username: String, password: String): Outcome<Unit> = withContext(coroutinesContextFacade.io) {
-        when (val verified = verifiedCredentials(username, password)) {
+        // The normalised form is what gets sealed, not what was typed: the enrolment is replayed
+        // through [login], and it must be *the* credential rather than a string that happens to
+        // normalise to it.
+        val masterPassword = normalizeMasterPassword(password)
+        when (val verified = verifiedCredentials(username, masterPassword)) {
             is Outcome.Error -> verified
-            is Outcome.Success -> biometricUnlock.enroll(username, password)
+            is Outcome.Success -> biometricUnlock.enroll(username, masterPassword)
         }
     }
 
@@ -246,13 +273,15 @@ class LocalUserRepository(
     override suspend fun changeUserPassword(oldPassword: String, newPassword: String): Outcome<AppUser> = withContext(coroutinesContextFacade.io) {
         val user = userPreferences.getUser() as? AppUser.LoggedIn
             ?: return@withContext Outcome.Error("not signed in", AuthFailure.GeneralAuthFailure("not signed in"))
+        val currentPassword = normalizeMasterPassword(oldPassword)
+        val nextPassword = normalizeMasterPassword(newPassword)
 
         // Check the old password explicitly. It used to be checked only as a side effect of unlocking
         // the identity store with it, and that side effect is gone: the store's password is derived
         // from a master key that is already unwrapped in this session, so without this every path
         // below would succeed for someone at an unlocked screen who does not know the current
         // password.
-        val previousCredential = when (val verified = verifiedCredentials(user.userName, oldPassword)) {
+        val previousCredential = when (val verified = verifiedCredentials(user.userName, currentPassword)) {
             is Outcome.Error -> return@withContext verified
             is Outcome.Success -> verified.value
         }
@@ -264,7 +293,7 @@ class LocalUserRepository(
             // If the store somehow never migrated, finish that first. Persisting a new credential
             // while the store is still on the *old* login password would strand it: after the
             // change, neither the derived password nor the new login password opens it.
-            val storePassword = resolveIdentityStorePassword(user.userName, sessionKey, oldPassword)
+            val storePassword = resolveIdentityStorePassword(user.userName, sessionKey, currentPassword)
             if (storePassword != vaultCipher.identityStorePassword(sessionKey).value) {
                 KLogger.e { "changeUserPassword: identity store is not on the derived password - aborting" }
                 return@passmanSessionScope Outcome.Error(
@@ -297,7 +326,7 @@ class LocalUserRepository(
                 // Step 1. Nothing the account depends on has moved yet, so every failure below this
                 // point and above the commit is undone by deleting one file.
                 val staged = runCatching {
-                    val bytes = vaultCipher.rewrapSession(sessionKey, newPassword)
+                    val bytes = vaultCipher.rewrapSession(sessionKey, nextPassword)
                     keyringRepository.writeNext(user.userName, bytes)
                     // Read back and unwrap before anything is committed against it: a staged
                     // generation the new password cannot open must never become the live keyring.
@@ -305,7 +334,7 @@ class LocalUserRepository(
                     // exposes the key.
                     val readBack = keyringRepository.readNext(user.userName)
                         ?: error("the staged keyring vanished")
-                    val verified = vaultCipher.unlockSession(readBack, newPassword)
+                    val verified = vaultCipher.unlockSession(readBack, nextPassword)
                     try {
                         check(vaultCipher.identityStorePassword(verified).value == storePassword) {
                             "the staged keyring holds a different device master key"
@@ -324,7 +353,7 @@ class LocalUserRepository(
 
                 // Step 2. The commit. Both generations are on disk while this runs, so a crash inside
                 // it lands on a state the next login can finish either way.
-                val changed = buildLoggedInUser(user.userName, newPassword)
+                val changed = buildLoggedInUser(user.userName, nextPassword)
                 val committed = runCatching { userPreferences.upsert(changed) }
                 committed.exceptionOrNull()?.let { failure ->
                     KLogger.e(failure) { "changeUserPassword: could not persist the new credential - discarding the staged keyring" }
@@ -400,7 +429,7 @@ class LocalUserRepository(
         withContext(coroutinesContextFacade.io) {
             // Through the same credential check a login runs, so a re-auth prompt cannot drift from
             // what actually unlocks the account — including the legacy-KDF handling inside it.
-            verifiedCredentials(username, password) is Outcome.Success
+            verifiedCredentials(username, normalizeMasterPassword(password)) is Outcome.Success
         }
 
     private suspend fun verifiedCredentials(username: String, password: String): Outcome<Password> {

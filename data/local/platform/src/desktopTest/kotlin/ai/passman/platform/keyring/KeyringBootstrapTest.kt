@@ -1185,6 +1185,87 @@ class KeyringBootstrapTest {
         assertIs<Outcome.Success<AppUser>>(repository.login(user, loginPassword), "the old password must still work")
     }
 
+    // ------------------------------------------------- master-password normalisation
+
+    /**
+     * The repository is the operation, so it owns the credential invariant that the use cases
+     * (`LoginUser`, `SignUpUser`, `ChangeUserPassword`, `VerifyMasterPassword`) each restate: the
+     * password is `trim()`ed before it touches a KDF. Any caller that reaches the repository without
+     * going through a use case — a test, a future sync handshake, a debug console — would otherwise
+     * store `"new "` while the next login derives from `"new"`, and because a completed change
+     * retires the biometric enrolment, nothing would open the account again.
+     *
+     * Every test in this section therefore proves the same thing from a different entry point: the
+     * stored credential and the keyring wrap are the trimmed form, whatever the caller passed.
+     */
+    @Test
+    fun `changing the password to an untrimmed string stores the form the login path derives`() = runBlocking<Unit> {
+        val repository = repository()
+        assertIs<Outcome.Success<AppUser>>(signup(repository))
+
+        val outcome = repository.changeUserPassword(loginPassword, "$newPassword ")
+
+        assertIs<Outcome.Success<AppUser>>(outcome)
+        prefs.upsert(outcome.value)
+        repository.logout()
+        assertIs<Outcome.Success<AppUser>>(repository.login(user, newPassword), "the trimmed form must open the account")
+        repository.logout()
+        assertIs<Outcome.Success<AppUser>>(repository.login(user, "$newPassword "), "the untrimmed form must open it too")
+    }
+
+    @Test
+    fun `changing the password accepts the current password with surrounding whitespace`() = runBlocking<Unit> {
+        val repository = repository()
+        assertIs<Outcome.Success<AppUser>>(signup(repository))
+
+        val outcome = repository.changeUserPassword(" $loginPassword ", newPassword)
+
+        assertIs<Outcome.Success<AppUser>>(outcome)
+        prefs.upsert(outcome.value)
+        repository.logout()
+        assertIs<Outcome.Success<AppUser>>(repository.login(user, newPassword))
+    }
+
+    @Test
+    fun `signup with an untrimmed password stores the form the login path derives`() = runBlocking<Unit> {
+        val repository = repository()
+        val created = repository.signup(user, "$loginPassword ")
+        assertIs<Outcome.Success<AppUser>>(created)
+        prefs.upsert(created.value)
+        repository.logout()
+
+        assertIs<Outcome.Success<AppUser>>(repository.login(user, loginPassword), "the trimmed form must open the account")
+        repository.logout()
+        assertIs<Outcome.Success<AppUser>>(repository.login(user, " $loginPassword"), "any whitespace variant must open it")
+    }
+
+    @Test
+    fun `verifyMasterPassword accepts the stored password with surrounding whitespace`() = runBlocking<Unit> {
+        val repository = repository()
+        assertIs<Outcome.Success<AppUser>>(signup(repository))
+
+        assertTrue(repository.verifyMasterPassword(user, " $loginPassword "))
+        assertFalse(repository.verifyMasterPassword(user, "$loginPassword x"), "trimming must not loosen the check")
+    }
+
+    /**
+     * The enrolment is the one copy of the master password the repository makes, and `bioLogin`
+     * replays it through `login`. Sealing the raw string would work today only because `login`
+     * trims on the way back in; sealing the normalised form means the enrolment is exactly the
+     * credential, not something that happens to normalise to it.
+     */
+    @Test
+    fun `enabling biometric unlock with an untrimmed password seals the normalised form`() = runBlocking<Unit> {
+        val repository = repository()
+        assertIs<Outcome.Success<AppUser>>(signup(repository))
+
+        assertIs<Outcome.Success<Unit>>(repository.enable(user, "$loginPassword "))
+
+        assertEquals(listOf(loginPassword), bioAuth.enrolledSecrets, "the sealed copy must be the trimmed credential")
+        repository.logout()
+        assertIs<Outcome.Success<AppUser>>(repository().bioLogin(user))
+    }
+
     @Test
     fun `changing the password aborts when the identity store cannot be moved onto the derived password`() = runBlocking<Unit> {
         legacyAccount()
