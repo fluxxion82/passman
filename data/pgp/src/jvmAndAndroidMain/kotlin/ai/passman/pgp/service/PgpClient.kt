@@ -1,5 +1,6 @@
 package ai.passman.pgp.service
 
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.keys.model.DSA
 import ai.passman.keys.model.ELGAMAL
 import ai.passman.keys.model.RSA
@@ -396,7 +397,7 @@ class PgpClient {
         val newPublicKey = if (action != UserIdAction.REMOVE) {
             val pgpPrivateKey = secretKey!!.extractPrivateKey(
                 JcePBESecretKeyDecryptorBuilder()
-                    .setProvider("BC").build(password.toCharArray())
+                    .setProvider(BouncyCastleRegistry.provider).build(password.toCharArray())
             )
 
             val signerBuilder = JcaPGPContentSignerBuilder(publicKey.algorithm, HashAlgorithmTags.SHA256)
@@ -547,7 +548,7 @@ class PgpClient {
 
         val pgpPrivateKey = secretKey!!.extractPrivateKey(
             JcePBESecretKeyDecryptorBuilder()
-                .setProvider("BC").build(passphrase.toCharArray())
+                .setProvider(BouncyCastleRegistry.provider).build(passphrase.toCharArray())
         )
 
         val signerBuilder = BcPGPContentSignerBuilder(publicKey.algorithm, HashAlgorithmTags.SHA256)

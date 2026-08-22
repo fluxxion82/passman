@@ -24,40 +24,40 @@ import org.bouncycastle.operator.jcajce.JcaDigestCalculatorProviderBuilder
 class JvmPortableCmsVaultFormat(
     private val recovery: JvmPortableVaultRecovery,
 ) : PortableVaultFormat {
-    override fun seal(username: String, plaintext: ByteArray, sessionKey: VaultSessionKey): ByteArray = withBouncyCastle {
+    override fun seal(username: String, plaintext: ByteArray, sessionKey: VaultSessionKey): ByteArray {
         val material = recovery.material(username, sessionKey)
         val signed = CMSSignedDataGenerator().run {
             val signer = JcaContentSignerBuilder("SHA256withRSA")
-                .setProvider(BouncyCastleProvider.PROVIDER_NAME)
+                .setProvider(BouncyCastleRegistry.provider)
                 .build(material.privateKey)
             val digests = JcaDigestCalculatorProviderBuilder()
-                .setProvider(BouncyCastleProvider.PROVIDER_NAME)
+                .setProvider(BouncyCastleRegistry.provider)
                 .build()
             addSignerInfoGenerator(JcaSignerInfoGeneratorBuilder(digests).build(signer, material.certificate))
             addCertificates(JcaCertStore(listOf(material.certificate)))
             generate(CMSProcessableByteArray(plaintext), true).encoded
         }
-        CMSEnvelopedDataGenerator().run {
+        return CMSEnvelopedDataGenerator().run {
             addRecipientInfoGenerator(
                 JceKeyTransRecipientInfoGenerator(material.certificate)
-                    .setProvider(BouncyCastleProvider.PROVIDER_NAME),
+                    .setProvider(BouncyCastleRegistry.provider),
             )
             generate(
                 CMSProcessableByteArray(signed),
                 JceCMSContentEncryptorBuilder(CMSAlgorithm.AES256_CBC)
-                    .setProvider(BouncyCastleProvider.PROVIDER_NAME)
+                    .setProvider(BouncyCastleRegistry.provider)
                     .build(),
             ).encoded
         }
     }
 
-    override fun open(username: String, ciphertext: ByteArray, sessionKey: VaultSessionKey): ByteArray = withBouncyCastle {
+    override fun open(username: String, ciphertext: ByteArray, sessionKey: VaultSessionKey): ByteArray {
         val material = recovery.material(username, sessionKey)
         val envelope = CMSEnvelopedData(ciphertext)
         val recipient = envelope.recipientInfos.recipients.singleOrNull()
             ?: throw IllegalArgumentException("portable vault must have exactly one recipient")
         val signedBytes = recipient.getContent(
-            JceKeyTransEnvelopedRecipient(material.privateKey).setProvider(BouncyCastleProvider.PROVIDER_NAME),
+            JceKeyTransEnvelopedRecipient(material.privateKey).setProvider(BouncyCastleRegistry.provider),
         )
         val signed = CMSSignedData(signedBytes)
         val signer = signed.signerInfos.signers.singleOrNull()
@@ -65,21 +65,21 @@ class JvmPortableCmsVaultFormat(
         // Verify against the keyring-pinned certificate rather than trusting whichever certificate
         // the untrusted CMS object carries.  A missing embedded certificate is allowed because the
         // exact signer is already pinned locally.
-        check(signer.verify(JcaSimpleSignerInfoVerifierBuilder().setProvider(BouncyCastleProvider.PROVIDER_NAME).build(material.certificate))) {
+        check(signer.verify(JcaSimpleSignerInfoVerifierBuilder().setProvider(BouncyCastleRegistry.provider).build(material.certificate))) {
             "portable vault signature did not verify"
         }
-        signed.signedContent?.content as? ByteArray
+        return signed.signedContent?.content as? ByteArray
             ?: throw IllegalArgumentException("portable vault has detached or non-byte content")
     }
 
     override fun isPortable(ciphertext: ByteArray): Boolean =
         runCatching { CMSEnvelopedData(ciphertext); true }.getOrDefault(false)
 
-    /**
-     * Every `getInstance(…, "BC")` below is a by-name resolution, and the keystore writers take BC
-     * *out* of the provider list for the duration of a SUN-flavoured operation. [BouncyCastleRegistry]
-     * is what stops the two from interleaving; without it a vault save that landed during a login
-     * probe failed with NoSuchProviderException.
+    /*
+     * Every builder above is handed [BouncyCastleRegistry.provider] as an *instance*, so nothing
+     * here resolves a provider through the global list and no provider lock is needed. That also
+     * keeps the lock order clean: this path takes `keystore/<user>`'s artifact lock (through
+     * `recovery.material`), and the keystore writers take that lock before demoting BouncyCastle —
+     * holding a provider lock across the artifact lock here would have inverted the two.
      */
-    private fun <T> withBouncyCastle(block: () -> T): T = BouncyCastleRegistry.withBouncyCastle(block)
 }

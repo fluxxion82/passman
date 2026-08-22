@@ -129,7 +129,7 @@ class JvmKeyStoreClient : KeystoreClient {
                 }
             }
         }
-        val bcKs = KeyStore.getInstance(KeyStoreType.PKCS12.type, BouncyCastleProvider.PROVIDER_NAME)
+        val bcKs = KeyStore.getInstance(KeyStoreType.PKCS12.type, BouncyCastleRegistry.provider)
         file.inputStream().use { bcKs.load(it, password) }
         KLogger.d { "pkcs12 loaded via ${bcKs.provider.name}" }
         return bcKs
@@ -336,15 +336,14 @@ class JvmKeyStoreClient : KeystoreClient {
         return cipher.doFinal(envelope.ciphertext)
     }
 
-    private fun decryptLegacy(key: Key, ciphertext: ByteArray, cipherIv: ByteArray): ByteArray =
-        BouncyCastleRegistry.withBouncyCastle {
-        val cipher = Cipher.getInstance(key.algorithm, "BC")
+    private fun decryptLegacy(key: Key, ciphertext: ByteArray, cipherIv: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance(key.algorithm, BouncyCastleRegistry.provider)
         if (cipherIv.isNotEmpty()) {
             cipher.init(Cipher.DECRYPT_MODE, key, javax.crypto.spec.IvParameterSpec(cipherIv))
         } else {
             cipher.init(Cipher.DECRYPT_MODE, key)
         }
-        cipher.doFinal(ciphertext)
+        return cipher.doFinal(ciphertext)
     }
 
     private fun newAesKey(): SecretKey = KeyGenerator.getInstance("AES").apply {
@@ -357,19 +356,18 @@ class JvmKeyStoreClient : KeystoreClient {
         SecretKeySpec(rsaCipher(Cipher.DECRYPT_MODE, key).doFinal(wrappedKey), "AES")
 
     /**
-     * Under the shared read lock: this resolves BouncyCastle *by name*, and the demotions above take
-     * it out of the provider list. Interleaving the two is a NoSuchProviderException on whichever
-     * thread loses. See [BouncyCastleRegistry].
+     * The provider as an *instance*, not the name "BC": the demotions in this same class take
+     * BouncyCastle out of the global list, and a by-name lookup that lands in one of those windows
+     * throws NoSuchProviderException. An instance resolves nothing and needs no lock.
      */
-    private fun rsaCipher(mode: Int, key: Key): Cipher = BouncyCastleRegistry.withBouncyCastle {
-        Cipher.getInstance(RSA_OAEP_TRANSFORMATION, "BC").apply {
+    private fun rsaCipher(mode: Int, key: Key): Cipher =
+        Cipher.getInstance(RSA_OAEP_TRANSFORMATION, BouncyCastleRegistry.provider).apply {
             init(
                 mode,
                 key,
                 OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT),
             )
         }
-    }
 
     private fun keyType(key: Key): Byte = when (key.algorithm.uppercase(Locale.ROOT)) {
         "RSA" -> RSA_ENVELOPE_KEY_TYPE

@@ -208,14 +208,14 @@ class JvmPortableVaultRecovery(
 
     private fun keyStore(file: File, password: String): KeyStore {
         ensureBouncyCastle()
-        return KeyStore.getInstance("PKCS12", BouncyCastleProvider.PROVIDER_NAME).apply {
+        return KeyStore.getInstance("PKCS12", BouncyCastleRegistry.provider).apply {
             file.inputStream().use { load(it, password.toCharArray()) }
         }
     }
 
     private fun keyStore(bytes: ByteArray, password: String): KeyStore {
         ensureBouncyCastle()
-        return KeyStore.getInstance("PKCS12", BouncyCastleProvider.PROVIDER_NAME).apply {
+        return KeyStore.getInstance("PKCS12", BouncyCastleRegistry.provider).apply {
             ByteArrayInputStream(bytes).use { load(it, password.toCharArray()) }
         }
     }

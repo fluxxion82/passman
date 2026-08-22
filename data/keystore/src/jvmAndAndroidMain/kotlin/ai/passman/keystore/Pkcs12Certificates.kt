@@ -35,10 +35,10 @@ object Pkcs12Certificates {
             )
         }
         val signer = JcaContentSignerBuilder("SHA256withRSA")
-            .setProvider(BouncyCastleProvider.PROVIDER_NAME)
+            .setProvider(BouncyCastleRegistry.provider)
             .build(keyPair.private)
         return JcaX509CertificateConverter()
-            .setProvider(BouncyCastleProvider.PROVIDER_NAME)
+            .setProvider(BouncyCastleRegistry.provider)
             .getCertificate(builder.build(signer))
     }
 }

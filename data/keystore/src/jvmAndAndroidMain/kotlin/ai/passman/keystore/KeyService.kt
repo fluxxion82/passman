@@ -166,9 +166,9 @@ object KeyService {
     }
 
     fun createECKeyPair(): KeyPair {
-        // By name, so under the shared read lock — the keystore writers demote BouncyCastle out of
-        // the provider list around SUN-flavoured operations. See BouncyCastleRegistry.
-        val keyPairGenerator = BouncyCastleRegistry.withBouncyCastle { KeyPairGenerator.getInstance("ECDH", "BC") }
+        // The provider instance, not the name: the keystore writers demote BouncyCastle out of the
+        // global list around SUN-flavoured operations, and an instance resolves nothing through it.
+        val keyPairGenerator = KeyPairGenerator.getInstance("ECDH", BouncyCastleRegistry.provider)
         keyPairGenerator.initialize(ECGenParameterSpec("brainpoolp256r1")) // secp521r1 secp256r1 brainpoolP384r1
         return keyPairGenerator.genKeyPair()
     }

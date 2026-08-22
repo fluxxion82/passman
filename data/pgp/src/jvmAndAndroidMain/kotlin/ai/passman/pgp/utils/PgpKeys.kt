@@ -569,7 +569,7 @@ object PgpKeys {
     private fun rsaKeyPairGenerator(): KeyPairGenerator =
         Security.getProvider("AndroidOpenSSL")
             ?.let { KeyPairGenerator.getInstance("RSA", it) }
-            ?: KeyPairGenerator.getInstance("RSA", BouncyCastleProvider.PROVIDER_NAME)
+            ?: KeyPairGenerator.getInstance("RSA", BouncyCastleRegistry.provider)
 
     /**
      * The signer for a new ring's certification signatures. The signature bytes are identical
@@ -606,7 +606,7 @@ object PgpKeys {
             DSA -> {
                 keyGen = KeyPairGenerator.getInstance(
                     "DSA",
-                    BouncyCastleProvider.PROVIDER_NAME
+                    BouncyCastleRegistry.provider
                 )
                 keyGen.initialize(keySize, SecureRandom())
                 algorithm = PGPPublicKey.DSA
@@ -615,7 +615,7 @@ object PgpKeys {
             ELGAMAL -> {
                 keyGen = KeyPairGenerator.getInstance(
                     "ElGamal",
-                    BouncyCastleProvider.PROVIDER_NAME
+                    BouncyCastleRegistry.provider
                 )
                 val p = Primes.generateSTRandomPrime(
                     SHA512tDigest(256),
@@ -637,7 +637,7 @@ object PgpKeys {
                 }
                 keyGen = KeyPairGenerator.getInstance(
                     "ECDSA",
-                    BouncyCastleProvider.PROVIDER_NAME
+                    BouncyCastleRegistry.provider
                 )
                 keyGen.initialize(ecParamSpec, SecureRandom())
                 algorithm = PGPPublicKey.ECDSA
@@ -647,7 +647,7 @@ object PgpKeys {
                 if (curve == null) {
                     keyGen = KeyPairGenerator.getInstance(
                         "X25519",
-                        BouncyCastleProvider.PROVIDER_NAME,
+                        BouncyCastleRegistry.provider,
                     )
                 } else {
                     val ecParamSpec = when (curve) {
@@ -658,7 +658,7 @@ object PgpKeys {
                     }
                     keyGen = KeyPairGenerator.getInstance(
                         "ECDH",
-                        BouncyCastleProvider.PROVIDER_NAME,
+                        BouncyCastleRegistry.provider,
                     )
                     keyGen.initialize(ecParamSpec, SecureRandom())
                 }
@@ -668,7 +668,7 @@ object PgpKeys {
             EDDSA -> {
                 keyGen = KeyPairGenerator.getInstance(
                     "Ed25519",
-                    BouncyCastleProvider.PROVIDER_NAME
+                    BouncyCastleRegistry.provider
                 )
                 algorithm = PublicKeyAlgorithmTags.EDDSA_LEGACY
             }
@@ -678,22 +678,22 @@ object PgpKeys {
             // inside. No initialize() call: the curve IS the algorithm, so there is no size or
             // parameter to pick, and passing one throws.
             ED25519 -> {
-                keyGen = KeyPairGenerator.getInstance("Ed25519", BouncyCastleProvider.PROVIDER_NAME)
+                keyGen = KeyPairGenerator.getInstance("Ed25519", BouncyCastleRegistry.provider)
                 algorithm = PublicKeyAlgorithmTags.Ed25519
             }
 
             X25519 -> {
-                keyGen = KeyPairGenerator.getInstance("X25519", BouncyCastleProvider.PROVIDER_NAME)
+                keyGen = KeyPairGenerator.getInstance("X25519", BouncyCastleRegistry.provider)
                 algorithm = PublicKeyAlgorithmTags.X25519
             }
 
             ED448 -> {
-                keyGen = KeyPairGenerator.getInstance("Ed448", BouncyCastleProvider.PROVIDER_NAME)
+                keyGen = KeyPairGenerator.getInstance("Ed448", BouncyCastleRegistry.provider)
                 algorithm = PublicKeyAlgorithmTags.Ed448
             }
 
             X448 -> {
-                keyGen = KeyPairGenerator.getInstance("X448", BouncyCastleProvider.PROVIDER_NAME)
+                keyGen = KeyPairGenerator.getInstance("X448", BouncyCastleRegistry.provider)
                 algorithm = PublicKeyAlgorithmTags.X448
             }
         }

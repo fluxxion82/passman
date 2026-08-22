@@ -38,8 +38,23 @@ object BouncyCastleRegistry {
 
     private val lock = ReentrantReadWriteLock()
 
-    /** Set while this thread holds the write lock, so a nested [withBouncyCastle] can be spotted. */
-    private val demoting = ThreadLocal.withInitial { false }
+    /**
+     * How deep this thread is inside [demoted]. A depth, not a flag: [demoted] is reentrant because
+     * the write lock is, and a boolean cleared by the inner `finally` would declare the demotion
+     * over while the outer one was still running.
+     */
+    private val demotionDepth = ThreadLocal.withInitial { 0 }
+
+    /**
+     * The provider instance to hand to any JCA builder that will take one.
+     *
+     * **Prefer this to every form of by-name lookup.** A builder given the instance resolves nothing
+     * through the global list, so it cannot be affected by a demotion and needs no lock at all —
+     * which is why the CMS, PKCS#12, recovery and PGP paths pass it rather than the string "BC".
+     * It is a different object from the one [ensureRegistered] installs, and that is fine: JCA does
+     * not require a passed provider to be registered.
+     */
+    val provider: Provider by lazy { BouncyCastleProvider() }
 
     /**
      * Register BouncyCastle (and the PQC provider) once, replacing whatever "BC" the platform
@@ -71,16 +86,25 @@ object BouncyCastleRegistry {
      * Exclusive: no other thread may be resolving a provider by name for the duration. Restoration
      * happens in a `finally`, so a throwing block cannot leave the process without BC.
      */
-    fun <T> demoted(block: () -> T): T = lock.write {
-        val present = Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) != null
-        if (present) Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
-        demoting.set(true)
-        try {
-            block()
-        } finally {
-            demoting.set(false)
-            if (present && Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-                Security.insertProviderAt(BouncyCastleProvider(), 1)
+    fun <T> demoted(block: () -> T): T {
+        // A read lock cannot be upgraded, so taking the write lock while holding it blocks this
+        // thread against itself, forever. Refusing says which call is the mistake; deadlocking says
+        // nothing at all.
+        check(lock.readHoldCount == 0) {
+            "demoted inside withBouncyCastle: a read lock cannot be upgraded to a write lock. " +
+                "Take BouncyCastleRegistry.provider explicitly in the outer block instead."
+        }
+        return lock.write {
+            val present = Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) != null
+            if (present) Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
+            demotionDepth.set(demotionDepth.get() + 1)
+            try {
+                block()
+            } finally {
+                demotionDepth.set(demotionDepth.get() - 1)
+                if (present && Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
+                    Security.insertProviderAt(BouncyCastleProvider(), 1)
+                }
             }
         }
     }
@@ -92,7 +116,7 @@ object BouncyCastleRegistry {
      * cannot take a [Provider] instance instead.
      */
     fun <T> withBouncyCastle(block: () -> T): T {
-        check(!demoting.get()) {
+        check(demotionDepth.get() == 0) {
             "withBouncyCastle inside demoted: BouncyCastle is deliberately absent here, and a read " +
                 "lock cannot be taken while this thread holds the write lock. Take the provider " +
                 "instance explicitly instead of resolving \"BC\" by name."
