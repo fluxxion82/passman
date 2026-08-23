@@ -96,9 +96,12 @@ class TrustedDevicesViewModelTest {
         coEvery { cancelDevicePairing.invoke(Unit) } coAnswers { nonceArmed = false }
         // The screen is QR-first, so every view model these tests build arms a code on entry —
         // a fixture default rather than a per-test stub, exactly like the session's nonce.
+        // Echoes the host it was asked for, falling back to the device's own lookup exactly as
+        // GeneratePairingQrPayload does. A stub that answered with a fixed host would hide the
+        // question these tests are asking: which address ended up in the code.
         coEvery { generatePairingQrPayload.invoke(any()) } coAnswers {
             nonceArmed = true
-            Outcome.Success(qrPayload(nonce = generatedCodes++))
+            Outcome.Success(qrPayload(host = firstArg<String?>() ?: getIpAddress(Unit), nonce = generatedCodes++))
         }
     }
 
@@ -163,6 +166,24 @@ class TrustedDevicesViewModelTest {
     }
 
     /**
+     * The card is what the screen tells the user to read out to a peer, so it has to be the address
+     * the code carries. Without an explicit pick the builder looks the address up itself, which is
+     * the point - but that means a device that changed network since screen entry arms a code the
+     * screen-entry snapshot no longer describes.
+     */
+    @Test
+    fun `a code armed after a network change moves the card with it`() = runTest {
+        val vm = newVm()
+        assertEquals("192.168.1.2", vm.ownIp.value)
+
+        coEvery { getIpAddress.invoke(Unit) } returns "10.0.0.2"
+
+        vm.onShowQrClick()
+
+        assertEquals("10.0.0.2", vm.ownIp.value, "the card must show the address the code carries")
+    }
+
+    /**
      * A pick that lands mid-ceremony is dropped whole. Moving the card and then dropping the re-arm
      * would leave the card and the code disagreeing, with the picker's own "already selected" check
      * making a second tap a no-op - no control left that repairs it.
@@ -173,7 +194,7 @@ class TrustedDevicesViewModelTest {
         coEvery { generatePairingQrPayload.invoke(any()) } coAnswers {
             gate.await()
             nonceArmed = true
-            Outcome.Success(qrPayload(nonce = generatedCodes++))
+            Outcome.Success(qrPayload(host = firstArg<String?>() ?: getIpAddress(Unit), nonce = generatedCodes++))
         }
 
         val vm = newVm() // screen entry parks mid-arming, holding the ceremony job
@@ -1064,7 +1085,9 @@ class TrustedDevicesViewModelTest {
         val vm = newVm()
 
         val state = assertIs<TrustedDevicesViewModel.PairingState.ShowingQr>(vm.pairingState.value)
-        assertEquals(qrPayload().encode(), state.code)
+        // This device's own address, not the peer constant the fixture used to answer with: the code
+        // a screen shows is where a scanner is told to dial back to.
+        assertEquals(qrPayload(host = "192.168.1.2").encode(), state.code)
         assertEquals(TrustedDevicesViewModel.PairingEntryMode.QR, vm.entryMode.value)
         // One init job, in order: the nonce is armed behind the listener this same job opened, and
         // nothing restarts that listener underneath — a second stop/start would race the start.

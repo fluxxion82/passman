@@ -336,6 +336,13 @@ class TrustedDevicesViewModel(
      */
     private suspend fun showGeneratedCode(): Boolean = when (val outcome = generatePairingQrPayload(pickedAddress)) {
         is Outcome.Success -> {
+            // The card follows the code, never the other way round. Without a pick the builder does
+            // its own lookup, so this is the only moment the two can be made to agree: `ownIp` was
+            // sampled on screen entry, and a device that changed network - or brought a VPN up -
+            // since then would otherwise put one address on the card and a different one in the QR.
+            // The card is what the screen tells the user to read out to a peer, so the disagreement
+            // is a pairing that fails for a reason nothing on screen explains.
+            ownIp.value = outcome.value.host
             if (_entryMode.value == PairingEntryMode.QR) {
                 pairingState.value = PairingState.ShowingQr(outcome.value.encode())
             } else {
