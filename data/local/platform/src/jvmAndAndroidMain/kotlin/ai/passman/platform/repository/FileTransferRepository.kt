@@ -55,6 +55,9 @@ import kotlinx.serialization.json.Json
 import org.koin.core.qualifier.named
 import org.koin.mp.KoinPlatform
 import java.io.File
+import kotlin.uuid.Uuid
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.Key
 
 /**
@@ -428,8 +431,24 @@ class FileTransferRepository(
             // Staged under a name this device chose, not the one the upload carried: the sender
             // builds `fileName` from its OWN username hash, and the reconcile action looks for this
             // device's. See VaultStaging.
+            //
+            // Written to a unique temp and renamed into place, never written in place. The reconcile
+            // captures the staged name by renaming it away, and a rename that lands inside a direct
+            // write follows the inode: the reconcile would read a truncated vault and delete a
+            // payload whose sender was already told 200. A rename cannot be seen half-done.
             val tmpFile = File(tmpDir, VaultStaging.INBOUND_VAULT)
-            tmpFile.writeBytes(vaultCipher.encryptVault(plaintext, sessionKey()))
+            val incoming = File(tmpDir, "${VaultStaging.INCOMING_PREFIX}${Uuid.random()}")
+            try {
+                incoming.writeBytes(vaultCipher.encryptVault(plaintext, sessionKey()))
+                Files.move(
+                    incoming.toPath(),
+                    tmpFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } finally {
+                incoming.delete()
+            }
             val user = userPreferences.getUser() as AppUser.LoggedIn
 
             // Inline, NOT launched. k2k answers the peer 200 the moment this function returns

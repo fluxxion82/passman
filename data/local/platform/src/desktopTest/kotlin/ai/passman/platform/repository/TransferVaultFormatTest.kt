@@ -637,6 +637,19 @@ class TransferVaultFormatTest {
         )
     }
 
+    /** An upload that died mid-write leaves a temp file, and Delete is what clears it. */
+    @Test
+    fun `delete also clears a partial upload left behind by a crash`() = runBlocking<Unit> {
+        storage.create(user, vaultCipher.encryptVault(json(entry("gmail")), sessionKey))
+        File(root, "database/tmp").mkdirs()
+        val orphan = File(root, "database/tmp/${VaultStaging.INCOMING_PREFIX}abc123")
+            .apply { writeBytes(byteArrayOf(9, 9, 9)) }
+
+        assertIs<Outcome.Success<Unit>>(repository().executeReconcileAction(ReconcileAction.Delete))
+
+        assertFalse(orphan.exists(), "a half-written inbound vault is nobody's payload")
+    }
+
     /**
      * Delete means "discard the inbound vault", not "empty the temp directory" — which is also
      * k2k's upload staging area, where an in-flight transfer's `.part` file has to survive until

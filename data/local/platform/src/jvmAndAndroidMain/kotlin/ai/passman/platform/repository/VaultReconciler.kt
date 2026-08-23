@@ -49,7 +49,10 @@ internal class VaultReconciler(
                 // the directory made an unrelated push fail with a 400 the peer could not explain.
                 val user = userPreferences.getUser() as? AppUser.LoggedIn
                 File(tmpDir).listFiles()
-                    ?.filter { user != null && VaultStaging.isStagedVault(it.name, user.userName) }
+                    ?.filter {
+                        VaultStaging.isIncoming(it.name) ||
+                            (user != null && VaultStaging.isStagedVault(it.name, user.userName))
+                    }
                     ?.forEach { it.delete() }
                 Outcome.Success(Unit)
             }

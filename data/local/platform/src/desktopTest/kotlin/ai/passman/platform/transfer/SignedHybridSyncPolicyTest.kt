@@ -418,6 +418,14 @@ class SignedHybridSyncPolicyTest {
             File(root, "database/tmp/$STAGED").exists(),
             "the sender's file name must not decide where an inbound vault lands",
         )
+        // Written to a temp and renamed, so the staged name is never observed half-written; nothing
+        // of the temp may survive the upload.
+        assertTrue(
+            File(root, "database/tmp").listFiles().orEmpty().none {
+                it.name.startsWith(VaultStaging.INCOMING_PREFIX)
+            },
+            "the upload's temp file must not be left behind",
+        )
         assertContentEquals(
             payload,
             vaultCipher.decryptVault(staged.readBytes(), sessionKey) { null }.plaintext,

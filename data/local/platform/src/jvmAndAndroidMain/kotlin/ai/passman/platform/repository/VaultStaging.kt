@@ -33,6 +33,23 @@ internal object VaultStaging {
     const val RECONCILING_VAULT = "inbound-vault.reconciling"
 
     /**
+     * Prefix for the file an upload is still being written into.
+     *
+     * The receive handler writes here and then renames onto [INBOUND_VAULT], because the reconcile
+     * captures that name by rename and a direct write is not atomic: a capture landing mid-write
+     * takes the inode with it, so the reconcile reads a truncated vault and the sender — already
+     * told 200 — loses its payload. A rename cannot be observed half-done, so the staged name is
+     * always either absent or a complete vault.
+     *
+     * Unique per upload, so two peers arriving together cannot interleave into one temp file. The
+     * completed rename is still last-writer-wins, which is what a single staging slot means.
+     */
+    const val INCOMING_PREFIX = "inbound-vault.incoming."
+
+    /** True for a partial upload's temp file — never reconcilable, but the user's Delete clears it. */
+    fun isIncoming(fileName: String): Boolean = fileName.startsWith(INCOMING_PREFIX)
+
+    /**
      * True for a file the reconcile action should consider.
      *
      * Three names, for three reasons. [INBOUND_VAULT] is what the receive handler writes.
