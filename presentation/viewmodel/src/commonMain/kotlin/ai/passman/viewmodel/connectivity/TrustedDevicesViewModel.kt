@@ -155,6 +155,15 @@ class TrustedDevicesViewModel(
      */
     private var ceremonyJob: Job? = null
 
+    // The address the user explicitly chose, or null for "whatever this device answers with".
+    //
+    // Deliberately not [ownIp]: that is a display value sampled once on screen entry, and passing it
+    // to the code builder would turn every later arming - a re-show, a return from a finished
+    // ceremony - into a replay of a snapshot taken before the user may have changed networks. Null
+    // makes GeneratePairingQrPayload look the address up itself, exactly as it did before there was
+    // a picker, so the default arming is unchanged and only an explicit pick overrides it.
+    private var pickedAddress: String? = null
+
     /**
      * Confirmation stays unavailable until the peer bundle validated, a device name is present, and
      * the comparison was attested — either by the user ticking it, or by a QR possession proof that
@@ -325,7 +334,7 @@ class TrustedDevicesViewModel(
      * the reason every other retirement here exists: a nonce armed behind a code nobody is looking at
      * keeps inviting pushes.
      */
-    private suspend fun showGeneratedCode(): Boolean = when (val outcome = generatePairingQrPayload(ownIp.value)) {
+    private suspend fun showGeneratedCode(): Boolean = when (val outcome = generatePairingQrPayload(pickedAddress)) {
         is Outcome.Success -> {
             if (_entryMode.value == PairingEntryMode.QR) {
                 pairingState.value = PairingState.ShowingQr(outcome.value.encode())
@@ -453,36 +462,46 @@ class TrustedDevicesViewModel(
      * — resetting would throw the pairing away — and a ceremony already running is likewise none of
      * this toggle's business.
      */
-    /**
-     * Advertise one of the other addresses this device holds, and re-arm the code on it.
-     *
-     * Re-arming is the point: a code that still carried the address the user just rejected would
-     * make picking worse than not offering the choice - the card would read one way and the scanner
-     * would dial another. It goes through the same ceremony job every other arming does, so a pick
-     * that lands while a ceremony is running is dropped rather than racing it, and the nonce the
-     * previous code armed is retired by the arming that replaces it.
-     *
-     * Only an address this device actually enumerated. Anything else is not somewhere a peer can
-     * reach it, and the peer's own screen is where an arbitrary address belongs.
-     */
-    fun onOwnAddressSelected(address: String) {
-        if (localAddresses.value.none { it.address == address }) return
-        if (address == ownIp.value) return
-        ownIp.value = address
-        if (ceremonyJob?.isActive == true) return
-        if (_entryMode.value != PairingEntryMode.QR) return
-        if (pairingState.value !is PairingState.Idle && pairingState.value !is PairingState.ShowingQr) return
-        ceremonyJob = viewModelScope.launch {
-            pairingState.value = PairingState.Idle
-            showGeneratedCode()
-        }
-    }
-
     fun onEnterManualMode() {
         _entryMode.value = PairingEntryMode.MANUAL
         viewModelScope.launch {
             dismissPairingQr()
             if (pairingState.value is PairingState.ShowingQr) pairingState.value = PairingState.Idle
+        }
+    }
+
+    /**
+     * Advertise one of the other addresses this device holds, and re-arm the code on it.
+     *
+     * Re-arming is the point: a code still carrying the address the user just rejected would make
+     * picking worse than not offering the choice - the card would read one way and the scanner would
+     * dial another. The re-arm is the same sequence [onShowQrClick] runs, and for the same reasons:
+     * the listener accepts one push per lifecycle, so replacing the code the user was showing has to
+     * restart it, and registering the new nonce retires the one the old code armed.
+     *
+     * Nothing is changed before the ceremony guard. A pick that lands while an arming or an exchange
+     * is in flight is dropped whole, so the card keeps showing the address the code actually carries
+     * and tapping again does something - a pick that moved the label and then dropped the re-arm
+     * would leave the two disagreeing with no control left that repairs it.
+     *
+     * Only an address this device actually enumerated. Anything else is not somewhere a peer can
+     * reach it, and the peer's own screen is where an arbitrary address belongs.
+     *
+     * Manual mode records the pick without arming anything: there is no code on screen to disagree
+     * with, and the next arming picks it up.
+     */
+    fun onOwnAddressSelected(address: String) {
+        if (localAddresses.value.none { it.address == address }) return
+        if (address == ownIp.value) return
+        if (ceremonyJob?.isActive == true) return
+        pickedAddress = address
+        ownIp.value = address
+        if (_entryMode.value != PairingEntryMode.QR) return
+        if (pairingState.value !is PairingState.Idle && pairingState.value !is PairingState.ShowingQr) return
+        ceremonyJob = viewModelScope.launch {
+            pairingState.value = PairingState.Idle
+            restartPairingListener()
+            showGeneratedCode()
         }
     }
 

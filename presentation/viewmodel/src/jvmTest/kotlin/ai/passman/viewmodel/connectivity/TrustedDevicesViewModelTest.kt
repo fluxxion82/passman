@@ -128,6 +128,10 @@ class TrustedDevicesViewModelTest {
      * The pick has to reach the *code*, not just the label. A QR that still advertises the address
      * the user rejected would be worse than not offering the choice: the screen would say one thing
      * and the scanner would dial another.
+     *
+     * Through the listener restart every other code replacement goes through, too. The listener
+     * accepts one push per lifecycle, so putting a new code up over an old one without restarting it
+     * leaves the new code inviting a push the listener has no slot left to take.
      */
     @Test
     fun `picking a different address re-arms the code on that address`() = runTest {
@@ -136,7 +140,52 @@ class TrustedDevicesViewModelTest {
         vm.onOwnAddressSelected("172.17.0.1")
 
         assertEquals("172.17.0.1", vm.ownIp.value)
-        coVerify { generatePairingQrPayload.invoke("172.17.0.1") }
+        coVerifyOrder {
+            stopPairingServer.invoke(Unit)
+            startPairingServer.invoke(Unit)
+            generatePairingQrPayload.invoke("172.17.0.1")
+        }
+    }
+
+    /**
+     * Until the user picks, the code is built from an address looked up *then*, not from the copy
+     * this screen sampled for its card on entry. Passing the card's value would make every later
+     * arming - a re-show, a return from a finished ceremony - replay a snapshot taken before the
+     * user may have moved networks or brought a VPN up, which is exactly the silent wrong address
+     * the picker exists to rescue them from.
+     */
+    @Test
+    fun `the code arms on a fresh lookup until the user picks`() = runTest {
+        newVm()
+
+        coVerify { generatePairingQrPayload.invoke(null) }
+        coVerify(exactly = 0) { generatePairingQrPayload.invoke("192.168.1.2") }
+    }
+
+    /**
+     * A pick that lands mid-ceremony is dropped whole. Moving the card and then dropping the re-arm
+     * would leave the card and the code disagreeing, with the picker's own "already selected" check
+     * making a second tap a no-op - no control left that repairs it.
+     */
+    @Test
+    fun `a pick that lands during an arming is dropped rather than half applied`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        coEvery { generatePairingQrPayload.invoke(any()) } coAnswers {
+            gate.await()
+            nonceArmed = true
+            Outcome.Success(qrPayload(nonce = generatedCodes++))
+        }
+
+        val vm = newVm() // screen entry parks mid-arming, holding the ceremony job
+        vm.onOwnAddressSelected("172.17.0.1")
+
+        assertEquals("192.168.1.2", vm.ownIp.value, "the card must not move ahead of the code")
+        gate.complete(Unit)
+        coVerify(exactly = 0) { generatePairingQrPayload.invoke("172.17.0.1") }
+
+        // And the same tap works once the arming it collided with is done.
+        vm.onOwnAddressSelected("172.17.0.1")
+        assertEquals("172.17.0.1", vm.ownIp.value)
     }
 
     /** Not one of this device's addresses is not something a peer can reach it on. */
