@@ -5,7 +5,7 @@ import ai.passman.crypto.kdf.PasswordHasher
 import ai.passman.platform.connectivity.JvmFingerprintService
 import ai.passman.platform.keyring.KeyringRepository
 import ai.passman.platform.keyring.KeyringStore
-import ai.passman.platform.network.DesktopIpAddressProvider
+import ai.passman.platform.network.K2kIpAddressProvider
 import ai.passman.platform.network.IpAddressProvider
 import ai.passman.platform.prefs.DesktopEncryptionSettingsFactory
 import ai.passman.platform.prefs.BiometricUnlockStore
@@ -98,7 +98,7 @@ val platformModule = module {
             mlDsaKeyManager = get(),
         )
     }
-    single<IpAddressProvider> { DesktopIpAddressProvider(coroutinesContextFacade = get()) }
+    single<IpAddressProvider> { K2kIpAddressProvider(coroutinesContextFacade = get()) }
     single<PasswordHasher> { JvmPasswordHasher() }
     single<SecureRandomService> { JvmSecureRandomService() }
     single { JvmPortableVaultRecovery(platform = get(), random = get()) }

@@ -1,7 +1,7 @@
 package ai.passman.android.platform.di
 
 import ai.passman.android.platform.connectivity.AndroidConnectionMonitor
-import ai.passman.android.platform.network.AndroidIpAddressProvider
+import ai.passman.platform.network.K2kIpAddressProvider
 import ai.passman.crypto.kdf.JvmPasswordHasher
 import ai.passman.crypto.kdf.PasswordHasher
 import ai.passman.platform.crypto.JvmSecureRandomService
@@ -96,7 +96,9 @@ val platformModule = module {
         )
     }
     single<IpAddressProvider> {
-        AndroidIpAddressProvider(context = androidContext(), coroutinesContextFacade = get())
+        // k2k on Android too, since it learned routing-aware selection: see K2kIpAddressProvider for
+        // why WifiManager was here and why it no longer earns its place.
+        K2kIpAddressProvider(coroutinesContextFacade = get())
     }
     single<PasswordHasher> { JvmPasswordHasher() }
     single<SecureRandomService> { JvmSecureRandomService() }
