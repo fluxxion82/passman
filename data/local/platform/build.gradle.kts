@@ -61,9 +61,9 @@ kotlin {
         val jvmAndAndroidMain = create("jvmAndAndroidMain") {
             dependsOn(commonMain)
             dependencies {
-                // No source here imports org.bouncycastle any more (the login-password KDF moved to
-                // data:crypto), but KeyService resolves the provider by name at runtime —
-                // KeyPairGenerator.getInstance("ECDH", "BC") — so BC must stay on the runtime classpath.
+                // JvmPortableCmsVaultFormat and JvmPortableVaultRecovery import BC directly, and
+                // the web3j modules below resolve it at runtime, so BC is both a compile and a
+                // runtime dependency of this source set.
                 implementation(libs.bundles.bouncycastle)
                 // We use only MnemonicUtils, whose BIP39 word list is bundled in this JAR. Keeping the
                 // dependency non-transitive avoids pulling Ethereum/KZG runtime components that are
