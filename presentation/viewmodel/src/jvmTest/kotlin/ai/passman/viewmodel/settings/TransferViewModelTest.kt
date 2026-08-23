@@ -2,10 +2,13 @@ package ai.passman.viewmodel.settings
 
 import ai.passman.domain.connectivity.GetSyncTargets
 import ai.passman.domain.settings.GetIpAddress
+import ai.passman.domain.settings.HasStagedVault
 import ai.passman.domain.settings.StartTransferServer
 import ai.passman.domain.settings.StopTransferServer
 import ai.passman.domain.settings.TransferFile
+import ai.passman.domain.settings.model.TransferEvent
 import ai.passman.domain.settings.persistence.TransferEventPersistence
+import ai.passman.viewvo.navigation.Reconcile
 import androidx.lifecycle.ViewModelStore
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -21,6 +24,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -40,6 +44,7 @@ class TransferViewModelTest {
     private val stopTransferServer: StopTransferServer = mockk(relaxed = true)
     private val getSyncTargets: GetSyncTargets = mockk(relaxed = true)
     private val transferEventPersistence: TransferEventPersistence = mockk(relaxed = true)
+    private val hasStagedVault: HasStagedVault = mockk(relaxed = true)
 
     @BeforeTest
     fun setup() {
@@ -47,6 +52,7 @@ class TransferViewModelTest {
         coEvery { getSyncTargets.invoke(Unit) } returns emptyList()
         coEvery { getIpAddress.invoke(Unit) } returns "192.168.1.5"
         every { transferEventPersistence.events() } returns emptyFlow()
+        coEvery { hasStagedVault.invoke(Unit) } returns false
     }
 
     @AfterTest
@@ -61,6 +67,7 @@ class TransferViewModelTest {
         stopTransferServer = stopTransferServer,
         getSyncTargets = getSyncTargets,
         transferEventPersistence = transferEventPersistence,
+        hasStagedVault = hasStagedVault,
         teardownScope = CoroutineScope(UnconfinedTestDispatcher()),
     )
 
@@ -119,5 +126,47 @@ class TransferViewModelTest {
         clear(vm)
 
         coVerify(exactly = 1) { stopTransferServer.invoke(Unit) }
+    }
+
+    /**
+     * #53d. The only route to the reconcile prompt used to be `TransferEvent.PassFileReceived`, on a
+     * rendezvous channel with no replay that this screen collects only while it is composed. A vault
+     * staged while the screen was closed - every Sync push, and every reconcile the idle lock
+     * interrupted - was therefore unreachable for good. Opening the screen now asks.
+     */
+    @Test
+    fun `a vault staged before the screen opened is offered for reconcile`() = runTest {
+        coEvery { hasStagedVault.invoke(Unit) } returns true
+
+        val vm = newVm()
+
+        assertEquals(Reconcile, vm.navigation.receive())
+    }
+
+    @Test
+    fun `nothing staged leaves the screen where it is`() = runTest {
+        coEvery { hasStagedVault.invoke(Unit) } returns false
+
+        val vm = newVm()
+
+        assertNull(vm.navigation.tryReceive().getOrNull())
+    }
+
+    /**
+     * Both routes now describe the same one staged file, so a push that lands while the screen is
+     * open must not navigate on top of the navigation the directory check already started: the
+     * reconcile destination pops this screen off the stack, so a second `Reconcile` would push a
+     * second copy of a dialog for a vault the first copy is already consuming.
+     */
+    @Test
+    fun `a staged vault and a live event together open the prompt once`() = runTest {
+        coEvery { hasStagedVault.invoke(Unit) } returns true
+        every { transferEventPersistence.events() } returns
+            flowOf(TransferEvent.PassFileReceived(conflict = true))
+
+        val vm = newVm()
+
+        assertEquals(Reconcile, vm.navigation.receive())
+        assertNull(vm.navigation.tryReceive().getOrNull())
     }
 }

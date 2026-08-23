@@ -199,6 +199,25 @@ internal class VaultReconciler(
     }
 
     /**
+     * Is there anything for [executeReconcileAction] to act on?
+     *
+     * The same three conditions that action applies, and deliberately no others: a file under a name
+     * [VaultStaging.isStagedVault] recognises, a logged-in user to name the vault, and a live vault
+     * to reconcile against. Answering true on anything looser would put up a prompt whose Merge and
+     * Overwrite both walk the loop without entering it and then report Success - the silent no-op
+     * that made a whole class of reconciles look like they had worked.
+     *
+     * Reads the directory rather than a flag, because the file *is* the flag. Any separate record of
+     * "a reconcile is pending" would be a second source of truth to keep in step with a file that
+     * three different paths create, rename and delete.
+     */
+    suspend fun hasStagedVault(): Boolean {
+        val user = userPreferences.getUser() as? AppUser.LoggedIn ?: return false
+        if (!passwordDatabaseStorage.exists(user.userName)) return false
+        return File(tmpDir).listFiles()?.any { VaultStaging.isStagedVault(it.name, user.userName) } == true
+    }
+
+    /**
      * Decrypt a vault-shaped blob — the live vault, or a staged inbound copy — of any generation.
      *
      * The legacy RSA key is resolved lazily and only for pre-suite-5 bytes, so the ordinary path

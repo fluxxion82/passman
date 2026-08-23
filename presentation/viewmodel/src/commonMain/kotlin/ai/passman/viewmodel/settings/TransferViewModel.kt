@@ -5,6 +5,7 @@ import ai.passman.domain.base.invoke
 import ai.passman.domain.base.model.isSuccessful
 import ai.passman.domain.connectivity.GetSyncTargets
 import ai.passman.domain.settings.GetIpAddress
+import ai.passman.domain.settings.HasStagedVault
 import ai.passman.domain.settings.StartTransferServer
 import ai.passman.domain.settings.StopTransferServer
 import ai.passman.domain.settings.TransferFile
@@ -32,6 +33,7 @@ open class TransferViewModel(
     private val stopTransferServer: StopTransferServer,
     private val getSyncTargets: GetSyncTargets,
     private val transferEventPersistence: TransferEventPersistence,
+    private val hasStagedVault: HasStagedVault,
     private val teardownScope: CoroutineScope = CoroutineScope(Dispatchers.Default),
 ): BaseViewModel() {
     val navigation = Channel<TransferNavigation>(Channel.RENDEZVOUS)
@@ -52,22 +54,53 @@ open class TransferViewModel(
     // that is still in flight.
     private var receiveJob: Job? = null
 
+    // Set before the send that acts on it, not after, so the two routes below cannot both navigate:
+    // `navigation` is a rendezvous channel, so a send parks until the screen collects it, and a flag
+    // set afterwards would still be false for whichever route arrives during that wait. Both
+    // coroutines run on viewModelScope's main dispatcher, so a plain Boolean is enough.
+    private var reconcilePrompted = false
+
     init {
         viewModelScope.launch {
             transferEventPersistence.events().collect { event ->
                 when (event) {
                     is TransferEvent.PassFileReceived -> if (event.conflict) {
-                        navigation.send(Reconcile)
+                        promptReconcile()
                     }
                     TransferEvent.PgpKeysReceived -> Unit
                     TransferEvent.KeystoreReceived -> Unit
                 }
             }
         }
+        // The event above is the *announcement* that a vault was staged; this is the *state*. They
+        // are not interchangeable, because the announcement is delivered on a channel with no replay
+        // that only this screen collects while it is composed, so it exists for exactly the arrivals
+        // that land during a visit to this screen. Every other arrival - a Sync push, since Sync runs
+        // from Settings and this screen is never open for it, and a reconcile the idle lock
+        // interrupted, whose capture no event will ever be emitted for again - staged a vault that
+        // nothing could reach. Asking on open is what makes those reachable; see HasStagedVault.
+        viewModelScope.launch {
+            if (hasStagedVault()) promptReconcile()
+        }
         viewModelScope.launch {
             inputAddress.value = getSyncTargets().firstOrNull()?.lastHost.orEmpty()
         }
     }
+
+    /**
+     * Navigate to the reconcile prompt at most once for this screen's lifetime.
+     *
+     * Both callers above describe the same single staged file - there is one staging slot, by design
+     * (see `VaultStaging`) - so a push landing while the directory check is already navigating must
+     * not navigate again. The reconcile destination pops this screen off the back stack, so a second
+     * navigation would stack a second dialog over a vault the first one is already consuming.
+     */
+    private suspend fun promptReconcile() {
+        if (reconcilePrompted) return
+        reconcilePrompted = true
+        navigation.send(Reconcile)
+    }
+
     /**
      * `startTransferServer()` now throws on a failed bind instead of swallowing it (see its
      * KDoc), so a leftover lease from a previous session or another sync in flight - anything

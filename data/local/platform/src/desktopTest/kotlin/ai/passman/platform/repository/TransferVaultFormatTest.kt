@@ -667,6 +667,80 @@ class TransferVaultFormatTest {
         assertTrue(inFlight.isFile, "another transfer's temp file is not this action's to delete")
     }
 
+    /**
+     * A staged vault has to be discoverable by *asking*, not only by having been present for the one
+     * `TransferEvent` that announced it.
+     *
+     * That event is a rendezvous channel the Transfer screen collects while it is composed, and it
+     * replays nothing. Every arrival that lands while the screen is closed - which is every Sync push,
+     * because Sync runs from Settings - therefore staged a vault and told nobody. The file itself is
+     * the durable record; these tests are the read side of it.
+     */
+    @Test
+    fun `a staged inbound vault is reported to a screen that has only just opened`() = runBlocking<Unit> {
+        storage.create(user, vaultCipher.encryptVault(json(entry("gmail")), sessionKey))
+        stageInbound(vaultCipher.encryptVault(json(entry("from-peer")), sessionKey))
+
+        assertTrue(repository().hasStagedVault())
+    }
+
+    /**
+     * The case that has no other route at all: a reconcile captured the staged file by rename and
+     * then died - the idle lock navigating the screen away is the likely cause - leaving the capture
+     * behind under the working name. No event will ever be emitted for it again, so unless the
+     * directory is read this vault is unreachable for the rest of the account's life.
+     */
+    @Test
+    fun `a capture left behind by an interrupted reconcile is still reported`() = runBlocking<Unit> {
+        storage.create(user, vaultCipher.encryptVault(json(entry("gmail")), sessionKey))
+        File(root, "database/tmp").mkdirs()
+        File(root, "database/tmp/${VaultStaging.RECONCILING_VAULT}")
+            .writeBytes(vaultCipher.encryptVault(json(entry("from-peer")), sessionKey))
+
+        assertTrue(repository().hasStagedVault())
+    }
+
+    @Test
+    fun `an empty staging directory reports nothing to reconcile`() = runBlocking<Unit> {
+        storage.create(user, vaultCipher.encryptVault(json(entry("gmail")), sessionKey))
+        File(root, "database/tmp").mkdirs()
+
+        assertFalse(repository().hasStagedVault())
+    }
+
+    /** No staging directory at all - the ordinary state of an account that has never received. */
+    @Test
+    fun `an account that has never received anything reports nothing to reconcile`() = runBlocking<Unit> {
+        storage.create(user, vaultCipher.encryptVault(json(entry("gmail")), sessionKey))
+
+        assertFalse(repository().hasStagedVault())
+    }
+
+    /**
+     * A half-written upload is not a vault. `executeReconcileAction` skips it - only Delete touches
+     * it - so offering the prompt for one would put up a dialog whose every button is a no-op.
+     */
+    @Test
+    fun `an upload still being written is not reported as a staged vault`() = runBlocking<Unit> {
+        storage.create(user, vaultCipher.encryptVault(json(entry("gmail")), sessionKey))
+        File(root, "database/tmp").mkdirs()
+        File(root, "database/tmp/${VaultStaging.INCOMING_PREFIX}0f3c").writeBytes(byteArrayOf(1, 2, 3))
+
+        assertFalse(repository().hasStagedVault())
+    }
+
+    /**
+     * The same `exists` guard the reconcile loop itself applies. Without a local vault every action
+     * on the prompt walks straight past the staged file and reports Success having done nothing -
+     * the silent no-op shape, on a screen the user opened precisely to resolve something.
+     */
+    @Test
+    fun `a staged vault with no local vault to reconcile against is not reported`() = runBlocking<Unit> {
+        stageInbound(vaultCipher.encryptVault(json(entry("from-peer")), sessionKey))
+
+        assertFalse(repository().hasStagedVault())
+    }
+
     private fun repository(storage: PasswordDatabaseStorage = this.storage) = FileTransferRepository(
         platform = platform,
         coroutineScopeFacade = ImmediateScopeFacade(),

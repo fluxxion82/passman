@@ -98,6 +98,7 @@ import ai.passman.domain.settings.UpgradePortableVaultRecovery
 import ai.passman.domain.settings.SetClipboardExpiry
 import ai.passman.domain.settings.SetThemeMode
 import ai.passman.domain.settings.ExecuteReconcileAction
+import ai.passman.domain.settings.HasStagedVault
 import ai.passman.domain.settings.GetIpAddress
 import ai.passman.domain.settings.GoToAppSettings
 import ai.passman.domain.settings.ShareFile
@@ -224,6 +225,7 @@ val domainModule = module {
     single { StopPairingServer(service = get()) }
     single { GetIpAddress(transferRepository = get()) }
     single { ExecuteReconcileAction(transferRepository = get(), passwordEventPersistence = get()) }
+    single { HasStagedVault(transferRepository = get()) }
     single { ShareFile(settingsService = get()) }
     single { RecordSyncOutcome(syncLogRepository = get()) }
     single { VerifyMasterPassword(userRepository = get(), userPreferences = get()) }

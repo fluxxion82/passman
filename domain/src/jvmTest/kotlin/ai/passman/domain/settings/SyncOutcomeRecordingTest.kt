@@ -479,6 +479,8 @@ private class RecordingTestTransferRepository : TransferRepository {
     override suspend fun getIpAddress(): String = "127.0.0.1"
     override suspend fun executeReconcileAction(reconcileAction: ReconcileAction): Outcome<Unit> =
         Outcome.Success(Unit)
+
+    override suspend fun hasStagedVault(): Boolean = false
 }
 
 /** The session never touches the fingerprint service (mTLS SPKI pinning binds the channel instead). */

@@ -586,6 +586,9 @@ class FileTransferRepository(
     override suspend fun executeReconcileAction(reconcileAction: ReconcileAction): Outcome<Unit> =
         vaultReconciler.executeReconcileAction(reconcileAction)
 
+    override suspend fun hasStagedVault(): Boolean =
+        withContext(coroutinesContextFacade.io) { vaultReconciler.hasStagedVault() }
+
     private suspend fun sessionScope() = KoinPlatform.getKoin().getOrCreateScope(
         "session-${userPreferences.getSessionId()}",
         named("sessionScope"),

@@ -303,6 +303,8 @@ private class FakeTransferRepository(private val ipAddress: String) : TransferRe
     override suspend fun executeReconcileAction(reconcileAction: ReconcileAction): Outcome<Unit> =
         unused("executeReconcileAction")
 
+    override suspend fun hasStagedVault(): Boolean = unused("hasStagedVault")
+
     private fun unused(name: String): Nothing = error("the QR pairing use-cases must not reach for $name")
 }
 

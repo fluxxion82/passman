@@ -251,6 +251,7 @@ val viewModelModule = module {
             stopTransferServer = get(),
             getSyncTargets = get(),
             transferEventPersistence = get(),
+            hasStagedVault = get(),
         )
     }
     viewModel { ReconcileViewModel(executeReconcileAction = get()) }

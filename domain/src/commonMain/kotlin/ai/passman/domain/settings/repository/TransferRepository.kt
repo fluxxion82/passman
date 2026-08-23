@@ -21,6 +21,16 @@ interface TransferRepository {
     suspend fun executeReconcileAction(reconcileAction: ReconcileAction): Outcome<Unit>
 
     /**
+     * True when a staged inbound vault is waiting for [executeReconcileAction] to consume it.
+     *
+     * Answers exactly the question that action asks itself: a file this device staged, under a name
+     * the action recognises, with a local vault to reconcile it against. A partial upload does not
+     * count - the action skips those - and neither does a staged file with no vault beside it, which
+     * every action would walk past while reporting Success.
+     */
+    suspend fun hasStagedVault(): Boolean
+
+    /**
      * True once the peer has both pushed to us and pulled from us during the current server
      * lifetime. Sync sessions use this to short-circuit their hold-open phase: once handshake
      * is complete, both sides have everything they need and the server can shut down early.

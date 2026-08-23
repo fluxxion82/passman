@@ -915,6 +915,8 @@ private class FakeTransferRepository(private val startFailure: Throwable? = null
     override suspend fun executeReconcileAction(reconcileAction: ReconcileAction): Outcome<Unit> =
         Outcome.Success(Unit)
 
+    override suspend fun hasStagedVault(): Boolean = false
+
 }
 
 /**
