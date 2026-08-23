@@ -10,6 +10,7 @@ import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.connectivity.repository.TrustedDevicesRepository
 import ai.passman.domain.connectivity.service.FingerprintService
 import ai.passman.domain.settings.exception.TransferFailure
+import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.settings.model.ReconcileAction
 import ai.passman.domain.settings.model.SyncSessionState
 import ai.passman.domain.settings.repository.TransferRepository
@@ -912,6 +913,7 @@ private class FakeTransferRepository(private val startFailure: Throwable? = null
     override suspend fun startPairingServer() = Unit
     override suspend fun stopPairingServer() = Unit
     override suspend fun getIpAddress(): String = "127.0.0.1"
+    override suspend fun getLocalAddresses(): List<LocalAddress> = emptyList()
     override suspend fun executeReconcileAction(reconcileAction: ReconcileAction): Outcome<Unit> =
         Outcome.Success(Unit)
 

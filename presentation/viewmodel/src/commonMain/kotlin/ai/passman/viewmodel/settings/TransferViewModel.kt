@@ -5,10 +5,12 @@ import ai.passman.domain.base.invoke
 import ai.passman.domain.base.model.isSuccessful
 import ai.passman.domain.connectivity.GetSyncTargets
 import ai.passman.domain.settings.GetIpAddress
+import ai.passman.domain.settings.GetLocalAddresses
 import ai.passman.domain.settings.HasStagedVault
 import ai.passman.domain.settings.StartTransferServer
 import ai.passman.domain.settings.StopTransferServer
 import ai.passman.domain.settings.TransferFile
+import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.settings.model.TransferEvent
 import ai.passman.domain.settings.persistence.TransferEventPersistence
 import ai.passman.viewmodel.base.BaseViewModel
@@ -34,11 +36,21 @@ open class TransferViewModel(
     private val getSyncTargets: GetSyncTargets,
     private val transferEventPersistence: TransferEventPersistence,
     private val hasStagedVault: HasStagedVault,
+    private val getLocalAddresses: GetLocalAddresses,
     private val teardownScope: CoroutineScope = CoroutineScope(Dispatchers.Default),
 ): BaseViewModel() {
     val navigation = Channel<TransferNavigation>(Channel.RENDEZVOUS)
     val isReceiving = MutableStateFlow<Boolean?>(null)
     val receivingIpAddress = MutableStateFlow("")
+
+    /**
+     * Every address a peer might reach this device on, for the picker beside [receivingIpAddress].
+     *
+     * Resolved on Receive rather than on screen entry: it costs an interface enumeration and a
+     * routing probe, and the Send half of this screen never shows an address. Empty is a normal
+     * answer - a host that enumerates nothing still shows whatever `getIpAddress` returned.
+     */
+    val localAddresses = MutableStateFlow<List<LocalAddress>>(emptyList())
     val inputAddress = MutableStateFlow("")
     val transferError = MutableStateFlow("")
 
@@ -123,8 +135,13 @@ open class TransferViewModel(
         if (receiveJob?.isActive == true) return
         receiveJob = viewModelScope.launch {
             isReceiving.emit(true)
+            // The device's own pick, unchanged: k2k ranks site-local on the default route first
+            // and nothing here second-guesses it. The candidate list is offered *beside* that answer
+            // rather than derived into it, because getLocalIpAddress has a last-resort platform
+            // answer for a host whose candidate list is empty and deriving would discard it.
             val ipAddress = getIpAddress()
             receivingIpAddress.emit(ipAddress)
+            localAddresses.emit(getLocalAddresses())
             try {
                 // NonCancellable for the same reason runSyncSession wraps its own
                 // startTransferServer() call: withContext still checks ensureActive() on the way
@@ -146,6 +163,18 @@ open class TransferViewModel(
                 transferError.emit(e.message ?: "Failed to start the receive server")
             }
         }
+    }
+
+    /**
+     * Advertise one of the other addresses this device holds.
+     *
+     * Only an address this device actually enumerated: anything else is not somewhere a peer can
+     * reach it, and the field on the *peer's* screen is where an arbitrary address belongs. The
+     * default is left exactly where [onReceiveClick] put it until the user picks.
+     */
+    fun onAddressSelected(address: String) {
+        if (localAddresses.value.none { it.address == address }) return
+        viewModelScope.launch { receivingIpAddress.emit(address) }
     }
 
     fun onSendClick() {

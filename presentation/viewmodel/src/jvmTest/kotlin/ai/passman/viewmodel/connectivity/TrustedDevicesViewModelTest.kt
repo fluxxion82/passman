@@ -19,9 +19,11 @@ import ai.passman.domain.connectivity.model.PairingSecurity
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.GetIpAddress
+import ai.passman.domain.settings.GetLocalAddresses
 import ai.passman.domain.settings.StartPairingServer
 import ai.passman.domain.settings.StopPairingServer
 import ai.passman.domain.settings.exception.TransferFailure
+import ai.passman.domain.settings.model.LocalAddress
 import androidx.lifecycle.ViewModelStore
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -54,6 +56,7 @@ class TrustedDevicesViewModelTest {
     private val updateTrustedDeviceOps: UpdateTrustedDeviceOps = mockk(relaxed = true)
     private val getOwnFingerprint: GetOwnFingerprint = mockk(relaxed = true)
     private val getIpAddress: GetIpAddress = mockk(relaxed = true)
+    private val getLocalAddresses: GetLocalAddresses = mockk(relaxed = true)
     private val beginDevicePairing: BeginDevicePairing = mockk(relaxed = true)
     private val confirmDevicePairing: ConfirmDevicePairing = mockk(relaxed = true)
     private val cancelDevicePairing: CancelDevicePairing = mockk(relaxed = true)
@@ -85,6 +88,7 @@ class TrustedDevicesViewModelTest {
         coEvery { getTrustedDevices.invoke(Unit) } returns emptyFlow()
         coEvery { getOwnFingerprint.invoke(Unit) } returns Outcome.Success("AA:BB:CC")
         coEvery { getIpAddress.invoke(Unit) } returns "192.168.1.2"
+        coEvery { getLocalAddresses.invoke(Unit) } returns OWN_CANDIDATES
         coEvery { observeQrPairingEvents.invoke(Unit) } returns qrEvents
         coEvery { getArmedQrPairing.invoke(Unit) } returns null
         // Both use-cases clear the session's nonce in the domain; the model tracks that.
@@ -92,7 +96,7 @@ class TrustedDevicesViewModelTest {
         coEvery { cancelDevicePairing.invoke(Unit) } coAnswers { nonceArmed = false }
         // The screen is QR-first, so every view model these tests build arms a code on entry —
         // a fixture default rather than a per-test stub, exactly like the session's nonce.
-        coEvery { generatePairingQrPayload.invoke(Unit) } coAnswers {
+        coEvery { generatePairingQrPayload.invoke(any()) } coAnswers {
             nonceArmed = true
             Outcome.Success(qrPayload(nonce = generatedCodes++))
         }
@@ -103,12 +107,56 @@ class TrustedDevicesViewModelTest {
         Dispatchers.resetMain()
     }
 
+
+    /**
+     * #53e. The card shows one address and the symmetric ceremony needs the peer to reach this
+     * device on it, so a wrong pick here is a pairing that simply never completes with nothing on
+     * screen to say why. The alternatives are listed with their interface names beside the pick.
+     */
+    @Test
+    fun `this device's card offers the alternatives beside its own pick`() = runTest {
+        val vm = newVm()
+
+        assertEquals("192.168.1.2", vm.ownIp.value)
+        assertEquals(
+            listOf("192.168.1.2 (en0)", "172.17.0.1 (docker0)"),
+            vm.localAddresses.value.map { it.label },
+        )
+    }
+
+    /**
+     * The pick has to reach the *code*, not just the label. A QR that still advertises the address
+     * the user rejected would be worse than not offering the choice: the screen would say one thing
+     * and the scanner would dial another.
+     */
+    @Test
+    fun `picking a different address re-arms the code on that address`() = runTest {
+        val vm = newVm()
+
+        vm.onOwnAddressSelected("172.17.0.1")
+
+        assertEquals("172.17.0.1", vm.ownIp.value)
+        coVerify { generatePairingQrPayload.invoke("172.17.0.1") }
+    }
+
+    /** Not one of this device's addresses is not something a peer can reach it on. */
+    @Test
+    fun `an address that is not a candidate is ignored`() = runTest {
+        val vm = newVm()
+
+        vm.onOwnAddressSelected("203.0.113.9")
+
+        assertEquals("192.168.1.2", vm.ownIp.value)
+        coVerify(exactly = 0) { generatePairingQrPayload.invoke("203.0.113.9") }
+    }
+
     private fun newVm() = TrustedDevicesViewModel(
         getTrustedDevices = getTrustedDevices,
         removeTrustedDevice = removeTrustedDevice,
         updateTrustedDeviceOps = updateTrustedDeviceOps,
         getOwnFingerprint = getOwnFingerprint,
         getIpAddress = getIpAddress,
+        getLocalAddresses = getLocalAddresses,
         beginDevicePairing = beginDevicePairing,
         confirmDevicePairing = confirmDevicePairing,
         cancelDevicePairing = cancelDevicePairing,
@@ -138,7 +186,7 @@ class TrustedDevicesViewModelTest {
 
     /** Stub the pairing code, and arm the nonce [GeneratePairingQrPayload] registers behind it. */
     private fun armPairingCode(payload: PairingQrPayload = qrPayload()) {
-        coEvery { generatePairingQrPayload.invoke(Unit) } coAnswers {
+        coEvery { generatePairingQrPayload.invoke(any()) } coAnswers {
             nonceArmed = true
             Outcome.Success(payload)
         }
@@ -474,7 +522,7 @@ class TrustedDevicesViewModelTest {
     @Test
     fun `showing the pairing code restarts the listener before arming the nonce`() = runTest {
         val payload = qrPayload()
-        coEvery { generatePairingQrPayload.invoke(Unit) } returns Outcome.Success(payload)
+        coEvery { generatePairingQrPayload.invoke(any()) } returns Outcome.Success(payload)
 
         val vm = newVm()
         vm.onShowQrClick()
@@ -486,13 +534,13 @@ class TrustedDevicesViewModelTest {
             startPairingServer.invoke(Unit) // screen open
             stopPairingServer.invoke(Unit)
             startPairingServer.invoke(Unit)
-            generatePairingQrPayload.invoke(Unit)
+            generatePairingQrPayload.invoke(any())
         }
     }
 
     @Test
     fun `a pairing code that cannot be built fails the ceremony`() = runTest {
-        coEvery { generatePairingQrPayload.invoke(Unit) } returns
+        coEvery { generatePairingQrPayload.invoke(any()) } returns
             Outcome.Error("no network address available", TransferFailure.GeneralTransferFailure)
 
         val vm = newVm()
@@ -513,10 +561,10 @@ class TrustedDevicesViewModelTest {
         vm.onShowQrClick()
 
         // The one on screen entry and no other: the click found a ceremony running and was dropped.
-        coVerify(exactly = 1) { generatePairingQrPayload.invoke(Unit) }
+        coVerify(exactly = 1) { generatePairingQrPayload.invoke(any()) }
         // And that one is provably the init auto-show — it precedes the exchange the click hit.
         coVerifyOrder {
-            generatePairingQrPayload.invoke(Unit)
+            generatePairingQrPayload.invoke(any())
             beginDevicePairing.invoke(any())
         }
         assertIs<TrustedDevicesViewModel.PairingState.Fetching>(vm.pairingState.value)
@@ -677,7 +725,7 @@ class TrustedDevicesViewModelTest {
 
     @Test
     fun `a failed proof never becomes a confirm card or a prefilled address`() = runTest {
-        coEvery { generatePairingQrPayload.invoke(Unit) } returns Outcome.Success(qrPayload())
+        coEvery { generatePairingQrPayload.invoke(any()) } returns Outcome.Success(qrPayload())
 
         val vm = newVm()
         vm.onShowQrClick()
@@ -736,7 +784,7 @@ class TrustedDevicesViewModelTest {
 
     @Test
     fun `scanning while our own code is up retires its nonce`() = runTest {
-        coEvery { generatePairingQrPayload.invoke(Unit) } returns Outcome.Success(qrPayload(host = OWN_QR_HOST))
+        coEvery { generatePairingQrPayload.invoke(any()) } returns Outcome.Success(qrPayload(host = OWN_QR_HOST))
         coEvery { beginDevicePairing.invoke(any()) } returns
             Outcome.Success(pending(host = QR_HOST, verifiedViaQr = true))
 
@@ -879,7 +927,7 @@ class TrustedDevicesViewModelTest {
     @Test
     fun `showing the code over a live compare card discards the pending exchange`() = runTest {
         coEvery { beginDevicePairing.invoke(any()) } returns Outcome.Success(pending())
-        coEvery { generatePairingQrPayload.invoke(Unit) } returns Outcome.Success(qrPayload())
+        coEvery { generatePairingQrPayload.invoke(any()) } returns Outcome.Success(qrPayload())
 
         val vm = newVm()
         vm.onPairAddressChanged(PEER_HOST)
@@ -891,7 +939,7 @@ class TrustedDevicesViewModelTest {
         // Leaving the abandoned bundle pending would let the next confirmation persist it.
         coVerifyOrder {
             cancelDevicePairing.invoke(Unit)
-            generatePairingQrPayload.invoke(Unit)
+            generatePairingQrPayload.invoke(any())
         }
         assertIs<TrustedDevicesViewModel.PairingState.ShowingQr>(vm.pairingState.value)
     }
@@ -916,7 +964,7 @@ class TrustedDevicesViewModelTest {
             qrEvents
         }
         coEvery { getArmedQrPairing.invoke(Unit) } returns pending(verifiedViaQr = true)
-        coEvery { generatePairingQrPayload.invoke(Unit) } returns Outcome.Success(qrPayload())
+        coEvery { generatePairingQrPayload.invoke(any()) } returns Outcome.Success(qrPayload())
 
         val vm = newVm()
         vm.onShowQrClick()
@@ -973,7 +1021,7 @@ class TrustedDevicesViewModelTest {
         // nothing restarts that listener underneath — a second stop/start would race the start.
         coVerifyOrder {
             startPairingServer.invoke(Unit)
-            generatePairingQrPayload.invoke(Unit)
+            generatePairingQrPayload.invoke(any())
         }
         coVerify(exactly = 1) { startPairingServer.invoke(Unit) }
         coVerify(exactly = 0) { stopPairingServer.invoke(Unit) }
@@ -989,12 +1037,12 @@ class TrustedDevicesViewModelTest {
         assertTrue(state.verifiedViaQr)
         // Arming a fresh code over the recovered card would throw away the pairing the user came
         // back to confirm, so the default only applies where the reconcile left Idle standing.
-        coVerify(exactly = 0) { generatePairingQrPayload.invoke(Unit) }
+        coVerify(exactly = 0) { generatePairingQrPayload.invoke(any()) }
     }
 
     @Test
     fun `a code that cannot be built on entry drops the user into manual entry`() = runTest {
-        coEvery { generatePairingQrPayload.invoke(Unit) } returns
+        coEvery { generatePairingQrPayload.invoke(any()) } returns
             Outcome.Error("no network address available", TransferFailure.GeneralTransferFailure)
 
         val vm = newVm()
@@ -1004,7 +1052,7 @@ class TrustedDevicesViewModelTest {
         val state = assertIs<TrustedDevicesViewModel.PairingState.Failed>(vm.pairingState.value)
         assertEquals("no network address available", state.message)
         // And it stays there — a retry loop against an address that does not exist yet is spin.
-        coVerify(exactly = 1) { generatePairingQrPayload.invoke(Unit) }
+        coVerify(exactly = 1) { generatePairingQrPayload.invoke(any()) }
     }
 
     @Test
@@ -1029,7 +1077,7 @@ class TrustedDevicesViewModelTest {
 
         // The reshow could not build a code, so a Failed card replaced the one on screen — but a
         // failure to build the next nonce does nothing to the one already armed behind the last.
-        coEvery { generatePairingQrPayload.invoke(Unit) } returns
+        coEvery { generatePairingQrPayload.invoke(any()) } returns
             Outcome.Error("no network address available", TransferFailure.GeneralTransferFailure)
         vm.onShowQrClick()
         assertIs<TrustedDevicesViewModel.PairingState.Failed>(vm.pairingState.value)
@@ -1081,7 +1129,7 @@ class TrustedDevicesViewModelTest {
         // The reshow is not instant — it restarts the listener and builds a fresh code — and the
         // guard drops every re-tap for the whole of it.
         val armed = CompletableDeferred<Outcome<PairingQrPayload>>()
-        coEvery { generatePairingQrPayload.invoke(Unit) } coAnswers {
+        coEvery { generatePairingQrPayload.invoke(any()) } coAnswers {
             nonceArmed = true
             armed.await()
         }
@@ -1101,7 +1149,7 @@ class TrustedDevicesViewModelTest {
     @Test
     fun `a turn to manual entry while the code is being built is not overtaken by it`() = runTest {
         val armed = CompletableDeferred<Outcome<PairingQrPayload>>()
-        coEvery { generatePairingQrPayload.invoke(Unit) } coAnswers {
+        coEvery { generatePairingQrPayload.invoke(any()) } coAnswers {
             nonceArmed = true
             armed.await()
         }
@@ -1171,7 +1219,7 @@ class TrustedDevicesViewModelTest {
 
         assertIs<TrustedDevicesViewModel.PairingState.Idle>(vm.pairingState.value)
         // Only the code the screen opened with: manual mode never arms another one behind the user.
-        coVerify(exactly = 1) { generatePairingQrPayload.invoke(Unit) }
+        coVerify(exactly = 1) { generatePairingQrPayload.invoke(any()) }
     }
 
     @Test
@@ -1246,7 +1294,7 @@ class TrustedDevicesViewModelTest {
         // listener the running exchange owns to a second peer, so it is dropped rather than queued.
         subscribed.complete(Unit)
 
-        coVerify(exactly = 0) { generatePairingQrPayload.invoke(Unit) }
+        coVerify(exactly = 0) { generatePairingQrPayload.invoke(any()) }
         assertIs<TrustedDevicesViewModel.PairingState.Fetching>(vm.pairingState.value)
         gate.complete(Outcome.Success(pending()))
         assertIs<TrustedDevicesViewModel.PairingState.CompareSafetyNumber>(vm.pairingState.value)
@@ -1255,7 +1303,7 @@ class TrustedDevicesViewModelTest {
     @Test
     fun `a push announced while the screen is still arming its code is not lost`() = runTest {
         val armed = CompletableDeferred<Outcome<PairingQrPayload>>()
-        coEvery { generatePairingQrPayload.invoke(Unit) } coAnswers {
+        coEvery { generatePairingQrPayload.invoke(any()) } coAnswers {
             nonceArmed = true
             armed.await()
         }
@@ -1277,7 +1325,7 @@ class TrustedDevicesViewModelTest {
 
     @Test
     fun `an auto-show that throws does not take the event collector down with it`() = runTest {
-        coEvery { generatePairingQrPayload.invoke(Unit) } coAnswers {
+        coEvery { generatePairingQrPayload.invoke(any()) } coAnswers {
             // The session registered the nonce before the payload build blew up, so the listener
             // can still verify a push against it — which is exactly why this must not be fatal.
             nonceArmed = true
@@ -1305,3 +1353,8 @@ class TrustedDevicesViewModelTest {
         const val OTHER_SAFETY_NUMBER = "99999 88888 77777 66666 55555"
     }
 }
+
+private val OWN_CANDIDATES = listOf(
+    LocalAddress("192.168.1.2", "en0", siteLocal = true, onDefaultRoute = true),
+    LocalAddress("172.17.0.1", "docker0", siteLocal = true, onDefaultRoute = false),
+)

@@ -1,6 +1,7 @@
 package ai.passman.platform.network
 
 import ai.passman.domain.base.CoroutinesContextFacade
+import ai.passman.domain.settings.model.LocalAddress
 import com.k2k.NetInterface
 import kotlinx.coroutines.withContext
 
@@ -28,9 +29,12 @@ import kotlinx.coroutines.withContext
  *
  * A wrong answer here is not a security hole — mTLS pinning and the QR digest commitment still gate
  * everything — but it fails *silently*: a plausible address on screen and a sync that never happens.
- * k2k also exposes `getLocalAddressCandidates()` for a screen that wants to show the alternatives;
- * this provider deliberately still answers with one address, and offering the choice is a UI change
- * that has not been made yet.
+ * So the ranked head is offered as the *default*, not as the only answer:
+ * [getLocalAddressCandidates] hands the screen the whole ranked list, labelled, and the pairing
+ * surfaces let the user take a different one. The default pick is unchanged by that — it is still
+ * exactly `NetInterface.getLocalAddress()`, which is why the two are separate calls rather than this
+ * one deriving the default from the list. `getLocalAddress()` has a last-resort platform answer for
+ * a host whose candidate list comes back empty, and deriving would throw it away.
  */
 class K2kIpAddressProvider(
     private val coroutinesContextFacade: CoroutinesContextFacade,
@@ -38,4 +42,16 @@ class K2kIpAddressProvider(
     override suspend fun getLocalIpAddress(): String = withContext(coroutinesContextFacade.io) {
         NetInterface.getLocalAddress()
     }
+
+    override suspend fun getLocalAddressCandidates(): List<LocalAddress> =
+        withContext(coroutinesContextFacade.io) {
+            NetInterface.getLocalAddressCandidates().map {
+                LocalAddress(
+                    address = it.address,
+                    interfaceName = it.interfaceName,
+                    siteLocal = it.siteLocal,
+                    onDefaultRoute = it.onDefaultRoute,
+                )
+            }
+        }
 }

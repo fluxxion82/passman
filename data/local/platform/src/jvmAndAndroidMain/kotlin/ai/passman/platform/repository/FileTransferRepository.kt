@@ -29,6 +29,7 @@ import ai.passman.domain.password.model.PasswordEvent
 import ai.passman.domain.password.persistence.PasswordEventPersistence
 import ai.passman.domain.pgp.model.PgpEvent
 import ai.passman.domain.pgp.persistence.PgpEventPersistence
+import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.settings.model.ReconcileAction
 import ai.passman.domain.settings.model.TransferEvent
 import ai.passman.domain.settings.persistence.TransferEventPersistence
@@ -168,6 +169,9 @@ class FileTransferRepository(
     }
 
     override suspend fun getIpAddress(): String = ipAddressProvider.getLocalIpAddress()
+
+    override suspend fun getLocalAddresses(): List<LocalAddress> =
+        ipAddressProvider.getLocalAddressCandidates()
 
     /**
      * Starts the shared TLS data server that all three artifact sync sessions (passwords, PGP,

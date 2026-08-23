@@ -3,6 +3,7 @@ package ai.passman.platform.repository
 import ai.passman.crypto.JvmCryptoService
 import ai.passman.crypto.vault.PasswordVaultCipher
 import ai.passman.platform.crypto.JvmSha256Service
+import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.platform.network.IpAddressProvider
 import ai.passman.platform.repository.FileTransferRepository.Companion.DATA_PORT
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
@@ -400,5 +401,7 @@ class TransferServerLifecycleTest {
 
     private object LoopbackIp : IpAddressProvider {
         override suspend fun getLocalIpAddress(): String = "127.0.0.1"
+
+        override suspend fun getLocalAddressCandidates(): List<LocalAddress> = emptyList()
     }
 }

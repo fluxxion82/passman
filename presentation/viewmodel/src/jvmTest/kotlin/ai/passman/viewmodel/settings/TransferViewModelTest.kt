@@ -2,10 +2,12 @@ package ai.passman.viewmodel.settings
 
 import ai.passman.domain.connectivity.GetSyncTargets
 import ai.passman.domain.settings.GetIpAddress
+import ai.passman.domain.settings.GetLocalAddresses
 import ai.passman.domain.settings.HasStagedVault
 import ai.passman.domain.settings.StartTransferServer
 import ai.passman.domain.settings.StopTransferServer
 import ai.passman.domain.settings.TransferFile
+import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.settings.model.TransferEvent
 import ai.passman.domain.settings.persistence.TransferEventPersistence
 import ai.passman.viewvo.navigation.Reconcile
@@ -45,6 +47,7 @@ class TransferViewModelTest {
     private val getSyncTargets: GetSyncTargets = mockk(relaxed = true)
     private val transferEventPersistence: TransferEventPersistence = mockk(relaxed = true)
     private val hasStagedVault: HasStagedVault = mockk(relaxed = true)
+    private val getLocalAddresses: GetLocalAddresses = mockk(relaxed = true)
 
     @BeforeTest
     fun setup() {
@@ -53,6 +56,7 @@ class TransferViewModelTest {
         coEvery { getIpAddress.invoke(Unit) } returns "192.168.1.5"
         every { transferEventPersistence.events() } returns emptyFlow()
         coEvery { hasStagedVault.invoke(Unit) } returns false
+        coEvery { getLocalAddresses.invoke(Unit) } returns CANDIDATES
     }
 
     @AfterTest
@@ -68,6 +72,7 @@ class TransferViewModelTest {
         getSyncTargets = getSyncTargets,
         transferEventPersistence = transferEventPersistence,
         hasStagedVault = hasStagedVault,
+        getLocalAddresses = getLocalAddresses,
         teardownScope = CoroutineScope(UnconfinedTestDispatcher()),
     )
 
@@ -146,6 +151,7 @@ class TransferViewModelTest {
     @Test
     fun `nothing staged leaves the screen where it is`() = runTest {
         coEvery { hasStagedVault.invoke(Unit) } returns false
+        coEvery { getLocalAddresses.invoke(Unit) } returns CANDIDATES
 
         val vm = newVm()
 
@@ -169,4 +175,63 @@ class TransferViewModelTest {
         assertEquals(Reconcile, vm.navigation.receive())
         assertNull(vm.navigation.tryReceive().getOrNull())
     }
+
+    /**
+     * #53e. The address the peer is told stays the device's own pick - k2k ranks site-local on the
+     * default route first, and nothing here second-guesses it. What changes is that the alternatives
+     * are on screen beside it, each labelled with its interface, because on a machine with Docker, a
+     * VPN and a real LAN the wrong pick fails silently: a plausible address shown and a peer that
+     * never connects.
+     */
+    @Test
+    fun `receive offers the device's own pick with the alternatives beside it`() = runTest {
+        val vm = newVm()
+
+        vm.onReceiveClick()
+
+        assertEquals("192.168.1.5", vm.receivingIpAddress.value)
+        assertEquals(
+            listOf("192.168.1.5 (en0)", "172.17.0.1 (docker0)", "10.8.0.6 (utun4)"),
+            vm.localAddresses.value.map { it.label },
+        )
+    }
+
+    @Test
+    fun `picking an alternative changes the address the peer is told to dial`() = runTest {
+        val vm = newVm()
+        vm.onReceiveClick()
+
+        vm.onAddressSelected("172.17.0.1")
+
+        assertEquals("172.17.0.1", vm.receivingIpAddress.value)
+    }
+
+    /** An address that is not one of this device's own is not something a peer can reach it on. */
+    @Test
+    fun `an address that is not a candidate is ignored`() = runTest {
+        val vm = newVm()
+        vm.onReceiveClick()
+
+        vm.onAddressSelected("203.0.113.9")
+
+        assertEquals("192.168.1.5", vm.receivingIpAddress.value)
+    }
+
+    /** A host that enumerates nothing still shows whatever the device answered with. */
+    @Test
+    fun `no candidates leaves the device's own answer on screen`() = runTest {
+        coEvery { getLocalAddresses.invoke(Unit) } returns emptyList()
+
+        val vm = newVm()
+        vm.onReceiveClick()
+
+        assertEquals("192.168.1.5", vm.receivingIpAddress.value)
+        assertEquals(emptyList(), vm.localAddresses.value)
+    }
 }
+
+private val CANDIDATES = listOf(
+    LocalAddress("192.168.1.5", "en0", siteLocal = true, onDefaultRoute = true),
+    LocalAddress("172.17.0.1", "docker0", siteLocal = true, onDefaultRoute = false),
+    LocalAddress("10.8.0.6", "utun4", siteLocal = true, onDefaultRoute = false),
+)

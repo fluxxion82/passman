@@ -18,6 +18,8 @@ import ai.passman.domain.connectivity.model.PairingQrPayload
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.GetIpAddress
+import ai.passman.domain.settings.GetLocalAddresses
+import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.settings.StartPairingServer
 import ai.passman.domain.settings.StopPairingServer
 import ai.passman.viewmodel.base.BaseViewModel
@@ -63,6 +65,7 @@ class TrustedDevicesViewModel(
     private val updateTrustedDeviceOps: UpdateTrustedDeviceOps,
     private val getOwnFingerprint: GetOwnFingerprint,
     private val getIpAddress: GetIpAddress,
+    private val getLocalAddresses: GetLocalAddresses,
     private val beginDevicePairing: BeginDevicePairing,
     private val confirmDevicePairing: ConfirmDevicePairing,
     private val cancelDevicePairing: CancelDevicePairing,
@@ -128,6 +131,15 @@ class TrustedDevicesViewModel(
     val ownFingerprint = MutableStateFlow<String?>(null)
     val ownIp = MutableStateFlow("")
 
+    /**
+     * Every address a peer might reach this device on, for the picker beside [ownIp].
+     *
+     * The symmetric ceremony needs the peer to actually reach this device on whatever this card
+     * shows, and on a machine with a container bridge, a VPN and a real LAN the ranked pick is a
+     * guess. A wrong one here is a pairing that never completes with nothing on screen to say why.
+     */
+    val localAddresses = MutableStateFlow<List<LocalAddress>>(emptyList())
+
     val pairAddress = MutableStateFlow("")
     val pairName = MutableStateFlow("")
 
@@ -165,7 +177,13 @@ class TrustedDevicesViewModel(
         }
         // Show this device's LAN IP so the user can read it off to the peer without leaving the
         // screen (the symmetric ceremony needs each side to enter the other's address).
-        viewModelScope.launch { ownIp.value = getIpAddress() }
+        viewModelScope.launch {
+            // The device's own pick stays the default; the candidates are offered beside it, not
+            // derived into it. getIpAddress has a last-resort platform answer for a host that
+            // enumerates nothing, and deriving the default from the list would discard it.
+            ownIp.value = getIpAddress()
+            localAddresses.value = getLocalAddresses()
+        }
         // One job for the whole screen-entry sequence, in this order and no other: the plaintext
         // pairing listener opens so a peer can start its half of the ceremony toward us (the
         // TLS-only data server never serves this), the reconcile decides whether this screen
@@ -307,7 +325,7 @@ class TrustedDevicesViewModel(
      * the reason every other retirement here exists: a nonce armed behind a code nobody is looking at
      * keeps inviting pushes.
      */
-    private suspend fun showGeneratedCode(): Boolean = when (val outcome = generatePairingQrPayload()) {
+    private suspend fun showGeneratedCode(): Boolean = when (val outcome = generatePairingQrPayload(ownIp.value)) {
         is Outcome.Success -> {
             if (_entryMode.value == PairingEntryMode.QR) {
                 pairingState.value = PairingState.ShowingQr(outcome.value.encode())
@@ -435,6 +453,31 @@ class TrustedDevicesViewModel(
      * — resetting would throw the pairing away — and a ceremony already running is likewise none of
      * this toggle's business.
      */
+    /**
+     * Advertise one of the other addresses this device holds, and re-arm the code on it.
+     *
+     * Re-arming is the point: a code that still carried the address the user just rejected would
+     * make picking worse than not offering the choice - the card would read one way and the scanner
+     * would dial another. It goes through the same ceremony job every other arming does, so a pick
+     * that lands while a ceremony is running is dropped rather than racing it, and the nonce the
+     * previous code armed is retired by the arming that replaces it.
+     *
+     * Only an address this device actually enumerated. Anything else is not somewhere a peer can
+     * reach it, and the peer's own screen is where an arbitrary address belongs.
+     */
+    fun onOwnAddressSelected(address: String) {
+        if (localAddresses.value.none { it.address == address }) return
+        if (address == ownIp.value) return
+        ownIp.value = address
+        if (ceremonyJob?.isActive == true) return
+        if (_entryMode.value != PairingEntryMode.QR) return
+        if (pairingState.value !is PairingState.Idle && pairingState.value !is PairingState.ShowingQr) return
+        ceremonyJob = viewModelScope.launch {
+            pairingState.value = PairingState.Idle
+            showGeneratedCode()
+        }
+    }
+
     fun onEnterManualMode() {
         _entryMode.value = PairingEntryMode.MANUAL
         viewModelScope.launch {

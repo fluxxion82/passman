@@ -7,6 +7,7 @@ import ai.passman.domain.connectivity.model.PairingQrPayload
 import ai.passman.domain.connectivity.service.FingerprintService
 import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.settings.exception.TransferFailure
+import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.settings.model.ReconcileAction
 import ai.passman.domain.settings.repository.TransferRepository
 import ai.passman.domain.user.models.AppUser
@@ -39,7 +40,7 @@ class GeneratePairingQrPayloadTest {
 
     @Test
     fun `the code carries this device's address, its pairing port and its identity digest`() = runTest {
-        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload()).value
+        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload(null)).value
 
         assertEquals(LOCAL_HOST, payload.host)
         assertEquals(PairingQrPayload.DEFAULT_PAIRING_PORT, payload.port)
@@ -47,9 +48,45 @@ class GeneratePairingQrPayloadTest {
         assertEquals(NONCE_BYTES, payload.nonce.size)
     }
 
+    /**
+     * #53e. The device's own pick is one guess among several on any machine with a VPN, a container
+     * bridge or a second NIC, and when it is wrong the failure is silent - a plausible address in the
+     * code and a scanner that never connects. A screen that offers the alternatives has to be able to
+     * put the one the user chose into the code, or picking would change the text on screen and not
+     * the address the peer actually dials.
+     */
+    @Test
+    fun `an address the user picked is the one the code carries`() = runTest {
+        val payload = assertIs<Outcome.Success<PairingQrPayload>>(
+            fixture.generatePairingQrPayload("192.168.4.22"),
+        ).value
+
+        assertEquals("192.168.4.22", payload.host)
+    }
+
+    /** No pick is the ordinary case, and it must still be the device's own answer. */
+    @Test
+    fun `no picked address leaves the device's own choice in the code`() = runTest {
+        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload(null)).value
+
+        assertEquals(LOCAL_HOST, payload.host)
+    }
+
+    /**
+     * A blank pick is a screen that has not resolved its list yet, not a request for a blank host.
+     * Falling back keeps the code buildable; refusing would put the "no network address" banner over
+     * a device that has one.
+     */
+    @Test
+    fun `a blank pick falls back to the device's own choice rather than refusing`() = runTest {
+        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload("   ")).value
+
+        assertEquals(LOCAL_HOST, payload.host)
+    }
+
     @Test
     fun `the nonce in the code is the one an inbound proof is checked against`() = runTest {
-        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload()).value
+        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload(null)).value
 
         val armed = fixture.pushFrom(SCANNER_BUNDLE, payload.nonce)
 
@@ -60,7 +97,7 @@ class GeneratePairingQrPayloadTest {
 
     @Test
     fun `the armed code belongs to the account that asked for it and to no other`() = runTest {
-        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload()).value
+        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload(null)).value
 
         assertTrue(fixture.pushFrom(SCANNER_BUNDLE, payload.nonce))
 
@@ -74,7 +111,7 @@ class GeneratePairingQrPayloadTest {
         // The switch happens while the identity fetch is in flight, so the owner is only the one
         // that asked for the code if it was sampled before that call suspended.
         val switching = QrPairingFixture(signsInDuringIdentityFetchAs = OTHER_OWNER)
-        val payload = assertIs<Outcome.Success<PairingQrPayload>>(switching.generatePairingQrPayload()).value
+        val payload = assertIs<Outcome.Success<PairingQrPayload>>(switching.generatePairingQrPayload(null)).value
 
         assertTrue(switching.pushFrom(SCANNER_BUNDLE, payload.nonce))
 
@@ -86,8 +123,8 @@ class GeneratePairingQrPayloadTest {
 
     @Test
     fun `showing the code again draws a fresh nonce and retires the old one`() = runTest {
-        val first = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload()).value
-        val second = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload()).value
+        val first = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload(null)).value
+        val second = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload(null)).value
 
         assertFalse(first.nonce.contentEquals(second.nonce), "each showing must key on its own nonce")
         assertFalse(fixture.pushFrom(SCANNER_BUNDLE, first.nonce), "the retired code must not still pair")
@@ -98,7 +135,7 @@ class GeneratePairingQrPayloadTest {
     fun `a device with no network address is refused before anything is armed`() = runTest {
         val offline = QrPairingFixture(host = "")
 
-        val outcome = assertIs<Outcome.Error>(offline.generatePairingQrPayload())
+        val outcome = assertIs<Outcome.Error>(offline.generatePairingQrPayload(null))
 
         assertEquals(TransferFailure.GeneralTransferFailure, outcome.cause)
         assertEquals(0, offline.fingerprintService.identityRequests, "the identity is not worth fetching yet")
@@ -112,7 +149,7 @@ class GeneratePairingQrPayloadTest {
         // the payload's host allowlist accepts. A caller asked for an Outcome, not an exception.
         val scoped = QrPairingFixture(host = "fe80::1%en0")
 
-        val outcome = assertIs<Outcome.Error>(scoped.generatePairingQrPayload())
+        val outcome = assertIs<Outcome.Error>(scoped.generatePairingQrPayload(null))
 
         assertEquals(TransferFailure.GeneralTransferFailure, outcome.cause)
         assertFalse(scoped.pushFrom(SCANNER_BUNDLE, ANY_NONCE))
@@ -124,7 +161,7 @@ class GeneratePairingQrPayloadTest {
         val failure = Outcome.Error("no identity", TransferFailure.PublicKeyFetchFailure)
         val broken = QrPairingFixture(ownIdentity = failure)
 
-        assertSame(failure, broken.generatePairingQrPayload())
+        assertSame(failure, broken.generatePairingQrPayload(null))
 
         assertFalse(broken.pushFrom(SCANNER_BUNDLE, ANY_NONCE))
         assertNull(broken.pendingPairingState.active(OWNER))
@@ -137,7 +174,7 @@ class DismissPairingQrTest {
 
     @Test
     fun `taking the code off screen stops the nonce behind it from pairing anything`() = runTest {
-        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload()).value
+        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload(null)).value
 
         fixture.dismissPairingQr()
 
@@ -147,7 +184,7 @@ class DismissPairingQrTest {
 
     @Test
     fun `a pairing that was already verified survives the dialog closing`() = runTest {
-        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload()).value
+        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload(null)).value
         assertTrue(fixture.pushFrom(SCANNER_BUNDLE, payload.nonce))
 
         // Closing the QR is exactly what the user does to read the confirm card underneath it.
@@ -169,7 +206,7 @@ class ObserveQrPairingEventsTest {
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
             fixture.observeQrPairingEvents().toList(received)
         }
-        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload()).value
+        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload(null)).value
 
         assertTrue(fixture.pushFrom(SCANNER_BUNDLE, payload.nonce))
 
@@ -185,7 +222,7 @@ class GetArmedQrPairingTest {
 
     @Test
     fun `a QR-verified exchange armed for this account is handed back`() = runTest {
-        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload()).value
+        val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload(null)).value
         assertTrue(fixture.pushFrom(SCANNER_BUNDLE, payload.nonce))
 
         val pending = assertNotNull(fixture.getArmedQrPairing())
@@ -293,6 +330,8 @@ private class FakeUserPreferences(private var owner: PairingOwner) : UserPrefere
 /** Only [getIpAddress] is part of this feature's contract; the rest of the transport is not. */
 private class FakeTransferRepository(private val ipAddress: String) : TransferRepository {
     override suspend fun getIpAddress(): String = ipAddress
+
+    override suspend fun getLocalAddresses(): List<LocalAddress> = emptyList()
 
     override val peerHandshakeComplete: StateFlow<Boolean> = MutableStateFlow(false)
     override suspend fun startTransferServer(): Unit = unused("startTransferServer")

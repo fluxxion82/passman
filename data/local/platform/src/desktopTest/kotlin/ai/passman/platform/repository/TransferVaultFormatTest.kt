@@ -8,6 +8,7 @@ import ai.passman.crypto.vault.VaultCipher
 import ai.passman.crypto.vault.VaultSession
 import ai.passman.crypto.vault.VaultSessionKey
 import ai.passman.platform.crypto.JvmSha256Service
+import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.platform.network.IpAddressProvider
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.platform.storage.PasswordDatabaseStorage
@@ -923,6 +924,8 @@ class TransferVaultFormatTest {
 
     private object NoIpAddress : IpAddressProvider {
         override suspend fun getLocalIpAddress(): String = "127.0.0.1"
+
+        override suspend fun getLocalAddressCandidates(): List<LocalAddress> = emptyList()
     }
 
     private object NoTrustedDevices : TrustedDevicesRepository {

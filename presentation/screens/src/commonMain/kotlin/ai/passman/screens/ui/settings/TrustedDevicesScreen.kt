@@ -6,8 +6,10 @@ import ai.passman.design.pass.QrCameraScannerDialog
 import ai.passman.design.pass.QrCodeImage
 import ai.passman.design.pass.cameraQrScanningSupported
 import ai.passman.design.passmanColors
+import ai.passman.design.settings.LocalAddressPicker
 import ai.passman.domain.connectivity.model.PairingSecurity
 import ai.passman.domain.connectivity.model.SyncOps
+import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.viewmodel.connectivity.TrustedDevicesViewModel
 import ai.passman.viewmodel.connectivity.TrustedDevicesViewModel.PairingEntryMode
@@ -69,6 +71,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
     val devices by presenter.devices.collectAsState()
     val ownFingerprint by presenter.ownFingerprint.collectAsState()
     val ownIp by presenter.ownIp.collectAsState()
+    val localAddresses by presenter.localAddresses.collectAsState()
     val pairAddress by presenter.pairAddress.collectAsState()
     val pairName by presenter.pairName.collectAsState()
     val safetyNumberCompared by presenter.safetyNumberCompared.collectAsState()
@@ -106,7 +109,12 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
             fontSize = 18.sp,
         )
 
-        OwnIdentityCard(ownFingerprint, ownIp)
+        OwnIdentityCard(
+            ownFingerprint = ownFingerprint,
+            ownIp = ownIp,
+            localAddresses = localAddresses,
+            onAddressSelected = presenter::onOwnAddressSelected,
+        )
 
         HorizontalDivider()
 
@@ -248,7 +256,12 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
 }
 
 @Composable
-private fun OwnIdentityCard(ownFingerprint: String?, ownIp: String) {
+private fun OwnIdentityCard(
+    ownFingerprint: String?,
+    ownIp: String,
+    localAddresses: List<LocalAddress>,
+    onAddressSelected: (String) -> Unit,
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(8.dp),
@@ -259,12 +272,22 @@ private fun OwnIdentityCard(ownFingerprint: String?, ownIp: String) {
             Text(text = "Address", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface)
             SelectionContainer {
                 Text(
-                    text = ownIp.ifBlank { "Unavailable" },
+                    // Labelled with its interface once there is more than one to tell apart. The
+                    // pairing code carries this same address, so what is on the card is what a
+                    // scanner will dial.
+                    text = localAddresses.firstOrNull { it.address == ownIp }
+                        ?.takeIf { localAddresses.size > 1 }?.label
+                        ?: ownIp.ifBlank { "Unavailable" },
                     fontFamily = FontFamily.Monospace,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
             }
+            LocalAddressPicker(
+                addresses = localAddresses,
+                selected = ownIp,
+                onSelected = onAddressSelected,
+            )
             Spacer(modifier = Modifier.height(4.dp))
             Text(text = "Public identity", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface)
             if (ownFingerprint == null) {

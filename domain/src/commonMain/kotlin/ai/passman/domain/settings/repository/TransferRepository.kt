@@ -1,6 +1,7 @@
 package ai.passman.domain.settings.repository
 
 import ai.passman.domain.base.model.Outcome
+import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.settings.model.ReconcileAction
 import kotlinx.coroutines.flow.StateFlow
 
@@ -18,6 +19,13 @@ interface TransferRepository {
     suspend fun startPairingServer()
     suspend fun stopPairingServer()
     suspend fun getIpAddress(): String
+
+    /**
+     * Every address a peer might reach this device on, best guess first — the list [getIpAddress]
+     * takes its single answer from. Each is labelled with its interface so a screen can show
+     * `192.168.4.22 (en0)` and offer the rest. Empty when the host has no usable IPv4 address.
+     */
+    suspend fun getLocalAddresses(): List<LocalAddress>
     suspend fun executeReconcileAction(reconcileAction: ReconcileAction): Outcome<Unit>
 
     /**

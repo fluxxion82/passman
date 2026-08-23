@@ -26,6 +26,7 @@ import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import ai.passman.platform.crypto.JvmSha256Service
+import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.platform.network.IpAddressProvider
 import ai.passman.platform.repository.FileTransferRepository
 import ai.passman.platform.repository.FileTransferRepository.Companion.PAIRING_PORT
@@ -405,6 +406,8 @@ class QrPairingProofExchangeTest {
 
     private object LoopbackIp : IpAddressProvider {
         override suspend fun getLocalIpAddress(): String = "127.0.0.1"
+
+        override suspend fun getLocalAddressCandidates(): List<LocalAddress> = emptyList()
     }
 
     private companion object {

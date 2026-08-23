@@ -23,20 +23,26 @@ import ai.passman.domain.user.repository.UserPreferences
  * Concurrent invocations both arm and the last one to register wins, retiring the nonce before it.
  * Keeping a showing to one call at a time is the caller's job; the ViewModel's ceremony job is where
  * that guard lives.
+ *
+ * @param param the address to advertise, or null for this device's own pick. A screen that offers
+ *   the user the alternatives (`GetLocalAddresses`) has to be able to put the chosen one *in the
+ *   code*, not merely on the label beside it — a code still advertising the rejected address would
+ *   be worse than not offering the choice. Blank is treated as no pick: a screen whose list has not
+ *   resolved yet is asking for the default, not for a blank host.
  */
 class GeneratePairingQrPayload(
     private val fingerprintService: FingerprintService,
     private val qrPairingSession: QrPairingSession,
     private val userPreferences: UserPreferences,
     private val transferRepository: TransferRepository,
-) : Usecase<Unit, Outcome<PairingQrPayload>> {
-    override suspend fun invoke(param: Unit): Outcome<PairingQrPayload> {
+) : Usecase<String?, Outcome<PairingQrPayload>> {
+    override suspend fun invoke(param: String?): Outcome<PairingQrPayload> {
         // First statement on purpose: the nonce must be stamped with the account that asked for the
         // code, so the account is sampled before anything below suspends. The address lookup and the
         // identity fetch both do, and a sign-in that lands while either is in flight would otherwise
         // stamp whoever the user had become — letting that account confirm a ceremony it never began.
         val owner = PairingOwner.current(userPreferences)
-        val host = transferRepository.getIpAddress()
+        val host = param?.takeIf { it.isNotBlank() } ?: transferRepository.getIpAddress()
         if (host.isBlank()) {
             return Outcome.Error(
                 "no network address available",

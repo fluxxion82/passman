@@ -41,6 +41,7 @@ fun TransferScreen(presenter: TransferViewModel, navController: NavController) {
     val ipAddress by presenter.receivingIpAddress.collectAsState()
     val inputAddress by presenter.inputAddress.collectAsState()
     val error by presenter.transferError.collectAsState()
+    val localAddresses by presenter.localAddresses.collectAsState()
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -49,6 +50,8 @@ fun TransferScreen(presenter: TransferViewModel, navController: NavController) {
         TransferContent(
             isReceiving = isReceiving,
             ipAddress = ipAddress,
+            localAddresses = localAddresses,
+            onAddressSelected = presenter::onAddressSelected,
             inputValue = inputAddress,
             error = error,
             inputValueChanged = presenter::onInputAddressChanged,

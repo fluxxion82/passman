@@ -9,6 +9,7 @@ import ai.passman.crypto.vault.PasswordVaultCipher
 import ai.passman.crypto.vault.VaultSession
 import ai.passman.crypto.vault.VaultSessionKey
 import ai.passman.platform.crypto.JvmSha256Service
+import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.platform.network.IpAddressProvider
 import ai.passman.platform.prefs.EncryptionSettingsFactory
 import ai.passman.platform.prefs.impl.LocalTrustedDevicesRepository
@@ -963,6 +964,8 @@ class SignedHybridSyncPolicyTest {
 
     private object NoIpAddress : IpAddressProvider {
         override suspend fun getLocalIpAddress(): String = HOST
+
+        override suspend fun getLocalAddressCandidates(): List<LocalAddress> = emptyList()
     }
 
     private companion object {

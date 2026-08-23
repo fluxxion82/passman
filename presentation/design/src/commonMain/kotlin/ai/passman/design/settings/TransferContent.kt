@@ -3,6 +3,7 @@ package ai.passman.design.settings
 import ai.passman.design.core.button.PassmanPrimaryButton
 import ai.passman.design.core.formKeyboardNavigation
 import ai.passman.design.core.passmanTextFieldColors
+import ai.passman.domain.settings.model.LocalAddress
 
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
@@ -21,6 +22,8 @@ import androidx.compose.ui.unit.sp
 fun TransferContent(
     isReceiving: Boolean?,
     ipAddress: String,
+    localAddresses: List<LocalAddress>,
+    onAddressSelected: (String) -> Unit,
     inputValue: String,
     error: String,
     inputValueChanged: (String) -> Unit,
@@ -52,7 +55,11 @@ fun TransferContent(
             modifier = Modifier.background(MaterialTheme.colorScheme.surface),
         ) {
             when (isReceiving) {
-                true -> TransferReceive(ipAddress = ipAddress)
+                true -> TransferReceive(
+                    ipAddress = ipAddress,
+                    localAddresses = localAddresses,
+                    onAddressSelected = onAddressSelected,
+                )
                 false -> TransferSend(inputValue, inputValueChanged, onTransferClick)
                 null -> {
                     GetTransferDirection(
@@ -106,6 +113,8 @@ fun GetTransferDirection(
 @Composable
 fun TransferReceive(
     ipAddress: String,
+    localAddresses: List<LocalAddress>,
+    onAddressSelected: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -122,7 +131,14 @@ fun TransferReceive(
 
         Text(
             modifier = Modifier.fillMaxWidth().padding(5.dp, 5.dp, 0.dp, 5.dp),
-            text = ipAddress,
+            text = localAddresses.firstOrNull { it.address == ipAddress }?.label ?: ipAddress,
+        )
+
+        LocalAddressPicker(
+            addresses = localAddresses,
+            selected = ipAddress,
+            onSelected = onAddressSelected,
+            modifier = Modifier.padding(start = 5.dp, end = 5.dp, bottom = 5.dp),
         )
     }
 }

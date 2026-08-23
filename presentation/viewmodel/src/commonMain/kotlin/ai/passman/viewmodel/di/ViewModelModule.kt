@@ -66,6 +66,7 @@ val viewModelModule = module {
             updateTrustedDeviceOps = get(),
             getOwnFingerprint = get(),
             getIpAddress = get(),
+            getLocalAddresses = get(),
             beginDevicePairing = get(),
             confirmDevicePairing = get(),
             cancelDevicePairing = get(),
@@ -252,6 +253,7 @@ val viewModelModule = module {
             getSyncTargets = get(),
             transferEventPersistence = get(),
             hasStagedVault = get(),
+            getLocalAddresses = get(),
         )
     }
     viewModel { ReconcileViewModel(executeReconcileAction = get()) }

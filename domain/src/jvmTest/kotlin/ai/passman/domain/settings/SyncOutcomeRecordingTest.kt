@@ -18,6 +18,7 @@ import ai.passman.domain.pgp.FakePgpRepository
 import ai.passman.domain.pgp.model.PgpEvent
 import ai.passman.domain.pgp.persistence.InMemoryPgpEventPersistence
 import ai.passman.domain.settings.exception.TransferFailure
+import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.settings.model.ReconcileAction
 import ai.passman.domain.settings.model.SyncLogEntry
 import ai.passman.domain.settings.model.SyncSessionState
@@ -477,6 +478,7 @@ private class RecordingTestTransferRepository : TransferRepository {
     override suspend fun startPairingServer() = Unit
     override suspend fun stopPairingServer() = Unit
     override suspend fun getIpAddress(): String = "127.0.0.1"
+    override suspend fun getLocalAddresses(): List<LocalAddress> = emptyList()
     override suspend fun executeReconcileAction(reconcileAction: ReconcileAction): Outcome<Unit> =
         Outcome.Success(Unit)
 
