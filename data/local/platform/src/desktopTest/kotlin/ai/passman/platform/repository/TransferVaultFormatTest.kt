@@ -730,13 +730,37 @@ class TransferVaultFormatTest {
     }
 
     /**
-     * The same `exists` guard the reconcile loop itself applies. Without a local vault every action
-     * on the prompt walks straight past the staged file and reports Success having done nothing -
-     * the silent no-op shape, on a screen the user opened precisely to resolve something.
+     * The same `exists` guard the reconcile loop itself enters on. Without a local vault Merge and
+     * Overwrite both walk straight past the staged file and report Success having done nothing - the
+     * silent no-op shape, on a screen the user opened precisely to resolve something.
+     *
+     * Deliberately narrower than Delete, which has no such guard and would clear the file. See
+     * `VaultReconciler.hasStagedVault` for why that asymmetry is the side to err on.
      */
     @Test
-    fun `a staged vault with no local vault to reconcile against is not reported`() = runBlocking<Unit> {
+    fun `a staged vault with no local vault for merge to enter on is not reported`() = runBlocking<Unit> {
         stageInbound(vaultCipher.encryptVault(json(entry("from-peer")), sessionKey))
+
+        assertFalse(repository().hasStagedVault())
+
+        // The half this is trading away, stated rather than left to be discovered: with no live
+        // vault the consuming actions really do nothing, which is what makes hiding the prompt the
+        // better of the two wrong answers.
+        assertIs<Outcome.Success<Unit>>(repository().executeReconcileAction(ReconcileAction.Merge))
+        assertTrue(
+            File(root, "database/tmp/${VaultStaging.INBOUND_VAULT}").isFile,
+            "merge without a live vault leaves the staged file exactly where it was",
+        )
+    }
+
+    /**
+     * A directory is not a vault, whatever it is called. Offering one gets it renamed onto the
+     * working name and then failed on `readBytes` - a prompt that can only end in an error.
+     */
+    @Test
+    fun `a directory under a staged vault's name is not reported`() = runBlocking<Unit> {
+        storage.create(user, vaultCipher.encryptVault(json(entry("gmail")), sessionKey))
+        File(root, "database/tmp/${VaultStaging.INBOUND_VAULT}").mkdirs()
 
         assertFalse(repository().hasStagedVault())
     }

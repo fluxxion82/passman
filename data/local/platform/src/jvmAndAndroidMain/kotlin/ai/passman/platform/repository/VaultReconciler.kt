@@ -199,13 +199,26 @@ internal class VaultReconciler(
     }
 
     /**
-     * Is there anything for [executeReconcileAction] to act on?
+     * Is there anything for Merge or Overwrite to act on?
      *
-     * The same three conditions that action applies, and deliberately no others: a file under a name
-     * [VaultStaging.isStagedVault] recognises, a logged-in user to name the vault, and a live vault
-     * to reconcile against. Answering true on anything looser would put up a prompt whose Merge and
-     * Overwrite both walk the loop without entering it and then report Success - the silent no-op
-     * that made a whole class of reconciles look like they had worked.
+     * The conditions the reconcile loop itself enters on: a logged-in user to name the vault, a live
+     * vault to reconcile against, and a *regular file* under a name [VaultStaging.isStagedVault]
+     * recognises. Answering true on anything looser would put up a prompt whose Merge and Overwrite
+     * walk the loop without entering it and then report Success - the silent no-op that made a whole
+     * class of reconciles look like they had worked.
+     *
+     * `isFile` rather than name alone, which is what the loop tests: a *directory* under one of those
+     * names is not a vault, and offering it gets it renamed to the working name and then failed on
+     * `readBytes`. Nothing this app writes creates one, so this is a guard against the directory
+     * being there for some reason outside the app, not against a path through it.
+     *
+     * The `exists` guard makes this deliberately narrower than Delete, which needs no live vault and
+     * would clear a staged file without one. That asymmetry costs a leftover file in a state that
+     * needs the vault to have gone missing under a still-valid credential record - and buys not
+     * offering a prompt whose two consuming actions would both report Success having done nothing.
+     * Merge and Overwrite refusing to run without a live vault is a gap in the action itself, not in
+     * this predicate: "take theirs" ought to be exactly what a missing vault wants. Fixing it means
+     * changing what the action does, so it is left for the decision that owns that.
      *
      * Reads the directory rather than a flag, because the file *is* the flag. Any separate record of
      * "a reconcile is pending" would be a second source of truth to keep in step with a file that
@@ -214,7 +227,8 @@ internal class VaultReconciler(
     suspend fun hasStagedVault(): Boolean {
         val user = userPreferences.getUser() as? AppUser.LoggedIn ?: return false
         if (!passwordDatabaseStorage.exists(user.userName)) return false
-        return File(tmpDir).listFiles()?.any { VaultStaging.isStagedVault(it.name, user.userName) } == true
+        return File(tmpDir).listFiles()
+            ?.any { it.isFile && VaultStaging.isStagedVault(it.name, user.userName) } == true
     }
 
     /**
