@@ -190,7 +190,16 @@ class TrustedDevicesViewModel(
             // The device's own pick stays the default; the candidates are offered beside it, not
             // derived into it. getIpAddress has a last-resort platform answer for a host that
             // enumerates nothing, and deriving the default from the list would discard it.
-            ownIp.value = getIpAddress()
+            //
+            // A seed, though, not the card's source of truth: `showGeneratedCode` moves the card to
+            // whatever host the code it built actually carries, and that lookup and this one are two
+            // independent IO round trips with no ordering between them. Writing unconditionally
+            // would let the slower of the two win - this one landing after an arming, putting an
+            // address on the card that the QR beside it does not carry, which is the exact
+            // disagreement the card-follows-the-code rule exists to prevent. Both assignments run on
+            // viewModelScope's main dispatcher, so the check and the write cannot interleave.
+            val own = getIpAddress()
+            if (ownIp.value.isBlank()) ownIp.value = own
             localAddresses.value = getLocalAddresses()
         }
         // One job for the whole screen-entry sequence, in this order and no other: the plaintext

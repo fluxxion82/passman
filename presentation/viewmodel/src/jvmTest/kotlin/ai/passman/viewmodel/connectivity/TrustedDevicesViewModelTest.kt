@@ -184,6 +184,29 @@ class TrustedDevicesViewModelTest {
     }
 
     /**
+     * The screen-entry address lookup and the one the code builder does are two independent IO round
+     * trips with no ordering between them. The card follows the code, so the entry lookup only ever
+     * seeds a card nothing has set yet - landing late, it must not drag the card off the address the
+     * armed code carries.
+     */
+    @Test
+    fun `a slow address lookup does not move the card off the armed code`() = runTest {
+        val lookup = CompletableDeferred<String>()
+        coEvery { getIpAddress.invoke(Unit) } coAnswers { lookup.await() }
+        coEvery { generatePairingQrPayload.invoke(any()) } coAnswers {
+            nonceArmed = true
+            Outcome.Success(qrPayload(host = "10.8.0.6", nonce = generatedCodes++))
+        }
+
+        val vm = newVm()
+        assertEquals("10.8.0.6", vm.ownIp.value)
+
+        lookup.complete("192.168.1.2")
+
+        assertEquals("10.8.0.6", vm.ownIp.value, "the card must stay on the address the code carries")
+    }
+
+    /**
      * A pick that lands mid-ceremony is dropped whole. Moving the card and then dropping the re-arm
      * would leave the card and the code disagreeing, with the picker's own "already selected" check
      * making a second tap a no-op - no control left that repairs it.
