@@ -1,5 +1,7 @@
 package ai.passman.crypto.vault
 
+import ai.passman.crypto.KeyGuard
+
 /**
  * The unwrapped Device Master Key, held for the lifetime of one login session and nothing longer.
  *
@@ -29,21 +31,53 @@ class VaultSessionKey internal constructor(private val material: ByteArray) {
     private var destroyed = false
 
     /**
-     * Internal so the raw key never escapes this module.
-     *
-     * Throws once [destroy] has run rather than handing back an array of zeros: a destroyed key that
-     * silently degraded to 32 zero bytes would produce a vault that looks perfectly well-formed and
-     * that anyone can open, and nothing downstream would notice.
+     * Serialises the copy in [withMaterial] against the zeroing in [destroy]. See [KeyGuard] for why
+     * this is a lock and not a cleverly ordered volatile flag.
      */
-    internal fun material(): ByteArray {
-        check(!destroyed) { "vault session key has been destroyed" }
-        return material
+    private val guard = KeyGuard()
+
+    /**
+     * Run [block] against a **private copy** of the key material, wiped when it returns.
+     *
+     * Replaces an accessor that handed back the live array. [destroy] runs from a background
+     * coroutine at an arbitrary moment — the idle lock fires it — so an operation that held the live
+     * array could be zeroed mid-cipher. Worse, [destroy] used to zero *before* it set its flag, so
+     * there was a window where the accessor returned 32 zero bytes and threw nothing at all: a seal
+     * and its verification would both run against zeros, agree with each other, and publish a vault
+     * encrypted under an all-zero key — unopenable by the real key and openable by anyone who
+     * guesses the obvious. `sealAndVerify` cannot catch that, because it checks the round trip, not
+     * the key.
+     *
+     * A copy costs 32 bytes and removes the whole class: [destroy] may zero the original at any
+     * moment, and an operation already inside this function finishes against a key that is still
+     * whole.
+     *
+     * **Never let the parameter escape the block.** It is wiped in the `finally`, so a caller that
+     * returns it, stores it or closes over it past the call ends up with the 32 zero bytes described
+     * above. Return *derived* material, never the DMK.
+     *
+     * Only the copy and the check are under [guard]; [block] is not. Holding the lock across caller
+     * code would let a slow key derivation block [destroy], which is the operation-lease behaviour
+     * this deliberately avoids. The consequence, stated rather than discovered: [destroy] no longer
+     * bounds the DMK's lifetime — an operation that started just before logout holds a valid copy
+     * for its full duration afterwards.
+     */
+    internal fun <T> withMaterial(block: (ByteArray) -> T): T {
+        val copy = guard.withLock {
+            check(!destroyed) { "vault session key has been destroyed" }
+            material.copyOf()
+        }
+        try {
+            return block(copy)
+        } finally {
+            copy.fill(0)
+        }
     }
 
     /** Zero the key material. Idempotent; every later use fails loudly. */
-    fun destroy() {
-        material.fill(0)
+    fun destroy() = guard.withLock {
         destroyed = true
+        material.fill(0)
     }
 
     override fun toString(): String = "VaultSessionKey(**redacted**)"

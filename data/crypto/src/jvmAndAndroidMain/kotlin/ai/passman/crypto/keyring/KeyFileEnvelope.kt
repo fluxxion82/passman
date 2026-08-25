@@ -54,7 +54,7 @@ enum class KeyFilePurpose(internal val id: Byte) {
  *
  * ## Why it lives in `data:crypto`
  *
- * The key managers that call it are in `data:repo`, but [VaultSessionKey.material] is deliberately
+ * The key managers that call it are in `data:repo`, but [VaultSessionKey.withMaterial] is deliberately
  * `internal` to this module — the unwrapped master key is not supposed to be reachable from anywhere
  * else, which is the same reason `VaultCipher.identityStorePassword` exists as a boundary method
  * rather than as a `KeyringSubkeys` call at its call site. Putting the seal/open pair here keeps the
@@ -162,14 +162,14 @@ object KeyFileEnvelope {
      * Exhaustive on purpose: adding a [KeyFilePurpose] without giving it a label is a compile error
      * here rather than a file sealed under whichever key the fallthrough happened to pick.
      */
-    private fun subkey(purpose: KeyFilePurpose, sessionKey: VaultSessionKey): ByteArray {
-        val dmk = sessionKey.material()
-        return when (purpose) {
-            KeyFilePurpose.HYBRID -> KeyringSubkeys.hybridKeyFileKey(dmk)
-            KeyFilePurpose.ML_DSA -> KeyringSubkeys.mlDsaKeyFileKey(dmk)
-            KeyFilePurpose.RECOVERY_PASSWORD -> KeyringSubkeys.recoveryPasswordKey(dmk)
+    private fun subkey(purpose: KeyFilePurpose, sessionKey: VaultSessionKey): ByteArray =
+        sessionKey.withMaterial { dmk ->
+            when (purpose) {
+                KeyFilePurpose.HYBRID -> KeyringSubkeys.hybridKeyFileKey(dmk)
+                KeyFilePurpose.ML_DSA -> KeyringSubkeys.mlDsaKeyFileKey(dmk)
+                KeyFilePurpose.RECOVERY_PASSWORD -> KeyringSubkeys.recoveryPasswordKey(dmk)
+            }
         }
-    }
 
     private fun gcm(
         mode: Int,

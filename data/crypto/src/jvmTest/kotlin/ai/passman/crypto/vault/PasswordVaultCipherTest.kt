@@ -532,6 +532,103 @@ class PasswordVaultCipherTest {
         assertFailsWith<IllegalStateException> { cipher.encryptVault(ByteArray(1), key) }
     }
 
+    /**
+     * #53c. `material()` used to hand back the live backing array, so `destroy()` — which the idle
+     * lock fires from a background coroutine at an arbitrary moment — could zero it underneath a
+     * cipher that was already using it. Because `destroy()` zeroed *before* it set its flag, there
+     * was even a window where the accessor handed back 32 zero bytes without throwing at all: seal
+     * and verify would both run against zeros, the round trip would agree, and an all-zero-key vault
+     * would be published. The accessor now hands out a private copy.
+     */
+    @Test
+    fun withMaterialSurvivesADestroyThatLandsMidOperation() {
+        val material = ByteArray(32) { (it + 1).toByte() }
+        val expected = material.copyOf()
+        val key = VaultSessionKey(material)
+
+        val seen = key.withMaterial { dmk ->
+            // Exactly what the idle lock does, at the worst possible moment.
+            key.destroy()
+            dmk.copyOf()
+        }
+
+        assertContentEquals(expected, seen, "an operation already running must keep a usable key")
+        assertContentEquals(ByteArray(32), material, "the original is still wiped")
+    }
+
+    /** The copy is the caller's to use and nobody else's - it must not outlive the block. */
+    @Test
+    fun withMaterialWipesTheCopyItHandedOut() {
+        val key = VaultSessionKey(ByteArray(32) { (it + 1).toByte() })
+        var escaped: ByteArray? = null
+
+        key.withMaterial { dmk -> escaped = dmk }
+
+        assertContentEquals(ByteArray(32), escaped!!, "the copy is wiped once the block returns")
+    }
+
+    /** Including when the block throws - that is the path that holds a whole valid key. */
+    @Test
+    fun withMaterialWipesTheCopyWhenTheBlockThrows() {
+        val key = VaultSessionKey(ByteArray(32) { (it + 1).toByte() })
+        var escaped: ByteArray? = null
+
+        assertFailsWith<IllegalStateException> {
+            key.withMaterial { dmk ->
+                escaped = dmk
+                error("boom")
+            }
+        }
+
+        assertContentEquals(ByteArray(32), escaped!!, "a throwing block must not leave a key behind")
+    }
+
+    @Test
+    fun withMaterialAfterDestroyThrows() {
+        val key = VaultSessionKey(ByteArray(32) { (it + 1).toByte() })
+        key.destroy()
+
+        assertFailsWith<IllegalStateException> { key.withMaterial { it.copyOf() } }
+    }
+
+    /**
+     * The tearing invariant, which is what the lock buys and the earlier lock-free draft could not
+     * deliver: a reader either throws or sees the key whole. Never a partial copy - a torn key seals
+     * artifacts that never open again, and `sealAndVerify` cannot catch it because seal and verify
+     * agree with each other on whatever key they were both given.
+     *
+     * Asserted against a snapshot rather than "not all zeros": a real 32-byte key contains zero
+     * bytes, so a non-zero check would pass on a torn copy.
+     */
+    @Test
+    fun concurrentDestroyNeverYieldsATornKey() {
+        repeat(50) {
+            val material = ByteArray(32) { i -> (i + 1).toByte() }
+            val expected = material.copyOf()
+            val key = VaultSessionKey(material)
+            val readers = 8
+            val start = java.util.concurrent.CountDownLatch(1)
+            val seen = java.util.concurrent.ConcurrentLinkedQueue<ByteArray>()
+
+            val threads = (0 until readers).map {
+                Thread {
+                    start.await()
+                    runCatching { key.withMaterial { dmk -> seen.add(dmk.copyOf()) } }
+                }.apply { start() }
+            }
+            val destroyer = Thread {
+                start.await()
+                key.destroy()
+            }.apply { start() }
+
+            start.countDown()
+            threads.forEach { it.join() }
+            destroyer.join()
+
+            seen.forEach { assertContentEquals(expected, it, "a reader saw a torn key") }
+        }
+    }
+
     @Test
     fun destroyIsIdempotent() {
         val key = sessionKey()

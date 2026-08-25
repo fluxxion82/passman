@@ -63,13 +63,15 @@ class PasswordVaultCipher(
     }
 
     override fun rewrapSession(sessionKey: VaultSessionKey, newPassword: String): ByteArray =
-        KeyringEnvelope.rewrap(sessionKey.material(), newPassword)
+        sessionKey.withMaterial { dmk -> KeyringEnvelope.rewrap(dmk, newPassword) }
 
     override fun identityStorePassword(sessionKey: VaultSessionKey): IdentityStorePassword =
-        IdentityStorePassword.ofDerived(KeyringSubkeys.pkcs12Password(sessionKey.material()))
+        sessionKey.withMaterial { dmk ->
+            IdentityStorePassword.ofDerived(KeyringSubkeys.pkcs12Password(dmk))
+        }
 
-    override fun encryptVault(plaintext: ByteArray, sessionKey: VaultSessionKey): ByteArray {
-        val dmk = sessionKey.material()
+    override fun encryptVault(plaintext: ByteArray, sessionKey: VaultSessionKey): ByteArray =
+        sessionKey.withMaterial { dmk ->
         var vaultWrapKey: ByteArray? = null
         var root: ByteArray? = null
         try {
@@ -95,12 +97,12 @@ class PasswordVaultCipher(
             wrappedRoot.copyInto(header, WRAPPED_ROOT_KEY_OFFSET)
             payloadNonce.copyInto(header, PAYLOAD_NONCE_OFFSET)
 
-            return header + gcm(Cipher.ENCRYPT_MODE, root, payloadNonce, header, plaintext)
+            header + gcm(Cipher.ENCRYPT_MODE, root, payloadNonce, header, plaintext)
         } finally {
             root?.fill(0)
             vaultWrapKey?.fill(0)
         }
-    }
+        }
 
     override fun decryptVault(
         ciphertext: ByteArray,
@@ -121,7 +123,7 @@ class PasswordVaultCipher(
             )
         }
 
-        val dmk = sessionKey.material()
+        return sessionKey.withMaterial { dmk ->
         var vaultWrapKey: ByteArray? = null
         var root: ByteArray? = null
         try {
@@ -157,10 +159,11 @@ class PasswordVaultCipher(
             } catch (e: GeneralSecurityException) {
                 throw VaultFailure.Tampered("the vault payload failed authentication", e)
             }
-            return UnlockedVault(plaintext, needsMigration = false)
+            UnlockedVault(plaintext, needsMigration = false)
         } finally {
             root?.fill(0)
             vaultWrapKey?.fill(0)
+        }
         }
     }
 
