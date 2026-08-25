@@ -600,31 +600,57 @@ class PasswordVaultCipherTest {
      * Asserted against a snapshot rather than "not all zeros": a real 32-byte key contains zero
      * bytes, so a non-zero check would pass on a torn copy.
      */
+    /**
+     * The tearing invariant, which is what the lock buys and the earlier lock-free draft could not
+     * deliver: a reader either throws or sees the key whole. Never a partial copy - a torn key seals
+     * artifacts that never open again, and `sealAndVerify` cannot catch it because seal and verify
+     * agree with each other on whatever key they were both given.
+     *
+     * The anchor reader is what stops this passing vacuously. Without it, a run where the destroyer
+     * wins every race records no reads at all and the assertion loop iterates over nothing - a green
+     * test that proves only that destruction is fast. The anchor is *guaranteed* to be inside the
+     * block before destruction is allowed to start, so at least one read is always concurrent with
+     * it and always checked.
+     *
+     * Asserted against a snapshot rather than "not all zeros": a real 32-byte key legitimately
+     * contains zero bytes, so a non-zero check would pass on a torn copy.
+     */
     @Test
     fun concurrentDestroyNeverYieldsATornKey() {
         repeat(50) {
             val material = ByteArray(32) { i -> (i + 1).toByte() }
             val expected = material.copyOf()
             val key = VaultSessionKey(material)
-            val readers = 8
             val start = java.util.concurrent.CountDownLatch(1)
+            val anchorInside = java.util.concurrent.CountDownLatch(1)
             val seen = java.util.concurrent.ConcurrentLinkedQueue<ByteArray>()
 
-            val threads = (0 until readers).map {
+            val anchor = Thread {
+                key.withMaterial { dmk ->
+                    anchorInside.countDown()
+                    // Still inside the block while destroy() runs against the original.
+                    Thread.yield()
+                    seen.add(dmk.copyOf())
+                }
+            }.apply { start() }
+
+            val racers = (0 until 8).map {
                 Thread {
                     start.await()
                     runCatching { key.withMaterial { dmk -> seen.add(dmk.copyOf()) } }
                 }.apply { start() }
             }
             val destroyer = Thread {
-                start.await()
+                anchorInside.await()
+                start.countDown()
                 key.destroy()
             }.apply { start() }
 
-            start.countDown()
-            threads.forEach { it.join() }
+            anchor.join()
+            racers.forEach { it.join() }
             destroyer.join()
 
+            assertTrue(seen.isNotEmpty(), "the anchor read must always be recorded")
             seen.forEach { assertContentEquals(expected, it, "a reader saw a torn key") }
         }
     }
