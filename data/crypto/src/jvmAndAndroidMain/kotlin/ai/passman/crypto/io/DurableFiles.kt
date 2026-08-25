@@ -1,7 +1,9 @@
 package ai.passman.crypto.io
 
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -41,6 +43,77 @@ import java.nio.file.StandardOpenOption
  * these two copies guard the two files whose loss is unrecoverable.
  */
 object DurableFiles {
+
+    /** Matches `DirectoryBundler.TEMP_FILE_SUFFIX` by value; see [write]. */
+    private const val TEMP_SUFFIX = ".tmp"
+
+    /**
+     * Write [target] by streaming into a sibling temp file, fsyncing it, and atomically replacing.
+     *
+     * The alternative every caller of this used to open-code is `FileOutputStream(target)`, which
+     * truncates the live file before a single new byte exists. For a PKCS#12 keystore or a PGP
+     * secret ring that means a throw, a full disk or a power cut leaves a **partial key file where
+     * the only copy used to be**. Here a failure cannot reach [target] at all: nothing touches it
+     * until the bytes are complete and on disk.
+     *
+     * A throwing [block] leaves [target] completely untouched — that part is unconditional.
+     *
+     * The crash guarantee is narrower than it looks, and is written down narrowly on purpose:
+     * [replace] falls back to a non-atomic `REPLACE_EXISTING` where the filesystem refuses
+     * `ATOMIC_MOVE`, and [syncDirectory] is best-effort. On the filesystems this ships on, [target]
+     * is either its old contents or its new contents with nothing in between, across a crash. On one
+     * that refuses an atomic move, the replace step itself is not atomic.
+     *
+     * ## The stream is close-shielded, and that is load-bearing
+     *
+     * [block] receives a wrapper that ignores `close()`. Callers wrap it — `ArmoredOutputStream` for
+     * PGP rings — and an encoder's terminator is often written by its own `close()` rather than by
+     * `flush()`: BouncyCastle's armored stream emits its CRC and `-----END-----` footer there, 37
+     * bytes that `flush()` alone does not produce. So a caller **must** close its wrapper inside
+     * [block], and this must still hold the real descriptor afterwards to fsync it. Without the
+     * shield, a caller reaching for `use { }` on a wrapper that cascades would close the descriptor
+     * and the fsync below would throw on a dead one.
+     *
+     * The consequence of getting that ordering wrong is worse than the bug being fixed: a file
+     * missing its terminator, written atomically and fsynced, is a corrupt key ring published
+     * durably.
+     *
+     * @param onTempCreated runs on the temp file before [block] writes anything, so permissions can
+     *   be applied before key material lands in it. `SecureFiles` lives in `data:repo`, which this
+     *   module cannot depend on, so tightening permissions has to be the caller's to pass in.
+     */
+    fun write(target: File, onTempCreated: (File) -> Unit = {}, block: (OutputStream) -> Unit) {
+        val directory = target.parentFile
+        directory?.mkdirs()
+        // Sibling, so `replace` below gets a same-filesystem move and never silently degrades to its
+        // cross-device fallback. The suffix matches DirectoryBundler's TEMP_FILE_SUFFIX by value —
+        // it filters crash husks on exactly that string and this module cannot reference the
+        // constant. The prefix is padded because createTempFile rejects anything under 3 characters,
+        // and a target named `a` would otherwise throw here rather than write.
+        val tmp = File.createTempFile("${target.name}.dur", TEMP_SUFFIX, directory)
+        onTempCreated(tmp)
+        try {
+            FileOutputStream(tmp).use { out ->
+                block(CloseShield(out))
+                out.flush()
+                // Before the replace, never after: a rename that reaches disk ahead of the bytes it
+                // publishes is precisely the reordering fsync exists to prevent.
+                out.fd.sync()
+            }
+            replace(tmp, target)
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    /** Forwards everything but `close`, so the caller's wrapper can close without taking the fd. */
+    private class CloseShield(private val delegate: OutputStream) : OutputStream() {
+        override fun write(b: Int) = delegate.write(b)
+        override fun write(b: ByteArray) = delegate.write(b)
+        override fun write(b: ByteArray, off: Int, len: Int) = delegate.write(b, off, len)
+        override fun flush() = delegate.flush()
+        override fun close() = flush()
+    }
 
     /**
      * Move [source] onto [target], replacing it, without ever leaving [target] absent.
