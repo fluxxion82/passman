@@ -236,10 +236,15 @@ class JvmKeyStoreClientHardeningTest {
         assertEquals(listOf("work.pfx"), dir.list()!!.sorted())
     }
 
+    /**
+     * Asserted on a bare create, **before** any key is added. `seed` adds one, and the add path does
+     * its own durable replace - which would republish the file owner-only and hide an umask-created
+     * store underneath.
+     */
     @Test
     fun `the created keystore is owner only`() {
         val dir = keystoreDir()
-        seed(dir, "work.pfx", "pw", "first")
+        client.createKeyStore(KeyStoreType.PKCS12, dir.path, "work.pfx", "pw", null).getOrThrow()
 
         assertEquals(
             setOf(
