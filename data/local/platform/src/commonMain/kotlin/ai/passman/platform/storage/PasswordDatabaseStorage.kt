@@ -60,8 +60,19 @@ interface PasswordDatabaseStorage {
      * after an update, which is precisely when they are most likely to be typing. A conditional
      * replace makes the losing writer notice instead.
      *
-     * @return true when the replacement was published, false when the vault had changed underneath —
-     *   in which case nothing was written and the caller must **not** retry with the same bytes.
+     * "Indivisible" is a promise about exclusion, not only about comparison: an implementation that
+     * cannot exclude a concurrent writer must report that rather than compare anyway and publish.
+     *
+     * `false` has **two** causes, and they want opposite responses. Either the vault genuinely changed
+     * underneath — in which case the caller's bytes were computed from a stale read and retrying with
+     * *the same bytes* would republish that stale work — or the implementation could not obtain
+     * exclusion strong enough to make the comparison authoritative, in which case nothing changed and
+     * retrying with the same bytes is exactly right. Callers that recompute from a fresh read (the
+     * `mutateVault` shape) are correct for both. The one caller that legitimately retries verbatim is
+     * the migration rollback, whose bytes are a fixed known-good copy rather than a computed result.
+     *
+     * @return true when the replacement was published, false when it was not — see above; nothing is
+     *   written either way.
      */
     fun replaceIfUnchanged(username: String, expected: ByteArray, replacement: ByteArray): Boolean
 }

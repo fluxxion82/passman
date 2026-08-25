@@ -39,6 +39,17 @@ private const val LOCK_FILE_NAME = "vault.lock"
 internal const val VAULT_LOCK_ATTEMPTS = 20
 internal const val VAULT_LOCK_RETRY_DELAY_MS = 50L
 
+/**
+ * What the last outer acquisition of the cross-process lock actually achieved.
+ *
+ * Only [HELD] makes a compare-and-swap authoritative. The other two are *observations*, not
+ * diagnoses: [CONTENDED] means the bounded wait ran out without `tryLock` throwing, and [ERRORED]
+ * means acquisition threw — which covers a filesystem with no `FileLock` support, but also an
+ * interrupt, a permissions problem and any channel error. They are kept apart because only one of
+ * them can be fixed by trying again.
+ */
+private enum class VaultExclusion { HELD, CONTENDED, ERRORED }
+
 class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatabaseStorage {
     private val passwordDbDir = "${platform.getLocalPath()}${File.separator}database${File.separator}"
 
@@ -48,8 +59,11 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
      * Shared per vault *directory*, not per instance. Lock state that lived in instance fields made
      * two storages over one directory meet on the file lock as overlapping locks from a single JVM —
      * an exception, not a wait — and the second instance degraded to no exclusion at all with only a
-     * warning. Two instances is not hypothetical: the desktop app has no single-instance lock, and a
-     * second `JvmPasswordDatabaseStorage` is one constructor call away in any future wiring. Keyed on
+     * warning. Two `JvmPasswordDatabaseStorage` instances remain one constructor call away in any
+     * future wiring. (Two *processes* over one data directory are now refused up front by the
+     * desktop app's `InstanceLock`, so the cross-process half below is a second line rather than the
+     * only one — it still matters on a filesystem where `FileLock` does not work, which is exactly
+     * where `InstanceLock` also lets the app start.) Keyed on
      * the lock file's absolute path so unrelated directories (tests, multi-account layouts) do not
      * serialise against each other.
      */
@@ -134,9 +148,28 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
         true
     }
 
+    /**
+     * Refuses rather than publishing when the cross-process lock was merely *contended*, because
+     * without it this method is not conditional at all: another process can compare against the same
+     * ciphertext and the loser's overwrite lands anyway, silently, on the one file whose loss is the
+     * worst outcome the product has. `false` already means "the vault moved underneath you" and every
+     * caller already handles it, so the cost is a retry rather than a new failure mode.
+     *
+     * [VaultExclusion.ERRORED] deliberately does **not** refuse. No retry can fix an acquisition that
+     * throws, so failing closed there would turn "no cross-process exclusion this once" into "this
+     * account can never save again" — the outcome [withVaultLock]'s own KDoc refuses, and the same
+     * judgement `InstanceLock` makes when it lets the app start on a filesystem that cannot lock.
+     */
     @Synchronized
     override fun replaceIfUnchanged(username: String, expected: ByteArray, replacement: ByteArray): Boolean =
         withVaultLock {
+            if (lockState.exclusion == VaultExclusion.CONTENDED) {
+                KLogger.w {
+                    "vault storage: refusing a conditional replace taken without cross-process " +
+                        "exclusion - the comparison would not be authoritative"
+                }
+                return@withVaultLock false
+            }
             val target = fileFor(username)
             val current = if (target.isFile) target.readBytes() else ByteArray(0)
             if (!current.contentEquals(expected)) return@withVaultLock false
@@ -203,6 +236,7 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
                 Thread.sleep(VAULT_LOCK_RETRY_DELAY_MS)
             }
             state.fileLock = lock
+            state.exclusion = if (lock != null) VaultExclusion.HELD else VaultExclusion.CONTENDED
             if (lock == null) {
                 state.channel = null
                 channel.close()
@@ -218,6 +252,10 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
                     "continuing with in-process exclusion only"
             }
             releaseVaultLock(state)
+            // After the release, not before: releaseVaultLock clears the lock fields, and setting
+            // this first would leave the one branch that needs to record why it failed as the one
+            // branch whose record gets wiped on the way out.
+            state.exclusion = VaultExclusion.ERRORED
         }
     }
 
@@ -260,6 +298,17 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
         var depth = 0
         var channel: FileChannel? = null
         var fileLock: FileLock? = null
+
+        /**
+         * Set by every outer acquisition, read by [replaceIfUnchanged].
+         *
+         * Assigned on all three paths out of `acquireVaultLock` rather than defaulted and patched:
+         * this state is shared per lock-file path for the life of the process, so a value carried
+         * over from a previous contended acquisition would make every later conditional replace
+         * refuse forever — a permanent, silent inability to save, which is far worse than the
+         * unconditional overwrite this whole change exists to stop.
+         */
+        var exclusion = VaultExclusion.HELD
     }
 
     private companion object {

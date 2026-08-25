@@ -42,6 +42,14 @@ import org.koin.core.scope.Scope
 private const val PUBLISH_ATTEMPTS = 3
 
 /**
+ * Attempts for the migration rollback specifically. Its `replaceIfUnchanged` can now answer false
+ * for a *contended* cross-process lock as well as for a genuinely newer vault, and only the first of
+ * those is worth trying again — three tries is enough to ride out a publish in another process
+ * without turning a legitimate "somebody else won" into a spin.
+ */
+private const val ROLLBACK_ATTEMPTS = 3
+
+/**
  * The vault's read/write path, and the migration that takes an RSA-wrapped vault to suite 5.
  *
  * ## What migration must never cost
@@ -730,7 +738,30 @@ class LocalPasswordRepository(
                 // holds the sealed bytes that did not read back, not the legacy vault. That is
                 // acceptable only because the legacy vault is restored to the target and is also
                 // retained as `.premigration.v2`; it has two homes, and `.bak` was never one of them.
-                storage.replaceIfUnchanged(username, sealed, vault.ciphertext)
+                //
+                // Retried, because `replaceIfUnchanged` now also answers false when the
+                // cross-process lock was merely contended. Ignoring that would leave the target
+                // holding bytes that do not read back while the log above claims a restoration
+                // happened — and a vault that does not decrypt reads as an empty list, with nothing
+                // falling back to `.premigration.v2` on its own.
+                repeat(ROLLBACK_ATTEMPTS) { if (storage.replaceIfUnchanged(username, sealed, vault.ciphertext)) return@runCatching }
+                // Which of the two reasons it failed decides whether this is an alarm at all.
+                // Re-read rather than assume: if the target no longer holds `sealed`, a legitimate
+                // save replaced the bad bytes and the vault is fine - that is the ordinary "newer
+                // copy wins" case. Only bytes still equal to `sealed` mean the rollback really did
+                // not happen. A read that itself throws is a third outcome and must not fall through
+                // to the handler below, which would claim the legacy vault is untouched and readable.
+                when (runCatching { storage.read(username).contentEquals(sealed) }.getOrNull()) {
+                    false -> KLogger.i { "vault migration: a newer save replaced the bad copy - nothing to roll back" }
+                    true -> KLogger.e {
+                        "vault migration: could not restore the original - the vault does not read " +
+                            "back and is still the migrated copy. Recover from `.premigration.v2`."
+                    }
+                    null -> KLogger.e {
+                        "vault migration: rollback status unknown - the vault could not be re-read. " +
+                            "Recover from `.premigration.v2`."
+                    }
+                }
                 return@runCatching
             }
             KLogger.i { "vault migration: rewrote the vault as suite 5" }

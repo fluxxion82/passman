@@ -44,6 +44,75 @@ class JvmPasswordDatabaseStorageTest {
         tmpDir.deleteRecursively()
     }
 
+    /**
+     * #53a. `withVaultLock` waits ~1s for the advisory file lock and then **continues without it**,
+     * which quietly stops `replaceIfUnchanged` from being a compare-and-swap: two processes both
+     * compare against the same ciphertext and the second overwrite wins with nothing to notice it.
+     *
+     * A second `FileChannel` on the same lock file from this JVM is indistinguishable from another
+     * process holding it, as far as `acquireVaultLock` is concerned - `tryLock` throws
+     * `OverlappingFileLockException`, which it already treats as "held elsewhere".
+     */
+    @Test
+    fun replaceIfUnchangedRefusesWhenTheCrossProcessLockIsHeld() {
+        storage.create(user, byteArrayOf(1, 2, 3))
+        val lockFile = File(tmpDir, "database/vault.lock")
+
+        holdingVaultLock(lockFile) {
+            assertFalse(
+                storage.replaceIfUnchanged(user, byteArrayOf(1, 2, 3), byteArrayOf(9, 9, 9)),
+                "without exclusion the compare is not authoritative and must not publish",
+            )
+        }
+
+        assertContentEquals(byteArrayOf(1, 2, 3), storage.read(user), "nothing was written")
+    }
+
+    /** And the refusal is about the lock, not the comparison - the same call works once it is free. */
+    @Test
+    fun replaceIfUnchangedSucceedsOnceTheLockIsFree() {
+        storage.create(user, byteArrayOf(1, 2, 3))
+        val lockFile = File(tmpDir, "database/vault.lock")
+        holdingVaultLock(lockFile) { }
+
+        assertTrue(storage.replaceIfUnchanged(user, byteArrayOf(1, 2, 3), byteArrayOf(9, 9, 9)))
+        assertContentEquals(byteArrayOf(9, 9, 9), storage.read(user))
+    }
+
+    /**
+     * Deliberately asymmetric. A plain save has no comparison to betray, and refusing one because a
+     * lock file is busy is a worse product than proceeding with in-process exclusion only - which is
+     * the judgement the lock's own KDoc already makes about waiting longer.
+     */
+    @Test
+    fun writeStillProceedsWhenTheCrossProcessLockIsHeld() {
+        storage.create(user, byteArrayOf(1, 2, 3))
+        val lockFile = File(tmpDir, "database/vault.lock")
+
+        holdingVaultLock(lockFile) {
+            storage.write(user, byteArrayOf(7, 7, 7))
+        }
+
+        assertContentEquals(byteArrayOf(7, 7, 7), storage.read(user))
+    }
+
+    /** Holds a real exclusive lock on [lockFile] for the duration of [block]. */
+    private fun holdingVaultLock(lockFile: File, block: () -> Unit) {
+        lockFile.parentFile.mkdirs()
+        val channel = FileChannel.open(
+            lockFile.toPath(),
+            StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE,
+        )
+        val held = channel.lock()
+        try {
+            block()
+        } finally {
+            held.release()
+            channel.close()
+        }
+    }
+
     @Test
     fun writeThenReadRoundTrips() {
         val payload = byteArrayOf(1, 2, 3, 4, 5)
