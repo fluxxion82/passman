@@ -751,7 +751,7 @@ class LocalPasswordRepository(
                 val rolledBack = runCatching {
                     repeat(ROLLBACK_ATTEMPTS) { if (storage.replaceIfUnchanged(username, sealed, vault.ciphertext)) return@runCatching true }
                     false
-                }.getOrDefault(false)
+                }.onFailure { if (it is CancellationException) throw it }.getOrDefault(false)
                 if (rolledBack) return@runCatching
                 // Why the rollback failed decides whether this is an alarm, and the honest test is
                 // whether the vault *opens* - not whether its bytes still equal `sealed`. Bytes that
@@ -777,7 +777,7 @@ class LocalPasswordRepository(
                         }
                         true
                     }
-                }.getOrNull()
+                }.onFailure { if (it is CancellationException) throw it }.getOrNull()
                 when (recovered) {
                     true -> KLogger.i {
                         "vault migration: a newer save replaced the bad copy and it opens - nothing to roll back"
