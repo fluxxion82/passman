@@ -3,6 +3,7 @@ package ai.passman.crypto.io
 import java.io.File
 import java.io.OutputStream
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermission
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -213,6 +214,82 @@ class DurableFilesTest {
         }
 
         assertContentEquals("body-END-".toByteArray(), target.readBytes())
+    }
+
+    /**
+     * The published file inherits the *temp's* permissions, because the replace moves that inode
+     * onto the target's name. A temp created under the process umask therefore widens an owner-only
+     * key file the first time it is rewritten - a regression this helper would have introduced by
+     * existing, with the contents still perfectly correct.
+     */
+    @Test
+    fun `the published file is owner only`() {
+        val target = File(dir, "ring.asc")
+        Files.setPosixFilePermissions(
+            Files.createFile(File(dir, "probe").toPath()),
+            setOf(PosixFilePermission.OWNER_READ),
+        )
+
+        DurableFiles.write(target) { it.write("secret".toByteArray()) }
+
+        assertEquals(
+            setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+            Files.getPosixFilePermissions(target.toPath()),
+        )
+    }
+
+    /**
+     * A target with no parent resolves against the working directory, and the temp must follow it
+     * there. Staged in the system temp directory instead, every write is a cross-filesystem move -
+     * so `replace` silently takes its non-atomic fallback and `syncDirectory` gets null.
+     *
+     * Driven against the real working directory because `user.dir` does not steer path resolution on
+     * a modern JVM: setting it makes the test pass while proving nothing. The published file lands
+     * correctly either way, so the assertion has to be *where the temp was* - observed from inside
+     * the block, since afterwards there is nothing left to look at.
+     */
+    @Test
+    fun `a relative target stages its temp beside itself`() {
+        val cwd = File("").absoluteFile
+        val name = "durable-relative-probe.asc"
+        val landed = File(cwd, name)
+        var sawSiblingTemp = false
+        try {
+            DurableFiles.write(File(name)) { out ->
+                sawSiblingTemp = cwd.list()!!.any { it.startsWith("$name.dur") && it.endsWith(".tmp") }
+                out.write("ok".toByteArray())
+            }
+
+            assertTrue(sawSiblingTemp, "the temp was not staged beside the resolved target")
+            assertContentEquals("ok".toByteArray(), landed.readBytes())
+        } finally {
+            landed.delete()
+            cwd.listFiles { f -> f.name.startsWith("$name.dur") }?.forEach { it.delete() }
+        }
+    }
+
+    /** The permission hook runs after the temp exists, so its failure must still clean up. */
+    @Test
+    fun `a throwing onTempCreated leaves no husk`() {
+        val target = File(dir, "ring.asc")
+
+        assertFailsWith<IllegalStateException> {
+            DurableFiles.write(target, onTempCreated = { error("no permissions") }) {
+                it.write("ok".toByteArray())
+            }
+        }
+
+        assertEquals(emptyList(), dir.list()!!.sorted())
+    }
+
+    /** `createTempFile` concatenates rather than shortening, so a long basename must be truncated. */
+    @Test
+    fun `write handles a target name at the filesystem length limit`() {
+        val target = File(dir, "k".repeat(250) + ".pfx")
+
+        DurableFiles.write(target) { it.write("ok".toByteArray()) }
+
+        assertContentEquals("ok".toByteArray(), target.readBytes())
     }
 
     @Test

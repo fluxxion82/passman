@@ -9,6 +9,8 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 
 /**
  * Publishing a freshly written temp file over an irreplaceable target, without ever leaving the
@@ -47,6 +49,14 @@ object DurableFiles {
     /** Matches `DirectoryBundler.TEMP_FILE_SUFFIX` by value; see [write]. */
     private const val TEMP_SUFFIX = ".tmp"
 
+    /** Leaves room for the random component and the suffix inside a 255-byte name. */
+    private const val MAX_PREFIX_CHARS = 64
+
+    private val OWNER_ONLY =
+        PosixFilePermissions.asFileAttribute(
+            setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+        )
+
     /**
      * Write [target] by streaming into a sibling temp file, fsyncing it, and atomically replacing.
      *
@@ -56,13 +66,24 @@ object DurableFiles {
      * the only copy used to be**. Here a failure cannot reach [target] at all: nothing touches it
      * until the bytes are complete and on disk.
      *
-     * A throwing [block] leaves [target] completely untouched — that part is unconditional.
+     * A throwing [block] leaves [target] completely untouched — that part is unconditional, because
+     * nothing has been moved onto it yet.
      *
-     * The crash guarantee is narrower than it looks, and is written down narrowly on purpose:
-     * [replace] falls back to a non-atomic `REPLACE_EXISTING` where the filesystem refuses
-     * `ATOMIC_MOVE`, and [syncDirectory] is best-effort. On the filesystems this ships on, [target]
-     * is either its old contents or its new contents with nothing in between, across a crash. On one
-     * that refuses an atomic move, the replace step itself is not atomic.
+     * The guarantee is narrower than it looks past that point, and is written down narrowly on
+     * purpose. [replace] falls back to a non-atomic `REPLACE_EXISTING` where the filesystem refuses
+     * `ATOMIC_MOVE`, and `Files.move` explicitly leaves both source and target in an **undefined**
+     * state if that fallback itself throws — so a failure in the replace step, unlike a failure
+     * anywhere before it, *can* reach [target]. On the filesystems this ships on the move is atomic
+     * and that case does not arise; [syncDirectory] is best-effort regardless.
+     *
+     * ## Permissions are the helper's business, not the caller's
+     *
+     * The replace moves the temp file's *inode* onto the target's name, so the published file keeps
+     * the **temp's** permissions and not the ones the target used to have. A temp created under the
+     * process umask would therefore quietly widen an owner-only key file to group- or world-readable
+     * the first time it was rewritten — a regression introduced by moving off in-place writes, and
+     * exactly the kind that survives review because the file contents are still correct. The temp is
+     * created owner-only up front where the filesystem supports it.
      *
      * ## The stream is close-shielded, and that is load-bearing
      *
@@ -83,16 +104,15 @@ object DurableFiles {
      *   module cannot depend on, so tightening permissions has to be the caller's to pass in.
      */
     fun write(target: File, onTempCreated: (File) -> Unit = {}, block: (OutputStream) -> Unit) {
-        val directory = target.parentFile
+        // Resolved first. `File("ring.asc").parentFile` is null, which would send the temp to the
+        // system temp directory instead of beside the target - a cross-filesystem move, so `replace`
+        // takes its non-atomic fallback for every write, and `syncDirectory` gets nothing to sync.
+        val absolute = target.absoluteFile
+        val directory = absolute.parentFile
         directory?.mkdirs()
-        // Sibling, so `replace` below gets a same-filesystem move and never silently degrades to its
-        // cross-device fallback. The suffix matches DirectoryBundler's TEMP_FILE_SUFFIX by value —
-        // it filters crash husks on exactly that string and this module cannot reference the
-        // constant. The prefix is padded because createTempFile rejects anything under 3 characters,
-        // and a target named `a` would otherwise throw here rather than write.
-        val tmp = File.createTempFile("${target.name}.dur", TEMP_SUFFIX, directory)
-        onTempCreated(tmp)
+        val tmp = createTemp(absolute.name, directory)
         try {
+            onTempCreated(tmp)
             FileOutputStream(tmp).use { out ->
                 block(CloseShield(out))
                 out.flush()
@@ -100,10 +120,38 @@ object DurableFiles {
                 // publishes is precisely the reordering fsync exists to prevent.
                 out.fd.sync()
             }
-            replace(tmp, target)
+            replace(tmp, absolute)
         } finally {
             tmp.delete()
         }
+    }
+
+    /**
+     * A sibling temp, owner-only where that is supported.
+     *
+     * Sibling so [replace] gets a same-filesystem move and never silently degrades to its
+     * cross-device fallback. The suffix matches `DirectoryBundler.TEMP_FILE_SUFFIX` by value — that
+     * is what filters crash husks out of a sync bundle, and this module cannot reference the
+     * constant.
+     *
+     * The prefix is **truncated as well as padded**. Padded because `createTempFile` rejects
+     * anything under three characters, which a target named `a` would hit; truncated because the
+     * generated name is prefix + a random number + suffix, and copying a 255-byte basename in whole
+     * produces a name no filesystem will accept — Android's implementation concatenates rather than
+     * shortening, so it fails rather than coping.
+     */
+    private fun createTemp(targetName: String, directory: File?): File {
+        val prefix = targetName.take(MAX_PREFIX_CHARS) + ".dur"
+        val parent = directory?.toPath()
+        if (parent != null) {
+            try {
+                return Files.createTempFile(parent, prefix, TEMP_SUFFIX, OWNER_ONLY).toFile()
+            } catch (_: UnsupportedOperationException) {
+                // Not a POSIX filesystem (Windows). Fall through: the file is still created inside a
+                // directory the app owns, which is the protection available there.
+            }
+        }
+        return File.createTempFile(prefix, TEMP_SUFFIX, directory)
     }
 
     /** Forwards everything but `close`, so the caller's wrapper can close without taking the fd. */
