@@ -745,21 +745,34 @@ class LocalPasswordRepository(
                 // happened — and a vault that does not decrypt reads as an empty list, with nothing
                 // falling back to `.premigration.v2` on its own.
                 repeat(ROLLBACK_ATTEMPTS) { if (storage.replaceIfUnchanged(username, sealed, vault.ciphertext)) return@runCatching }
-                // Which of the two reasons it failed decides whether this is an alarm at all.
-                // Re-read rather than assume: if the target no longer holds `sealed`, a legitimate
-                // save replaced the bad bytes and the vault is fine - that is the ordinary "newer
-                // copy wins" case. Only bytes still equal to `sealed` mean the rollback really did
-                // not happen. A read that itself throws is a third outcome and must not fall through
-                // to the handler below, which would claim the legacy vault is untouched and readable.
-                when (runCatching { storage.read(username).contentEquals(sealed) }.getOrNull()) {
-                    false -> KLogger.i { "vault migration: a newer save replaced the bad copy - nothing to roll back" }
-                    true -> KLogger.e {
-                        "vault migration: could not restore the original - the vault does not read " +
-                            "back and is still the migrated copy. Recover from `.premigration.v2`."
+                // Why the rollback failed decides whether this is an alarm, and the honest test is
+                // whether the vault *opens* - not whether its bytes still equal `sealed`. Bytes that
+                // differ prove only that something changed them; a legitimate newer save and a
+                // corrupted file are indistinguishable by comparison alone, and calling the second
+                // one "fine" is how the user is told everything is well while their next read
+                // returns an empty list. So: read it, then try to open it. A read or an open that
+                // throws is its own outcome, and none of these may fall through to the handler
+                // below, which would claim the legacy vault is untouched and readable.
+                val recovered = runCatching {
+                    val current = storage.read(username)
+                    if (current.contentEquals(sealed)) false
+                    else {
+                        portableVaultFormat?.open(username, current, sessionKey)
+                            ?: vaultCipher.decryptVault(current, sessionKey) { null }.plaintext
+                        true
+                    }
+                }.getOrNull()
+                when (recovered) {
+                    true -> KLogger.i {
+                        "vault migration: a newer save replaced the bad copy and it opens - nothing to roll back"
+                    }
+                    false -> KLogger.e {
+                        "vault migration: could not restore the original - the vault is still the " +
+                            "migrated copy that does not read back. Recover from `.premigration.v2`."
                     }
                     null -> KLogger.e {
-                        "vault migration: rollback status unknown - the vault could not be re-read. " +
-                            "Recover from `.premigration.v2`."
+                        "vault migration: rollback status unknown - the vault could not be re-read " +
+                            "or does not open. Recover from `.premigration.v2`."
                     }
                 }
                 return@runCatching

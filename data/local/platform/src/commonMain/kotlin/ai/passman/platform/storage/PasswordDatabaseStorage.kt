@@ -48,9 +48,10 @@ interface PasswordDatabaseStorage {
      * Replace [username]'s vault with [replacement], but only while it still holds exactly [expected].
      *
      * The compare and the write must be one indivisible operation **with respect to every writer that
-     * can reach the same vault**, which on desktop includes a second instance of the app: it ships
-     * without a single-instance lock, so in-process synchronisation alone is not enough and an
-     * implementation owes this an inter-process guarantee as well (see `JvmPasswordDatabaseStorage`,
+     * can reach the same vault**, which on desktop can still include a second instance of the app —
+     * `InstanceLock` refuses one up front, but steps aside on a filesystem that cannot lock rather
+     * than making the app unlaunchable. In-process synchronisation alone is therefore not enough and
+     * an implementation owes this an inter-process guarantee as well (see `JvmPasswordDatabaseStorage`,
      * which takes an advisory `FileLock` and says what happens when the filesystem refuses one).
      *
      * Why it has to be indivisible: every publish in `LocalPasswordRepository` is a
@@ -61,13 +62,20 @@ interface PasswordDatabaseStorage {
      * replace makes the losing writer notice instead.
      *
      * "Indivisible" is a promise about exclusion, not only about comparison: an implementation that
-     * cannot exclude a concurrent writer must report that rather than compare anyway and publish.
+     * finds itself unable to exclude a concurrent writer should report that rather than compare
+     * anyway and publish.
+     *
+     * **One degradation is permitted, and only one.** An implementation whose exclusion mechanism is
+     * *unavailable* — not merely busy — may proceed with whatever exclusion it has and return `true`.
+     * Refusing there would not protect anything a retry could recover: nothing would ever succeed
+     * again on that filesystem, and an account that cannot save is a worse outcome than one that
+     * saves without a guarantee it was never able to offer. A *busy* mechanism is the opposite case
+     * and must refuse, because trying again is exactly what fixes it.
      *
      * `false` has **two** causes, and they want opposite responses. Either the vault genuinely changed
      * underneath — in which case the caller's bytes were computed from a stale read and retrying with
-     * *the same bytes* would republish that stale work — or the implementation could not obtain
-     * exclusion strong enough to make the comparison authoritative, in which case nothing changed and
-     * retrying with the same bytes is exactly right. Callers that recompute from a fresh read (the
+     * *the same bytes* would republish that stale work — or the exclusion mechanism was busy, in
+     * which case nothing changed and retrying with the same bytes is exactly right. Callers that recompute from a fresh read (the
      * `mutateVault` shape) are correct for both. The one caller that legitimately retries verbatim is
      * the migration rollback, whose bytes are a fixed known-good copy rather than a computed result.
      *

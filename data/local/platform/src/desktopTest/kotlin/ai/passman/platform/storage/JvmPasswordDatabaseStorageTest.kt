@@ -68,12 +68,23 @@ class JvmPasswordDatabaseStorageTest {
         assertContentEquals(byteArrayOf(1, 2, 3), storage.read(user), "nothing was written")
     }
 
-    /** And the refusal is about the lock, not the comparison - the same call works once it is free. */
+    /**
+     * The refusal is about the lock and not the comparison, and — the half that matters — it does not
+     * stick. The exclusion record is shared per vault directory for the life of the process, so a
+     * value left over from a contended acquisition would make every later conditional replace refuse
+     * forever: a permanent silent inability to save, worse than the overwrite this all prevents.
+     *
+     * So the contention has to happen **through this same storage** before the success is asserted.
+     * Releasing a lock and then calling once would pass even if the flag were never reset.
+     */
     @Test
-    fun replaceIfUnchangedSucceedsOnceTheLockIsFree() {
+    fun aContendedRefusalDoesNotStickToTheNextCall() {
         storage.create(user, byteArrayOf(1, 2, 3))
         val lockFile = File(tmpDir, "database/vault.lock")
-        holdingVaultLock(lockFile) { }
+
+        holdingVaultLock(lockFile) {
+            assertFalse(storage.replaceIfUnchanged(user, byteArrayOf(1, 2, 3), byteArrayOf(9, 9, 9)))
+        }
 
         assertTrue(storage.replaceIfUnchanged(user, byteArrayOf(1, 2, 3), byteArrayOf(9, 9, 9)))
         assertContentEquals(byteArrayOf(9, 9, 9), storage.read(user))

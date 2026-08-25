@@ -182,7 +182,10 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
      * of [block], reentrantly.
      *
      * In-JVM exclusion alone is not enough: the desktop app ships without a single-instance lock —
-     * two instances are a double-click away. Across processes the compare in [replaceIfUnchanged] and
+     * two instances were a double-click away until `InstanceLock` started refusing the second one -
+     * and still are on a filesystem where `FileLock` does not work, which is exactly where that guard
+     * steps aside rather than making the app unlaunchable. Across processes the compare in
+     * [replaceIfUnchanged] and
      * the publish it gates are separated by a `Files.copy` to `.bak`, a temp write and two fsyncs,
      * which is more than enough room for a second instance to land a save in between and have it
      * silently replaced. `FileLock` is what closes that; the shared [VaultLockState.monitor] is what
