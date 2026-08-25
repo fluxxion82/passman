@@ -744,7 +744,15 @@ class LocalPasswordRepository(
                 // holding bytes that do not read back while the log above claims a restoration
                 // happened — and a vault that does not decrypt reads as an empty list, with nothing
                 // falling back to `.premigration.v2` on its own.
-                repeat(ROLLBACK_ATTEMPTS) { if (storage.replaceIfUnchanged(username, sealed, vault.ciphertext)) return@runCatching }
+                // Wrapped, because a rollback that *throws* would otherwise unwind straight past the
+                // reporting below into the outer handler - which says the legacy vault is untouched
+                // and still readable, a flatly false claim once the migrated bytes are already
+                // published. A throw here is simply another way the rollback did not happen.
+                val rolledBack = runCatching {
+                    repeat(ROLLBACK_ATTEMPTS) { if (storage.replaceIfUnchanged(username, sealed, vault.ciphertext)) return@runCatching true }
+                    false
+                }.getOrDefault(false)
+                if (rolledBack) return@runCatching
                 // Why the rollback failed decides whether this is an alarm, and the honest test is
                 // whether the vault *opens* - not whether its bytes still equal `sealed`. Bytes that
                 // differ prove only that something changed them; a legitimate newer save and a
@@ -757,8 +765,16 @@ class LocalPasswordRepository(
                     val current = storage.read(username)
                     if (current.contentEquals(sealed)) false
                     else {
-                        portableVaultFormat?.open(username, current, sessionKey)
-                            ?: vaultCipher.decryptVault(current, sessionKey) { null }.plaintext
+                        // Dispatched exactly the way `openVault` dispatches, including the legacy
+                        // key provider. Calling the portable opener unconditionally, or omitting
+                        // that provider, would report a perfectly good newer save in the older
+                        // format as "does not open" and send the user to recover a file they do not
+                        // need.
+                        if (portableVaultFormat?.isPortable(current) == true) {
+                            portableVaultFormat.open(username, current, sessionKey)
+                        } else {
+                            vaultCipher.decryptVault(current, sessionKey) { legacyPrivateKey(scope) }.plaintext
+                        }
                         true
                     }
                 }.getOrNull()
