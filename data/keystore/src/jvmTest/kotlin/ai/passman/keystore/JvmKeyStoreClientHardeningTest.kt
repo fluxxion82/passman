@@ -2,8 +2,11 @@ package ai.passman.keystore
 
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.keystore.model.KeyStoreType
+import ai.passman.crypto.io.DurableWriter
+import ai.passman.keystore.model.Keystore
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
 import java.io.File
+import java.io.OutputStream
 import java.nio.file.Files
 import javax.crypto.Cipher
 import kotlin.io.encoding.Base64
@@ -11,6 +14,8 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -134,4 +139,115 @@ class JvmKeyStoreClientHardeningTest {
         is Outcome.Success -> outcome.value
         is Outcome.Error -> error(outcome.message)
     }
+
+    // --- durable writes (#6) --------------------------------------------------------------------
+
+    /**
+     * A durable write that dies after its block has run — a full disk or a power cut, from here.
+     *
+     * It stages into a throwaway file and never touches [target], which is exactly what
+     * `DurableFiles` does on a failure. That is what makes the assertions below mean something: a
+     * client still opening the live `.pfx` with a truncating stream never calls this at all, damages
+     * the real file, and fails the test. The real path cannot be made to fail on its own —
+     * `KeyStore.store` does not throw through the public API (a wrong password fails at *load*), and
+     * `createKeyStore` resolves its `KeyStore` internally, so there is nothing to stub. See
+     * [DurableWriter].
+     */
+    private class ThrowsAfterWriting : DurableWriter {
+        override fun write(target: File, onTempCreated: (File) -> Unit, block: (OutputStream) -> Unit) {
+            val scratch = Files.createTempFile("discarded", ".tmp").toFile()
+            try {
+                scratch.outputStream().use { block(it) }
+            } finally {
+                scratch.delete()
+            }
+            error("disk full")
+        }
+    }
+
+    private fun keystoreDir(): File = Files.createTempDirectory("keystore-durable").toFile()
+
+    private fun seed(dir: File, name: String, password: String, alias: String): Keystore {
+        val created = client.createKeyStore(KeyStoreType.PKCS12, dir.path, name, password, null).getOrThrow()
+        assertTrue(client.addKeystoreKey(created, alias, password, KeystoreKeyAlgorithm.RSA).getOrThrow())
+        return created
+    }
+
+    /** Opens the file from disk, so every assertion below is about what was actually published. */
+    private fun aliasesOf(dir: File, name: String, password: String): List<String> =
+        client.getKeyStoreInfo(Keystore(path = dir.path, name = name, password = password))
+            .getOrThrow()
+            .aliases()
+            .toList()
+
+    /**
+     * The failure this task exists for. Before, `addKeystoreKey` opened the live `.pfx` with a
+     * truncating stream, so a throw part-way left a partial keystore where the only copy had been.
+     *
+     * Asserts the **new** alias is absent, not that the old one is present: `addKeystoreKey` adds
+     * without removing, so "the original alias is still there" is true whether the write succeeded or
+     * not and would pass against the unfixed code.
+     */
+    @Test
+    fun `a failed addKeystoreKey leaves the previous keystore loadable and unchanged`() {
+        val dir = keystoreDir()
+        val keystore = seed(dir, "work.pfx", "pw", "first")
+        val failing = JvmKeyStoreClient(durable = ThrowsAfterWriting())
+
+        assertTrue(failing.addKeystoreKey(keystore, "second", "pw", KeystoreKeyAlgorithm.RSA).isFailure)
+
+        val aliases = aliasesOf(dir, "work.pfx", "pw")
+        assertTrue(aliases.contains("first"), "the keystore must still open and hold what it had")
+        assertFalse(aliases.contains("second"), "the failed write must not have landed")
+    }
+
+    /** Same shape, mirrored: the deleted alias must survive a failed delete. */
+    @Test
+    fun `a failed deleteKeyStoreKey leaves the alias in place`() {
+        val dir = keystoreDir()
+        val keystore = seed(dir, "work.pfx", "pw", "first")
+        val failing = JvmKeyStoreClient(durable = ThrowsAfterWriting())
+
+        // Propagates rather than returning false, which is what it did before this change too.
+        assertFailsWith<IllegalStateException> { failing.deleteKeyStoreKey(keystore, "first") }
+
+        assertTrue(aliasesOf(dir, "work.pfx", "pw").contains("first"), "a failed delete must not remove it")
+    }
+
+    @Test
+    fun `a failed createKeyStore leaves no keystore behind`() {
+        val dir = keystoreDir()
+        val failing = JvmKeyStoreClient(durable = ThrowsAfterWriting())
+
+        assertTrue(failing.createKeyStore(KeyStoreType.PKCS12, dir.path, "work.pfx", "pw", null).isFailure)
+
+        assertFalse(File(dir, "work.pfx").exists(), "a half-written store must not be published")
+    }
+
+    /**
+     * Guards a future regression rather than proving this change worked: today's code writes no temp
+     * at all, so the absence of one passes either way.
+     */
+    @Test
+    fun `a successful write leaves no temp behind`() {
+        val dir = keystoreDir()
+        seed(dir, "work.pfx", "pw", "first")
+
+        assertEquals(listOf("work.pfx"), dir.list()!!.sorted())
+    }
+
+    @Test
+    fun `the created keystore is owner only`() {
+        val dir = keystoreDir()
+        seed(dir, "work.pfx", "pw", "first")
+
+        assertEquals(
+            setOf(
+                java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
+            ),
+            Files.getPosixFilePermissions(File(dir, "work.pfx").toPath()),
+        )
+    }
+
 }

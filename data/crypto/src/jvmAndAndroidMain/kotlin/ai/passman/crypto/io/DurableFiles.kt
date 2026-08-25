@@ -44,7 +44,7 @@ import java.nio.file.attribute.PosixFilePermissions
  * cryptography, but a second copy of an atomic-move routine is the kind of thing that drifts, and
  * these two copies guard the two files whose loss is unrecoverable.
  */
-object DurableFiles {
+object DurableFiles : DurableWriter {
 
     /** Matches `DirectoryBundler.TEMP_FILE_SUFFIX` by value; see [write]. */
     private const val TEMP_SUFFIX = ".tmp"
@@ -103,7 +103,7 @@ object DurableFiles {
      *   be applied before key material lands in it. `SecureFiles` lives in `data:repo`, which this
      *   module cannot depend on, so tightening permissions has to be the caller's to pass in.
      */
-    fun write(target: File, onTempCreated: (File) -> Unit = {}, block: (OutputStream) -> Unit) {
+    override fun write(target: File, onTempCreated: (File) -> Unit, block: (OutputStream) -> Unit) {
         // Resolved first. `File("ring.asc").parentFile` is null, which would send the temp to the
         // system temp directory instead of beside the target - a cross-filesystem move, so `replace`
         // takes its non-atomic fallback for every write, and `syncDirectory` gets nothing to sync.

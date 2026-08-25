@@ -3,6 +3,7 @@ package ai.passman.keystore
 import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.crypto.io.ArtifactDirectoryLock
 import ai.passman.crypto.io.DurableFiles
+import ai.passman.crypto.io.DurableWriter
 import ai.passman.crypto.vault.IdentityStorePassword
 import ai.passman.keystore.model.Keystore
 import ai.passman.logging.KLogger
@@ -59,7 +60,18 @@ private const val GCM_TAG_LENGTH_BITS = 128
 private const val RSA_OAEP_TRANSFORMATION = "RSA/ECB/OAEPWithSHA-256AndMGF1Padding"
 private const val AES_GCM_TRANSFORMATION = "AES/GCM/NoPadding"
 
-class JvmKeyStoreClient : KeystoreClient {
+class JvmKeyStoreClient(
+    /**
+     * Injectable only so a test can make a key-file write fail part-way. Production always uses
+     * [DurableFiles].
+     *
+     * There is no other way to provoke it: `KeyStore.store` cannot be made to throw through the
+     * public API — a wrong password fails at *load*, before anything is truncated — and the
+     * `KeyStore` itself is resolved inside [createKeyStore], so there is nothing to stub. A
+     * durability test with no failure to survive passes against the unfixed code and proves nothing.
+     */
+    private val durable: DurableWriter = DurableFiles,
+) : KeystoreClient {
 
     init {
         // Registration is the registry's, so every module agrees on which BouncyCastle is installed
@@ -211,12 +223,10 @@ class JvmKeyStoreClient : KeystoreClient {
 
                 val external = File(folder.path, keystoreName)
                 KLogger.d { "external file: $external" }
-                if (!external.exists()) {
-                    KLogger.d { "file dne" }
-                    external.createNewFile()
-                }
-
-                keyStore.store(external.outputStream(), keystorePassword.toCharArray())
+                // No createNewFile() first: the durable write publishes by replacing, so
+                // pre-creating an empty file only widened the window where a zero-byte .pfx exists -
+                // and a zero-byte .pfx is exactly what a half-finished create used to leave behind.
+                durable.write(external) { keyStore.store(it, keystorePassword.toCharArray()) }
             }
 
             KLogger.d {
@@ -486,8 +496,8 @@ class JvmKeyStoreClient : KeystoreClient {
                         KeystoreKeyAlgorithm.UNKNOWN -> error("unknown keystore key algorithm")
                     }
 
-                    FileOutputStream(File(keystore.path, keystore.name)).use { fos ->
-                        kStore.store(fos, keystore.password.toCharArray())
+                    durable.write(File(keystore.path, keystore.name)) { out ->
+                        kStore.store(out, keystore.password.toCharArray())
                     }
                 }
                 true
@@ -522,8 +532,8 @@ class JvmKeyStoreClient : KeystoreClient {
                     keyStore.deleteEntry(key)
                 }
 
-                FileOutputStream(File(keystore.path, keystore.name)).use { fos ->
-                    keyStore.store(fos, keystore.password.toCharArray())
+                durable.write(File(keystore.path, keystore.name)) { out ->
+                    keyStore.store(out, keystore.password.toCharArray())
                 }
             }
             true
