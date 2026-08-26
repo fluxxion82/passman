@@ -141,6 +141,20 @@ class LocalKeystoreRepository(
         return null
     }
 
+    /**
+     * Whether [destination] holds a keystore worth refusing to replace.
+     *
+     * A zero-length file does not. A create that died before the durable write existed could leave an
+     * empty `.pfx` behind, and refusing on existence alone would squat that name permanently with no
+     * way back through the UI. A real PKCS#12 file is never zero bytes, so nothing legitimate is lost
+     * by treating one as absent - the same reasoning `KeyFilePublishing` applies to its own husks.
+     *
+     * `isFile` as well as the length, so a *directory* of that name is not misread as a husk and
+     * silently written over.
+     */
+    private fun occupiedByAKeystore(destination: File): Boolean =
+        destination.exists() && !(destination.isFile && destination.length() == 0L)
+
     /** Filesystems typically stop at 255 bytes; the margin covers the ones that do not. */
     private val MAX_FILE_NAME_BYTES = 200
 
@@ -169,6 +183,21 @@ class LocalKeystoreRepository(
             keystoreDestinationRefusal(File(keystorePath, fileName), user.userName)?.let { refusal ->
                 KLogger.e { "refusing to create keystore \"${request.keystoreName}\": $refusal" }
                 return@withContext Outcome.Error(refusal, KeystoreFailure.CreateKeystore)
+            }
+            // A courtesy, not the guarantee. The binding refusal is inside the client, under the
+            // artifact lock, immediately before the write - this one only exists so the common case
+            // reports "already exists" without first spending an RSA keygen the user never sees.
+            // It cannot be authoritative here: the lock is not held yet, so a second create or an
+            // inbound sync can land the same name between this check and that write.
+            //
+            // Deliberately not folded into keystoreDestinationRefusal, which is shared with import,
+            // where an existing file is the normal case and is preserved rather than refused.
+            if (occupiedByAKeystore(File(keystorePath, fileName))) {
+                KLogger.e { "refusing to create keystore \"${request.keystoreName}\": name already in use" }
+                return@withContext Outcome.Error(
+                    "a keystore called \"${request.keystoreName}\" already exists",
+                    KeystoreFailure.CreateKeystore,
+                )
             }
             // One client call, one PKCS#12 store(): the key goes in before the file is first
             // written, and a failure anywhere leaves no empty store file behind.

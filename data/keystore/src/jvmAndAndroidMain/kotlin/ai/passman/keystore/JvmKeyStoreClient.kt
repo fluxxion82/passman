@@ -223,6 +223,19 @@ class JvmKeyStoreClient(
 
                 val external = File(folder.path, keystoreName)
                 KLogger.d { "external file: $external" }
+                // The binding refusal, under the lock and immediately before the write. The
+                // repository checks too, but it does so before the keygen and therefore before this
+                // lock is held - so a second create or an inbound unbundle can land the same name in
+                // between, and only a check here can see that. Costs a wasted keygen on a genuine
+                // race, which is the right trade: holding the lock across an RSA keygen is exactly
+                // what the comment above refuses to do.
+                //
+                // Zero-length files are treated as absent: an old failed create could leave an empty
+                // .pfx, and refusing on existence alone would squat the name forever. A real PKCS#12
+                // file is never empty.
+                check(!external.exists() || (external.isFile && external.length() == 0L)) {
+                    "a keystore called \"$keystoreName\" already exists"
+                }
                 // No createNewFile() first: the durable write publishes by replacing, so
                 // pre-creating an empty file only widened the window where a zero-byte .pfx exists -
                 // and a zero-byte .pfx is exactly what a half-finished create used to leave behind.

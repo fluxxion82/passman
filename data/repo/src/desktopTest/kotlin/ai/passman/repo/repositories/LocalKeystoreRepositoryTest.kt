@@ -3,6 +3,8 @@ package ai.passman.repo.repositories
 import ai.passman.cache.KeyCacheManager
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.keystore.JvmKeyStoreClient
+import ai.passman.keystore.KeystoreClient
+import ai.passman.keystore.model.Keystore
 import ai.passman.platform.transfer.KeystoreTransferService
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.repo.Platform
@@ -157,6 +159,91 @@ class LocalKeystoreRepositoryTest {
 
         val added = repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, "added-rsa")
         assertEquals(KeystoreKeyAlgorithm.RSA, added.keyAlgorithm)
+    }
+
+    private fun createRequest(name: String, alias: String = "main") =
+        ai.passman.domain.keystore.CreateKeyStore.CreateRequest(
+            keystoreName = name,
+            keystorePassword = "fresh-password",
+            keyAlgorithm = KeystoreKeyAlgorithm.RSA,
+            keyAlias = alias,
+            aliasPassword = "fresh-password",
+            keystoreType = KeyStoreType.PKCS12,
+        )
+
+    /**
+     * #6. Creating `work.pfx` twice used to replace the first silently, destroying the only copy of
+     * whatever keys it held. Import never had this problem - it preserves what it displaces - so the
+     * refusal is create-only.
+     */
+    @Test
+    fun createKeyStore_refusesANameThatAlreadyExists() = runBlocking {
+        assertIs<Outcome.Success<*>>(repository.createKeyStore(createRequest("work", alias = "first")))
+
+        val second = repository.createKeyStore(createRequest("work", alias = "second"))
+
+        assertIs<Outcome.Error>(second)
+        // The point of the refusal: the first keystore is still there and still holds its own key.
+        val aliases = JvmKeyStoreClient()
+            .getKeyStoreInfo(Keystore(keystoreDir.absolutePath, "work.pfx", "fresh-password"))
+            .getOrThrow()
+            .aliases()
+            .toList()
+        assertTrue(aliases.contains("first"), "the original keystore must survive")
+        assertFalse(aliases.contains("second"), "the refused create must not have landed")
+    }
+
+    /** The repository appends `.pfx`, so these are the same keystore and the second is refused. */
+    @Test
+    fun createKeyStore_treatsTheSuffixedAndUnsuffixedNameAsOne() = runBlocking<Unit> {
+        assertIs<Outcome.Success<*>>(repository.createKeyStore(createRequest("work")))
+
+        assertIs<Outcome.Error>(repository.createKeyStore(createRequest("work.pfx")))
+    }
+
+    /**
+     * A create that failed before this task could leave an empty `.pfx`. Refusing on `exists()`
+     * alone would then squat that name forever with no way back through the UI.
+     */
+    @Test
+    fun createKeyStore_ignoresAZeroByteHusk() = runBlocking<Unit> {
+        File(keystoreDir, "work.pfx").createNewFile()
+
+        assertIs<Outcome.Success<*>>(repository.createKeyStore(createRequest("work")))
+    }
+
+    /**
+     * The early refusal exists to skip an RSA keygen the user will never see. Asserted by counting
+     * client calls rather than by timing - this fixture uses a real client, so a spy has to wrap it.
+     */
+    @Test
+    fun createKeyStore_refusesBeforeGeneratingAKey() = runBlocking {
+        val client = JvmKeyStoreClient()
+        var creates = 0
+        val counting = object : KeystoreClient by client {
+            override fun createKeyStore(
+                keystoreType: KeyStoreType,
+                keystorePath: String,
+                keystoreName: String,
+                keystorePassword: String,
+                initialKey: ai.passman.domain.keystore.model.KeystoreKey?,
+            ): Result<Keystore> {
+                creates++
+                return client.createKeyStore(keystoreType, keystorePath, keystoreName, keystorePassword, initialKey)
+            }
+        }
+        val spied = LocalKeystoreRepository(
+            platform = FakePlatform(localDir),
+            userPreferences = FakePreferences(),
+            keyStoreClient = counting,
+            coroutinesContextFacade = DefaultContextFacade(),
+            keystoreTransferService = FakeTransferService(),
+        )
+        assertIs<Outcome.Success<*>>(spied.createKeyStore(createRequest("work")))
+
+        assertIs<Outcome.Error>(spied.createKeyStore(createRequest("work")))
+
+        assertEquals(1, creates, "the second create must not reach the client at all")
     }
 
     @Test

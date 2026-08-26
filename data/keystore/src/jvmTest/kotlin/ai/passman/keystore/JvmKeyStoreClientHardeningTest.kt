@@ -237,6 +237,35 @@ class JvmKeyStoreClientHardeningTest {
     }
 
     /**
+     * The binding half of the duplicate refusal. `LocalKeystoreRepository` checks too, but it does so
+     * before the RSA keygen and therefore before this lock is held — so a second create or an inbound
+     * unbundle can land the name in between, and only a check here sees it. This is the one that
+     * actually closes the race; the repository's is a courtesy that saves a keygen.
+     */
+    @Test
+    fun `createKeyStore refuses a name that is already taken`() {
+        val dir = keystoreDir()
+        seed(dir, "work.pfx", "pw", "first")
+        val before = File(dir, "work.pfx").readBytes()
+
+        assertTrue(client.createKeyStore(KeyStoreType.PKCS12, dir.path, "work.pfx", "other", null).isFailure)
+
+        assertContentEquals(before, File(dir, "work.pfx").readBytes(), "the existing keystore is untouched")
+        assertTrue(aliasesOf(dir, "work.pfx", "pw").contains("first"))
+    }
+
+    /** An empty `.pfx` from an old failed create must not squat the name forever. */
+    @Test
+    fun `createKeyStore ignores a zero byte husk`() {
+        val dir = keystoreDir()
+        File(dir, "work.pfx").createNewFile()
+
+        client.createKeyStore(KeyStoreType.PKCS12, dir.path, "work.pfx", "pw", null).getOrThrow()
+
+        assertTrue(File(dir, "work.pfx").length() > 0L)
+    }
+
+    /**
      * Asserted on a bare create, **before** any key is added. `seed` adds one, and the add path does
      * its own durable replace - which would republish the file owner-only and hide an umask-created
      * store underneath.
