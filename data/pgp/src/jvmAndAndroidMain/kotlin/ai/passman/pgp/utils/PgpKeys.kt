@@ -1,5 +1,7 @@
 package ai.passman.pgp.utils
 
+import ai.passman.crypto.io.DurableFiles
+import ai.passman.crypto.io.DurableWriter
 import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.keys.model.*
 import ai.passman.logging.KLogger
@@ -382,19 +384,36 @@ object PgpKeys {
         return byteArrayOutputStream.toString()
     }
 
-    fun saveSecretKeyRingToFile(secretKeyRing: PGPSecretKeyRing, filename: String) {
-        FileOutputStream(filename).use { fos ->
-            ArmoredOutputStream(fos).use { armorOut ->
-                secretKeyRing.encode(armorOut)
-            }
+    /**
+     * Publish a secret key ring durably.
+     *
+     * Was a plain truncating `FileOutputStream`, so a throw or a power cut part-way left a partial
+     * secret key file where the only copy had been. Reached from the create-key screen through
+     * `LocalPgpRepository.createKey`, on both its fresh-ring and existing-ring branches — which is why
+     * `PgpClient`'s own injectable writer does not cover it and [durable] is a parameter here.
+     *
+     * The armored stream is closed **inside** the block: `ArmoredOutputStream` writes its CRC and
+     * `-----END-----` footer on `close()`, not on `flush()`, so publishing before that close would
+     * durably write a ring that cannot be parsed.
+     */
+    fun saveSecretKeyRingToFile(
+        secretKeyRing: PGPSecretKeyRing,
+        filename: String,
+        durable: DurableWriter = DurableFiles,
+    ) {
+        durable.write(File(filename)) { raw ->
+            ArmoredOutputStream(raw).use { secretKeyRing.encode(it) }
         }
     }
 
-    fun savePublicKeyRingToFile(publicKeyRing: PGPPublicKeyRing, filename: String) {
-        FileOutputStream(filename).use { fos ->
-            ArmoredOutputStream(fos).use { armorOut ->
-                publicKeyRing.encode(armorOut)
-            }
+    /** As [saveSecretKeyRingToFile], for the public half. */
+    fun savePublicKeyRingToFile(
+        publicKeyRing: PGPPublicKeyRing,
+        filename: String,
+        durable: DurableWriter = DurableFiles,
+    ) {
+        durable.write(File(filename)) { raw ->
+            ArmoredOutputStream(raw).use { publicKeyRing.encode(it) }
         }
     }
 

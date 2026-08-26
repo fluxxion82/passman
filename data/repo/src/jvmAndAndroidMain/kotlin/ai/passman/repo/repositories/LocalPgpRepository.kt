@@ -5,6 +5,7 @@ import ai.passman.crypto.Crypto
 import ai.passman.crypto.CryptoKey
 import ai.passman.crypto.io.ArtifactDirectoryLock
 import ai.passman.crypto.io.DurableFiles
+import ai.passman.crypto.io.DurableWriter
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.keys.model.DSA
 import ai.passman.keys.model.ECDSA
@@ -60,6 +61,12 @@ internal class LocalPgpRepository(
     private val userPreferences: UserPreferences,
     private val pgpTransferService: PgpTransferService,
     private val pgpPreferences: PgpPreferences,
+    /**
+     * Injectable only so a test can make a ring write fail part-way. Production always uses
+     * [DurableFiles]. `PgpClient` has its own; this one covers `createKey`, which writes through
+     * `PgpKeys` directly and is therefore out of that seam's reach.
+     */
+    private val durable: DurableWriter = DurableFiles,
 ) : PgpRepository {
     private val pgpDir = "${platform.getLocalPath()}${File.separator}pgp${File.separator}"
 
@@ -335,8 +342,11 @@ internal class LocalPgpRepository(
                     secretRing to publicRing
                 }
 
-                PgpKeys.saveSecretKeyRingToFile(pgpSecretRing, pgpSecretRingPath)
-                PgpKeys.savePublicKeyRingToFile(pgpPublicRing, pgpPublicRingPath)
+                // Secret ring first: a crash between the two leaves the public half lagging, which
+                // is the recoverable direction. The reverse would advertise a public key whose
+                // private half was never written.
+                PgpKeys.saveSecretKeyRingToFile(pgpSecretRing, pgpSecretRingPath, durable)
+                PgpKeys.savePublicKeyRingToFile(pgpPublicRing, pgpPublicRingPath, durable)
             }
 
             Outcome.Success("")

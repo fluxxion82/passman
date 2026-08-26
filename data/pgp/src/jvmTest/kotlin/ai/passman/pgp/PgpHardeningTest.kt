@@ -1,5 +1,6 @@
 package ai.passman.pgp
 
+import ai.passman.crypto.io.DurableWriter
 import ai.passman.keys.model.EDDSA
 import ai.passman.keys.model.RSA
 import ai.passman.pgp.service.PgpClient
@@ -12,9 +13,12 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import org.bouncycastle.bcpg.ArmoredOutputStream
 import org.bouncycastle.bcpg.PublicKeyAlgorithmTags
@@ -144,6 +148,159 @@ class PgpHardeningTest {
         }
     }
 
+    // --- durable writes (#6) --------------------------------------------------------------------
+
+    /**
+     * A durable write that dies after its block has run. It stages into a throwaway file and never
+     * touches the target, exactly as `DurableFiles` does on a failure — which is what makes the
+     * assertions mean something: a client still opening the live ring with a truncating stream never
+     * calls this at all, leaves a partial secret key file, and fails.
+     *
+     * There is no way to make the real path fail. Every site loads the ring first and
+     * `PgpKeys.getSecretKeyRing` validates the passphrase at load, so a wrong passphrase throws
+     * before any stream opens; `encode` builds entirely in memory. A test that relied on that would
+     * pass against the unfixed code and prove nothing.
+     */
+    private class ThrowsAfterWriting(private val failOnCall: Int = 1) : DurableWriter {
+        var calls = 0
+            private set
+
+        override fun write(target: File, onTempCreated: (File) -> Unit, block: (OutputStream) -> Unit) {
+            calls++
+            if (calls < failOnCall) {
+                DurableFilesDelegate.write(target, onTempCreated, block)
+                return
+            }
+            val scratch = Files.createTempFile("discarded", ".tmp").toFile()
+            try {
+                scratch.outputStream().use { block(it) }
+            } finally {
+                scratch.delete()
+            }
+            error("disk full")
+        }
+    }
+
+    private object DurableFilesDelegate : DurableWriter by ai.passman.crypto.io.DurableFiles
+
+    @Test
+    fun `a failed addSubKey leaves the previous secret ring loadable and unchanged`() {
+        val (secretRing, publicRing) = generateKeyRings()
+        val keyFiles = writeKeyFiles(secretRing, publicRing)
+        val before = PgpKeys.loadSecretKeyRing(keyFiles.secretFile.absolutePath).secretKeys.asSequence().count()
+
+        try {
+            assertFailsWith<IllegalStateException> {
+                PgpClient(durable = ThrowsAfterWriting()).addSubKey(
+                    keyPair = keyFiles.keyPair,
+                    passphrase = "password",
+                    algorithm = "RSA",
+                    length = 2048,
+                    keyFlags = KeyFlags.ENCRYPT_COMMS,
+                    expirationTimeInSeconds = 0,
+                )
+            }
+
+            val after = PgpKeys.loadSecretKeyRing(keyFiles.secretFile.absolutePath)
+            assertEquals(before, after.secretKeys.asSequence().count(), "the new subkey must not have landed")
+        } finally {
+            keyFiles.directory.deleteRecursively()
+        }
+    }
+
+    /**
+     * Key IDs survive a password change, so "loads with the same key IDs" would pass on a *successful*
+     * write too. The discriminating assertion is that the **old** passphrase still opens it.
+     */
+    @Test
+    fun `a failed changePassword leaves the old passphrase working`() {
+        val (secretRing, publicRing) = generateKeyRings()
+        val keyFiles = writeKeyFiles(secretRing, publicRing)
+
+        try {
+            assertFailsWith<IllegalStateException> {
+                PgpClient(durable = ThrowsAfterWriting()).changePassword(keyFiles.keyPair, "password", "new-password")
+            }
+
+            val after = PgpKeys.getSecretKeyRing(keyFiles.secretFile.readBytes(), "password")
+            assertEquals(
+                secretRing.publicKey.keyID,
+                after.publicKey.keyID,
+                "the original ring must still open under its original passphrase",
+            )
+        } finally {
+            keyFiles.directory.deleteRecursively()
+        }
+    }
+
+    /**
+     * The secret ring is written first, so a crash between the two files leaves the *public* half
+     * lagging. The reverse order would advertise a subkey whose private half was never published.
+     */
+    @Test
+    fun `the secret ring is written before the public one`() {
+        val (secretRing, publicRing) = generateKeyRings()
+        val keyFiles = writeKeyFiles(secretRing, publicRing)
+        val writer = ThrowsAfterWriting(failOnCall = 2)
+
+        try {
+            assertFailsWith<IllegalStateException> {
+                PgpClient(durable = writer).addSubKey(
+                    keyPair = keyFiles.keyPair,
+                    passphrase = "password",
+                    algorithm = "RSA",
+                    length = 2048,
+                    keyFlags = KeyFlags.ENCRYPT_COMMS,
+                    expirationTimeInSeconds = 0,
+                )
+            }
+
+            // The secret ring landed and the public one did not, so the private half exists and is
+            // simply not advertised yet. Compared by key ID rather than by count, so it does not
+            // depend on how many keys the fixture happens to generate.
+            val secretIds = PgpKeys.loadSecretKeyRing(keyFiles.secretFile.absolutePath)
+                .secretKeys.asSequence().map { it.keyID }.toSet()
+            val publicIds = PgpKeys.loadPublicKeyRing(keyFiles.publicFile.absolutePath)
+                .publicKeys.asSequence().map { it.keyID }.toSet()
+            assertTrue(
+                (secretIds - publicIds).isNotEmpty(),
+                "the secret ring must be the one that got through",
+            )
+        } finally {
+            keyFiles.directory.deleteRecursively()
+        }
+    }
+
+    /** The footer only appears on the armored stream's close; without it the ring will not parse. */
+    @Test
+    fun `a written ring keeps its armor footer and still parses`() {
+        val (secretRing, publicRing) = generateKeyRings()
+        val keyFiles = writeKeyFiles(secretRing, publicRing)
+
+        try {
+            PgpClient().addSubKey(
+                keyPair = keyFiles.keyPair,
+                passphrase = "password",
+                algorithm = "RSA",
+                length = 2048,
+                keyFlags = KeyFlags.ENCRYPT_COMMS,
+                expirationTimeInSeconds = 0,
+            )
+
+            assertTrue(
+                keyFiles.secretFile.readText().contains("-----END PGP PRIVATE KEY BLOCK-----"),
+                "the armor footer must reach the published file",
+            )
+            PgpKeys.loadSecretKeyRing(keyFiles.secretFile.absolutePath)
+            assertFalse(
+                keyFiles.directory.list()!!.any { it.endsWith(".tmp") },
+                "no temp may survive a successful write",
+            )
+        } finally {
+            keyFiles.directory.deleteRecursively()
+        }
+    }
+
     private fun encryptedData(data: ByteArray): PGPPublicKeyEncryptedData {
         val factory = PGPObjectFactory(ByteArrayInputStream(data), BcKeyFingerprintCalculator())
         return (factory.nextObject() as PGPEncryptedDataList).encryptedDataObjects.next() as PGPPublicKeyEncryptedData
@@ -182,6 +339,7 @@ class PgpHardeningTest {
         return KeyFiles(
             directory,
             secretFile,
+            publicFile,
             PgpKeyPair(placeholder, placeholder.copy(path = secretFile.absolutePath, type = PgpKeyType.Secret)),
         )
     }
@@ -190,5 +348,5 @@ class PgpHardeningTest {
         ArmoredOutputStream(FileOutputStream(file)).use { it.write(encoded) }
     }
 
-    private data class KeyFiles(val directory: File, val secretFile: File, val keyPair: PgpKeyPair)
+    private data class KeyFiles(val directory: File, val secretFile: File, val publicFile: File, val keyPair: PgpKeyPair)
 }

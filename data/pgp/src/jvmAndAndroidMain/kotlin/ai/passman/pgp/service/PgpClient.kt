@@ -5,6 +5,8 @@ import ai.passman.keys.model.DSA
 import ai.passman.keys.model.ELGAMAL
 import ai.passman.keys.model.RSA
 import ai.passman.pgp.utils.PgpHelper
+import ai.passman.crypto.io.DurableFiles
+import ai.passman.crypto.io.DurableWriter
 import ai.passman.pgp.utils.PgpKeys
 import ai.passman.logging.KLogger
 import ai.passman.domain.base.model.Outcome
@@ -24,7 +26,19 @@ import org.bouncycastle.openpgp.operator.bc.BcPGPDigestCalculatorProvider
 import org.bouncycastle.openpgp.operator.jcajce.JcaPGPContentSignerBuilder
 import org.bouncycastle.openpgp.operator.jcajce.JcePBESecretKeyDecryptorBuilder
 
-class PgpClient {
+class PgpClient(
+    /**
+     * Injectable only so a test can make a ring write fail part-way. Production always uses
+     * [DurableFiles].
+     *
+     * There is no other way to provoke it. Every writer below loads the ring first, and
+     * `PgpKeys.getSecretKeyRing` validates the passphrase at load, so a wrong passphrase throws
+     * before any stream opens; `encode` builds the whole ring in memory before the file is touched.
+     * A durability test with no failure to survive passes against the unfixed code and proves
+     * nothing.
+     */
+    private val durable: DurableWriter = DurableFiles,
+) {
     fun getPublicKey(filePath: String): Result<PGPPublicKey> {
         return runCatching {
             PgpKeys.readPublicKey(filePath)
@@ -490,16 +504,15 @@ class PgpClient {
         val newPublicKeyRing = PGPPublicKeyRing.insertPublicKey(publicKeyRing, newSubKey.publicKey)
         val newSecretKeyRing = PGPSecretKeyRing.insertSecretKey(secretKeyRing, newSubKey)
 
-        val newPublicKeyFilePath = keyPair.publicKey.path
-        val armoredPublicKeyOutputStream = ArmoredOutputStream(FileOutputStream(File(newPublicKeyFilePath)))
-        newPublicKeyRing.encode(armoredPublicKeyOutputStream)
-        armoredPublicKeyOutputStream.close()
-
-        // Save the updated private key
-        val newPrivateKeyFilePath = keyPair.secretKey!!.path
-        val armoredPrivateKeyOutputStream = ArmoredOutputStream(FileOutputStream(File(newPrivateKeyFilePath)))
-        newSecretKeyRing.encode(armoredPrivateKeyOutputStream)
-        armoredPrivateKeyOutputStream.close()
+        // Secret ring first, deliberately. Each write is durable on its own but the pair is not one
+        // transaction, so a crash between them leaves one file newer than the other. Public-lagging
+        // means a subkey exists privately and is not yet advertised; secret-lagging would advertise a
+        // public subkey whose private half was never written, which is the unrecoverable direction.
+        // The secret ring does embed its public packets, so the public file is reconstructible with
+        // external tooling - but nothing in this app does that, and listing prefers the physical
+        // public file when both exist.
+        writeRing(keyPair.secretKey!!.path) { newSecretKeyRing.encode(it) }
+        writeRing(keyPair.publicKey.path) { newPublicKeyRing.encode(it) }
     }
 
     fun removeSubkey(
@@ -518,17 +531,9 @@ class PgpClient {
             it.keyID.toString() == subkeyId
         }.toList())
 
-        // Save the updated public key
-        val newPublicKeyFilePath = keyPair.publicKey.path
-        val armoredPublicKeyOutputStream = ArmoredOutputStream(FileOutputStream(File(newPublicKeyFilePath)))
-        newPublicKeyRing.encode(armoredPublicKeyOutputStream)
-        armoredPublicKeyOutputStream.close()
-
-        // Save the updated private key
-        val newPrivateKeyFilePath = keyPair.secretKey!!.path
-        val armoredPrivateKeyOutputStream = ArmoredOutputStream(FileOutputStream(File(newPrivateKeyFilePath)))
-        newSecretKeyRing.encode(armoredPrivateKeyOutputStream)
-        armoredPrivateKeyOutputStream.close()
+        // Secret ring first — see addSubKey.
+        writeRing(keyPair.secretKey!!.path) { newSecretKeyRing.encode(it) }
+        writeRing(keyPair.publicKey.path) { newPublicKeyRing.encode(it) }
     }
 
     fun revokeSubkey(
@@ -595,10 +600,7 @@ class PgpClient {
         }
 
         val updatedSecretKeyRing = PGPSecretKeyRing(updatedKeys)
-        val newPrivateKeyFilePath = keyPair.secretKey!!.path
-        val armoredPrivateKeyOutputStream = ArmoredOutputStream(FileOutputStream(File(newPrivateKeyFilePath)))
-        updatedSecretKeyRing.encode(armoredPrivateKeyOutputStream)
-        armoredPrivateKeyOutputStream.close()
+        writeRing(keyPair.secretKey!!.path) { updatedSecretKeyRing.encode(it) }
     }
 
     private fun updateKeyRingsWithNewKey(
@@ -618,15 +620,28 @@ class PgpClient {
             if (it.keyID == newSecretKey.keyID) newSecretKey else it
         }.toList())
 
-        val newPublicKeyFilePath = publicKeyPath
-        val armoredPublicKeyOutputStream = ArmoredOutputStream(FileOutputStream(File(newPublicKeyFilePath)))
-        newPublicKeyRing.encode(armoredPublicKeyOutputStream)
-        armoredPublicKeyOutputStream.close()
+        // Secret ring first — see addSubKey.
+        writeRing(secretKeyPath) { newSecretKeyRing.encode(it) }
+        writeRing(publicKeyPath) { newPublicKeyRing.encode(it) }
+    }
 
-        val newPrivateKeyFilePath = secretKeyPath
-        val armoredPrivateKeyOutputStream = ArmoredOutputStream(FileOutputStream(File(newPrivateKeyFilePath)))
-        newSecretKeyRing.encode(armoredPrivateKeyOutputStream)
-        armoredPrivateKeyOutputStream.close()
+    /**
+     * Publish one armored key ring durably.
+     *
+     * Every site used to open the live file with a truncating `FileOutputStream`, so a throw, a full
+     * disk or a power cut part-way left a partial key ring where the only copy had been — and the
+     * `close()` calls were not `use`-guarded either, so a throwing `encode` leaked the descriptor on
+     * top of it.
+     *
+     * **The armored stream is closed inside the block, and that is not tidiness.**
+     * `ArmoredOutputStream` emits its CRC and `-----END-----` footer on `close()`, not on `flush()`.
+     * Close it after the fsync and the file is published complete-looking and unparseable — a corrupt
+     * ring written durably, which is worse than the truncating write this replaces. `DurableFiles`
+     * hands out a close-shielded stream precisely so this `use` cannot take the descriptor it still
+     * has to sync.
+     */
+    private fun writeRing(path: String, encode: (ArmoredOutputStream) -> Unit) {
+        durable.write(File(path)) { raw -> ArmoredOutputStream(raw).use { encode(it) } }
     }
 
     private companion object {

@@ -8,6 +8,8 @@ import ai.passman.pgp.utils.PgpKeys
 import ai.passman.crypto.io.ArtifactDirectoryLock
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.platform.transfer.PgpTransferService
+import ai.passman.crypto.io.DurableWriter
+import ai.passman.domain.pgp.model.PgpKeyAlgorithm
 import ai.passman.repo.Platform
 import ai.passman.domain.base.DefaultContextFacade
 import ai.passman.domain.base.model.Outcome
@@ -126,6 +128,69 @@ class LocalPgpRepositoryTest {
     @AfterTest
     fun tearDown() {
         localDir.deleteRecursively()
+    }
+
+    /**
+     * A durable write that dies after its block has run, staging into a throwaway file and never
+     * touching the target — what `DurableFiles` does on a failure. A `createKey` still writing
+     * through a truncating `FileOutputStream` never calls this at all and damages the real ring.
+     */
+    private class ThrowsAfterWriting : DurableWriter {
+        override fun write(
+            target: File,
+            onTempCreated: (File) -> Unit,
+            block: (java.io.OutputStream) -> Unit,
+        ) {
+            val scratch = Files.createTempFile("discarded", ".tmp").toFile()
+            try {
+                scratch.outputStream().use { block(it) }
+            } finally {
+                scratch.delete()
+            }
+            error("disk full")
+        }
+    }
+
+    /**
+     * #6, the site the backlog row missed. `createPgpKey` writes its rings through `PgpKeys`
+     * directly, so `PgpClient`'s own injectable writer does not reach it — and it is reachable
+     * straight from the create-key screen.
+     *
+     * Asserted on the **fresh-ring** branch and by the secret file's *absence*. The existing-ring
+     * branch re-encodes the same ring, so a successful truncating write reproduces it byte for byte
+     * and every content assertion passes either way; and the outcome alone does not discriminate
+     * either, because the public write would still fail and turn the result into an error regardless
+     * of what the secret write did. Absence is the only thing that differs: with the durable path
+     * nothing is published, with a truncating one the file is there.
+     */
+    @Test
+    fun createPgpKey_publishesNoSecretRingWhenTheWriteFails() = runBlocking<Unit> {
+        secretRingFile.delete()
+        publicRingFile.delete()
+        val failing = LocalPgpRepository(
+            platform = FakePlatform(localDir),
+            coroutinesContextFacade = DefaultContextFacade(),
+            pgpClient = PgpClient(),
+            userPreferences = FakePreferences(),
+            pgpTransferService = FakeTransferService(),
+            pgpPreferences = pgpPreferences,
+            durable = ThrowsAfterWriting(),
+        )
+
+        val outcome = failing.createPgpKey(
+            name = "fresh",
+            email = "someone@example.com",
+            password = "test-password",
+            algorithm = PgpKeyAlgorithm.RSA_SIGN,
+            length = 2048,
+            expiration = 0,
+        )
+
+        assertIs<Outcome.Error>(outcome)
+        assertFalse(
+            File(pgpUserDir, "fresh_secret_ring.asc").exists(),
+            "a half-written secret ring must never be published",
+        )
     }
 
     @Test
