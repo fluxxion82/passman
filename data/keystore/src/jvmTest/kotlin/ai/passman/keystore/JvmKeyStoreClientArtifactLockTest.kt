@@ -49,14 +49,21 @@ class JvmKeyStoreClientArtifactLockTest {
     }
 
     @Test
-    fun createKeyStoreTakesTheArtifactLock() = assertHoldsArtifactLockWhileRunning("createKeyStore") {
-        client.createKeyStore(
-            keystoreType = KeyStoreType.PKCS12,
-            keystorePath = keystoreDir.absolutePath,
-            keystoreName = "work.pfx",
-            keystorePassword = PASSWORD,
-            initialKey = null,
-        )
+    fun createKeyStoreTakesTheArtifactLock() {
+        // A fresh name per attempt. Create refuses a name that already exists, so retrying the same
+        // one would have every attempt after the first take the lock and then fail at that refusal -
+        // and the probe would happily observe a *failed* attempt holding the lock, passing without
+        // ever proving the durable write is inside it.
+        var attempt = 0
+        assertHoldsArtifactLockWhileRunning("createKeyStore") {
+            client.createKeyStore(
+                keystoreType = KeyStoreType.PKCS12,
+                keystorePath = keystoreDir.absolutePath,
+                keystoreName = "work${attempt++}.pfx",
+                keystorePassword = PASSWORD,
+                initialKey = null,
+            ).getOrThrow()
+        }
     }
 
     @Test
@@ -194,9 +201,12 @@ class JvmKeyStoreClientArtifactLockTest {
         // whose lock was present and correct.
         //
         // Missing N times in a row is what stops being plausible; a call that never takes the lock
-        // produces no observation however many times it runs. Every operation probed here is safe to
-        // repeat: they either rewrite the same store or delete an already-deleted file, and each
-        // takes the lock whether or not there is anything left to do.
+        // produces no observation however many times it runs.
+        //
+        // Every operation probed here must be safe to repeat *and still do the work*, or the probe
+        // can observe a no-op holding the lock and prove nothing. Rewriting the same store and
+        // deleting an already-deleted file both qualify. Creating the same keystore twice does not,
+        // since the second is refused before the write - see how that call site varies its name.
         repeat(PROBE_ATTEMPTS) {
             if (observed) return@repeat
             val running = java.util.concurrent.atomic.AtomicBoolean(true)
