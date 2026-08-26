@@ -193,6 +193,28 @@ class LocalPgpRepositoryTest {
         )
     }
 
+    /**
+     * The developer key staged with `writeBytes` and then renamed. The rename was atomic, so an
+     * ordinary failure could not truncate the live file — but nothing fsynced the staged bytes, so a
+     * power cut could land the rename ahead of the data and publish a partial key.
+     */
+    @Test
+    fun importBundledDeveloperKey_publishesNothingWhenTheWriteFails() = runBlocking<Unit> {
+        val failing = LocalPgpRepository(
+            platform = FakePlatform(localDir),
+            coroutinesContextFacade = DefaultContextFacade(),
+            pgpClient = PgpClient(),
+            userPreferences = FakePreferences(),
+            pgpTransferService = FakeTransferService(),
+            pgpPreferences = pgpPreferences,
+            durable = ThrowsAfterWriting(),
+        )
+
+        failing.importBundledDeveloperKey(force = false)
+
+        assertFalse(developerKeyFile.exists(), "a half-written developer key must never be published")
+    }
+
     @Test
     fun getKeys_publicEntryPathAlwaysPointsAtThePublicRingFile() = runBlocking {
         val pair = repository.getKeys().single()

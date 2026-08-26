@@ -838,17 +838,15 @@ internal class LocalPgpRepository(
 
                 // Fresh accounts have no per-user dir yet (importPgpFile parity).
                 destination.parentFile?.let { Files.createDirectories(it.toPath()) }
-                // Write-to-temp + atomic replace: getKeys/sync must never observe a half-written
-                // ring. `<name>.<random>` + TEMP_FILE_SUFFIX is the staging pattern KeyringStore /
-                // HybridKeyManager / MlDsaKeyManager use; the suffix keeps the staging file out of
-                // keyFiles listings and out of sync bundles.
-                val temp = File.createTempFile("${destination.name}.", DirectoryBundler.TEMP_FILE_SUFFIX, destination.parentFile)
-                try {
-                    temp.writeBytes(armorBytes)
-                    DurableFiles.replace(temp, destination)
-                } finally {
-                    temp.delete() // no-op after a successful move; cleanup after a failed write
-                }
+                // Write-to-temp + fsync + atomic replace: getKeys/sync must never observe a
+                // half-written ring.
+                //
+                // This used to stage with `writeBytes` and then `DurableFiles.replace`. The rename
+                // was atomic, so an ordinary write failure could not truncate the live file — but
+                // the staged bytes were never fsynced, so a power cut could land the rename ahead of
+                // the data and publish a partial or empty developer key. Same class of bug as the
+                // ring writers, one step further along.
+                durable.write(destination) { it.write(armorBytes) }
                 DeveloperKeyOutcome.WRITTEN
             }
 
