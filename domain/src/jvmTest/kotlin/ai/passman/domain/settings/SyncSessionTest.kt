@@ -800,13 +800,15 @@ class SyncSessionTest {
     // region: address resolution
 
     /**
-     * A multi-homed peer answers on two addresses, and pushing to both lands the vault twice: the
-     * second upload re-enters the peer's staging path, raises a conflict against the copy the first
-     * one just delivered, and the user is asked to reconcile their own duplicate. Race the *probes*;
-     * push once.
+     * A multi-homed peer answers on *both* its addresses. Pushing to each would land the vault
+     * twice: the second upload re-enters the peer's staging path, raises a conflict against the copy
+     * the first just delivered, and the user is asked to reconcile their own duplicate.
+     *
+     * Every candidate here confirms, so the assertion is that only one of them is ever dialled -
+     * resolution stops at the first answer rather than collecting them.
      */
     @Test
-    fun `two addresses confirming together still push exactly once`() = runTest {
+    fun `an address that answers stops the search and is pushed to once`() = runTest {
         val device = PAIRED_DEVICE.copy(knownHosts = listOf(SECOND_HOST))
         val push = Script("push", Outcome.Success(Unit))
         val pull = Script("pull", Outcome.Success(Unit))
@@ -975,20 +977,47 @@ class SyncSessionTest {
      * work with, and the existing refusal is the accurate error - not a network complaint.
      */
     @Test
-    fun `a pairing awaiting re-verification is never probed`() = runTest {
+    fun `a pairing awaiting re-verification is never probed and keeps its own refusal`() = runTest {
         val device = PAIRED_DEVICE.copy(pairingSecurity = PairingSecurity.AwaitingConfirmation)
         val probe = ScriptedProbe { ProbeResult.Refused }
+        val refusal = Outcome.Error("re-verify this pairing", TransferFailure.GeneralTransferFailure)
 
-        session(
+        val states = session(
             transfer = FakeTransferRepository(),
             trusted = FakeTrustedDevices(device),
-            push = Script("push", Outcome.Success(Unit)),
+            push = Script("push", refusal),
             pull = Script("pull", Outcome.Success(Unit)),
             device = device,
             probe = probe,
         ).toList()
 
         assertEquals(0, probe.totalCalls, "resolution has nothing to offer a pairing it cannot dial")
+        val error = assertIs<SyncSessionState.Error>(states.last())
+        assertEquals("re-verify this pairing", error.message, "push's own reason survives")
+    }
+
+    /**
+     * The off-network budget is shortened, not skipped. A peer can be routable without being on-link
+     * - another VLAN, another interface - and a probe failing usually means "not in sync mode yet"
+     * rather than "unreachable", so a peer that answers a few seconds in must still win.
+     */
+    @Test
+    fun `a routed peer that answers late still syncs`() = runTest {
+        val push = Script("push", Outcome.Success(Unit))
+        var rounds = 0
+
+        val states = session(
+            transfer = FakeTransferRepository(localAddresses = listOf(LOCAL_10)),
+            push = push,
+            pull = Script("pull", Outcome.Success(Unit)),
+            probe = ScriptedProbe {
+                rounds++
+                if (rounds > 2) ProbeResult.PeerConfirmed else ProbeResult.Unreachable
+            },
+        ).toList()
+
+        assertIs<SyncSessionState.Success>(states.last())
+        assertEquals(1, push.calls, "off-network is a shorter wait, not a refusal to try")
     }
 
     // endregion

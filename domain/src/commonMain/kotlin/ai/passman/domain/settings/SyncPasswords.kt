@@ -279,6 +279,16 @@ private const val SYNC_TIMEOUT_SECONDS = 60
  */
 private const val PROBE_TIMEOUT_MS = 1_500L
 
+/**
+ * The budget when no stored address belongs to a network this device is on.
+ *
+ * Not zero. A peer can be routable without being on-link - another VLAN, another interface - and a
+ * probe failing means "not in sync mode yet" far more often than "unreachable", so giving up on the
+ * first round would reject a peer that used to sync. Ten seconds is enough for a routable one to
+ * appear and short enough that the wrong-network case does not cost a minute.
+ */
+private const val IMPLAUSIBLE_TIMEOUT_SECONDS = 10
+
 // Shared by both retry loops below (push and pull): a pull failing with PeerUnreachable gets the
 // same cadence the push already had, out of the same 60s budget rather than a second one of its
 // own - see runSyncSession's KDoc for why a second deadline is off the table.
@@ -415,7 +425,9 @@ internal fun runSyncSession(
         //
         // "No evidence" is not "no". An empty address list, or a prefix of 0, means the platform did
         // not tell us; narrowing on that would invent a failure. Only a positive answer counts.
-        val localAddresses = runCatching { transferRepository.getLocalAddresses() }.getOrDefault(emptyList())
+        val localAddresses = runCatching { transferRepository.getLocalAddresses() }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrDefault(emptyList())
         val canJudgeNetwork = localAddresses.any { it.prefixLength in 1..32 }
         val anyPlausible = candidates.any { candidate ->
             localAddresses.any { sameSubnet(candidate, it.address, it.prefixLength) }
@@ -425,6 +437,10 @@ internal fun runSyncSession(
         // probed and every probe would answer Refused. Push's own refusal is the accurate error;
         // resolution would only replace it with a complaint about the network.
         val resolves = paired.pairingSecurity != PairingSecurity.AwaitingConfirmation
+        // Only a positive finding counts: we could judge the local network at all, and not one
+        // stored address belongs to it. An empty address list or a zero prefix is the platform
+        // declining to answer, and narrowing on that would invent a failure.
+        val offNetwork = canJudgeNetwork && !anyPlausible
 
         try {
             // NonCancellable, not a plain suspend call: withContext still checks
@@ -458,7 +474,14 @@ internal fun runSyncSession(
         emit(SyncSessionState.AwaitingPeer(host, elapsedSeconds = 0))
 
         val startMs = clock.now().toEpochMilliseconds()
-        val deadlineMs = startMs + SYNC_TIMEOUT_SECONDS * 1_000L
+        // Shortened, never skipped, when every stored address belongs to a network this device is
+        // not on. A probe failing does not mean the peer is unreachable - it usually means its owner
+        // has not tapped Sync yet - so failing after a single round would reject a peer that is
+        // merely routed rather than on-link, which used to work. Ten seconds still gives a routable
+        // peer a chance to come up while sparing the user fifty seconds of waiting for one that
+        // demonstrably cannot be there.
+        val budgetMs = if (offNetwork) IMPLAUSIBLE_TIMEOUT_SECONDS * 1_000L else SYNC_TIMEOUT_SECONDS * 1_000L
+        val deadlineMs = startMs + budgetMs
         var lastError: Outcome.Error? = null
         var pushSucceeded = false
         var sessionSucceeded = false
@@ -468,6 +491,7 @@ internal fun runSyncSession(
         // Addresses that answered and proved they are not this peer. An answer, not an absence.
         val refutedHosts = mutableSetOf<String>()
         var probedAtLeastOnce = false
+        var announcedResolved = false
 
         // One shared 60s budget covers both the push retries below and the pull retries that follow a
         // successful push. A second, pull-only deadline would let a session run up to 120s end to end.
@@ -476,7 +500,12 @@ internal fun runSyncSession(
                 val live = candidates.filterNot { it in refutedHosts }
                 var refusedOutright = false
                 for (candidate in live) {
-                    when (peerProbe.probe(paired, candidate, PROBE_TIMEOUT_MS)) {
+                    // Clamped to what is left, so a round of candidates near the end cannot run the
+                    // session past the deadline it advertised.
+                    val remaining = deadlineMs - clock.now().toEpochMilliseconds()
+                    if (remaining <= 0) break
+                    probedAtLeastOnce = true
+                    when (peerProbe.probe(paired, candidate, minOf(PROBE_TIMEOUT_MS, remaining))) {
                         // Both mean the pin matched, which is the only thing a probe can prove.
                         ProbeResult.PeerConfirmed, ProbeResult.PeerPresentNoKey -> {
                             resolved = candidate
@@ -494,23 +523,9 @@ internal fun runSyncSession(
                         }
                     }
                 }
-                probedAtLeastOnce = true
                 if (refusedOutright) resolved = host
             }
             if (resolved == null) {
-                // Nothing answered. Give up early only on a *positive* finding: we could judge the
-                // local network, and not one stored address belongs to it. Anything less than that
-                // is an absence of evidence, and the sixty seconds exist for the ordinary case where
-                // the peer's owner has not tapped Sync yet.
-                if (canJudgeNetwork && !anyPlausible && probedAtLeastOnce) {
-                    emit(
-                        SyncSessionState.Error(
-                            TransferFailure.PeerNotOnNetwork(paired.name),
-                            friendlyMessage(TransferFailure.PeerNotOnNetwork(paired.name), ""),
-                        ),
-                    )
-                    return@flow
-                }
                 delay(retryDelayMs(clock, deadlineMs))
                 val elapsed = ((clock.now().toEpochMilliseconds() - startMs) / 1_000L).toInt()
                 emit(SyncSessionState.AwaitingPeer(host, elapsed))
@@ -519,6 +534,19 @@ internal fun runSyncSession(
             // The record the user chose, pointed at the address that actually answered. Identity
             // downstream is name and fingerprint, both untouched; only the dial target moves.
             val target = paired.copy(lastHost = resolved)
+            if (!announcedResolved && resolved != host) {
+                announcedResolved = true
+                // Only when resolution actually moved off the address the session started from, so
+                // the ordinary case emits exactly the states it always did.
+                //
+                // Emitted *before* the first dial. The sync log takes its host from the states this
+                // flow emits, so a push that fails or is cancelled before anything else is emitted
+                // would otherwise be filed against the stored address rather than the one tried. It
+                // is also the honest thing to show: the screen is about to talk to a different
+                // address than the one it has been naming.
+                val elapsed = ((clock.now().toEpochMilliseconds() - startMs) / 1_000L).toInt()
+                emit(SyncSessionState.AwaitingPeer(resolved, elapsed))
+            }
             if (!pushSucceeded) {
                 when (val attempt = push(target)) {
                     is Outcome.Success -> {
@@ -581,7 +609,15 @@ internal fun runSyncSession(
             // exhaust the same retry loop above, but they are not the same claim. A non-retryable
             // failure on either side already returned above, so by construction the only way to reach
             // here is that every attempt that ran out the clock was PeerUnreachable.
-            val error = if (!pushSucceeded) {
+            val error = if (offNetwork && !pushSucceeded) {
+                // Nothing stored could be on this network and nothing turned up on it either. "Tap
+                // Sync on the peer" would be the wrong advice: the two devices are not on the same
+                // network to begin with.
+                SyncSessionState.Error(
+                    failure = TransferFailure.PeerNotOnNetwork(paired.name),
+                    message = friendlyMessage(TransferFailure.PeerNotOnNetwork(paired.name), ""),
+                )
+            } else if (!pushSucceeded) {
                 // Every push attempt failed as PeerUnreachable: we never landed a single byte on the
                 // peer. "Did not enter sync mode" is the honest read of this case.
                 SyncSessionState.Error(
