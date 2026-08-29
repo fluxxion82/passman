@@ -51,6 +51,7 @@ class K2kIpAddressProvider(
                     interfaceName = it.interfaceName,
                     siteLocal = it.siteLocal,
                     onDefaultRoute = it.onDefaultRoute,
+                    prefixLength = it.prefixLength,
                 )
             }
         }

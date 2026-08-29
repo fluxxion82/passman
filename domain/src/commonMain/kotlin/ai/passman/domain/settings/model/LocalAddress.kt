@@ -16,12 +16,18 @@ package ai.passman.domain.settings.model
  * @property onDefaultRoute Whether the OS would source off-link traffic from this address. A fact
  *   about routing rather than a recommendation — with a full-tunnel VPN up the tunnel carries the
  *   default route, which is exactly the case where the ranked pick is wrong for a LAN peer.
+ * @property prefixLength How wide this address's network is, or **0 when the platform did not say**
+ *   (iOS reports no netmask). Used to ask whether a stored peer address is on a network this device
+ *   currently holds. Zero means *do not narrow* — never substitute a guess, because /24 assumed on a
+ *   /16 network reports an on-link peer as unreachable. Defaulted so the many construction sites
+ *   that do not care keep compiling, and because "unknown" is the honest value for them.
  */
 data class LocalAddress(
     val address: String,
     val interfaceName: String,
     val siteLocal: Boolean,
     val onDefaultRoute: Boolean,
+    val prefixLength: Int = 0,
 ) {
     /** `192.168.4.22 (en0)` — what a pairing screen puts on the row. */
     val label: String get() = if (interfaceName.isBlank()) address else "$address ($interfaceName)"
