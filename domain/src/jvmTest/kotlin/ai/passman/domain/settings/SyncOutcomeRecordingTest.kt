@@ -56,6 +56,43 @@ class SyncOutcomeRecordingTest {
 
     // region: obligation 1 — success
 
+    /**
+     * The log has to name the address the session actually used. Resolution can pick a candidate
+     * other than `lastHost`, and the stored record is not updated until the session succeeds — so
+     * reading the host off the device would file every resolved sync against the address it started
+     * from and quietly misattribute the one that failed.
+     */
+    @Test
+    fun `a resolved session records the address that answered`() = runTest {
+        val log = RecordingTestSyncLog()
+        val transfer = RecordingTestTransferRepository()
+        val device = PAIRED_DEVICE.copy(knownHosts = listOf(SECOND_HOST))
+        val trusted = RecordingTestTrustedDevices(device)
+        val sync = SyncPasswords(
+            passwordRepository = FakePasswordRepository(
+                push = { transfer.handshake.value = true; Outcome.Success(Unit) },
+                pull = { Outcome.Success(Unit) },
+            ),
+            transferRepository = transfer,
+            trustedDevices = trusted,
+            fingerprintService = UnusedFingerprintService,
+            passwordEventPersistence = InMemoryPasswordEventPersistence(UnconfinedFacade),
+            recordSyncOutcome = RecordSyncOutcome(log),
+            peerProbe = object : ai.passman.domain.connectivity.service.PeerProbe {
+                override suspend fun probe(device: TrustedDevice, host: String, timeoutMs: Long) =
+                    if (host == SECOND_HOST) {
+                        ai.passman.domain.connectivity.service.ProbeResult.PeerConfirmed
+                    } else {
+                        ai.passman.domain.connectivity.service.ProbeResult.Unreachable
+                    }
+            },
+        )
+
+        sync(device).toList()
+
+        assertEquals(SECOND_HOST, log.appended.single().host, "not the address the session started from")
+    }
+
     @Test
     fun `a successful passwords session appends exactly one success record with the resolved device name`() =
         runTest {
@@ -73,6 +110,7 @@ class SyncOutcomeRecordingTest {
                 fingerprintService = UnusedFingerprintService,
                 passwordEventPersistence = passwordEvents,
                 recordSyncOutcome = RecordSyncOutcome(log),
+                peerProbe = ConfirmingProbe,
             )
 
             val states = sync(PAIRED_DEVICE).toList()
@@ -100,6 +138,7 @@ class SyncOutcomeRecordingTest {
             fingerprintService = UnusedFingerprintService,
             pgpEventPersistence = InMemoryPgpEventPersistence(UnconfinedFacade),
             recordSyncOutcome = RecordSyncOutcome(log),
+                peerProbe = ConfirmingProbe,
         )
 
         sync(PAIRED_DEVICE).toList()
@@ -125,6 +164,7 @@ class SyncOutcomeRecordingTest {
             fingerprintService = UnusedFingerprintService,
             keystoreEventPersistence = InMemoryKeystoreEventPersistence(UnconfinedFacade),
             recordSyncOutcome = RecordSyncOutcome(log),
+                peerProbe = ConfirmingProbe,
         )
 
         sync(PAIRED_DEVICE).toList()
@@ -152,6 +192,7 @@ class SyncOutcomeRecordingTest {
             fingerprintService = UnusedFingerprintService,
             passwordEventPersistence = InMemoryPasswordEventPersistence(UnconfinedFacade),
             recordSyncOutcome = RecordSyncOutcome(log),
+                peerProbe = ConfirmingProbe,
         )
 
         val states = sync(PAIRED_DEVICE).toList()
@@ -180,6 +221,7 @@ class SyncOutcomeRecordingTest {
             fingerprintService = UnusedFingerprintService,
             passwordEventPersistence = InMemoryPasswordEventPersistence(UnconfinedFacade),
             recordSyncOutcome = RecordSyncOutcome(log),
+                peerProbe = ConfirmingProbe,
         )
 
         sync(PAIRED_DEVICE).toList()
@@ -212,6 +254,7 @@ class SyncOutcomeRecordingTest {
             fingerprintService = UnusedFingerprintService,
             passwordEventPersistence = passwordEvents,
             recordSyncOutcome = RecordSyncOutcome(log),
+                peerProbe = ConfirmingProbe,
         )
 
         // Must not throw: a broken log store must not surface as a broken sync.
@@ -234,6 +277,7 @@ class SyncOutcomeRecordingTest {
             fingerprintService = UnusedFingerprintService,
             passwordEventPersistence = InMemoryPasswordEventPersistence(UnconfinedFacade),
             recordSyncOutcome = RecordSyncOutcome(log),
+                peerProbe = ConfirmingProbe,
         )
 
         val states = sync(PAIRED_DEVICE).toList()
@@ -275,6 +319,7 @@ class SyncOutcomeRecordingTest {
             fingerprintService = UnusedFingerprintService,
             passwordEventPersistence = InMemoryPasswordEventPersistence(UnconfinedFacade),
             recordSyncOutcome = RecordSyncOutcome(log),
+                peerProbe = ConfirmingProbe,
         )
 
         val collector = launch { sync(PAIRED_DEVICE).toList() }
@@ -316,6 +361,7 @@ class SyncOutcomeRecordingTest {
             fingerprintService = UnusedFingerprintService,
             passwordEventPersistence = InMemoryPasswordEventPersistence(UnconfinedFacade),
             recordSyncOutcome = RecordSyncOutcome(log),
+                peerProbe = ConfirmingProbe,
         )
 
         val states = sync(PAIRED_DEVICE).toList()
@@ -352,6 +398,7 @@ class SyncOutcomeRecordingTest {
             fingerprintService = UnusedFingerprintService,
             passwordEventPersistence = InMemoryPasswordEventPersistence(UnconfinedFacade),
             recordSyncOutcome = RecordSyncOutcome(log),
+                peerProbe = ConfirmingProbe,
             // The session's retry delays are virtual under runTest, so its deadline has to be read
             // from the same virtual clock. On the system clock the loop spins in real time until
             // the harness kills the test a minute later.
@@ -407,6 +454,7 @@ class SyncOutcomeRecordingTest {
             fingerprintService = UnusedFingerprintService,
             passwordEventPersistence = InMemoryPasswordEventPersistence(UnconfinedFacade),
             recordSyncOutcome = RecordSyncOutcome(log),
+                peerProbe = ConfirmingProbe,
         )
 
         val states = sync(PAIRED_DEVICE).toList()
@@ -428,6 +476,7 @@ class SyncOutcomeRecordingTest {
 
     private companion object {
         const val HOST = "192.0.2.42"
+        const val SECOND_HOST = "192.168.1.77"
         val PAIRED_DEVICE = TrustedDevice(name = "laptop", fingerprint = "AA:BB:CC", lastHost = HOST)
 
         /** The same physical peer re-paired under a new name: same host, same fingerprint, new row. */
@@ -486,6 +535,15 @@ private class RecordingTestTransferRepository : TransferRepository {
 }
 
 /** The session never touches the fingerprint service (mTLS SPKI pinning binds the channel instead). */
+/** Resolution is not what these tests are about; every address answers. */
+private object ConfirmingProbe : ai.passman.domain.connectivity.service.PeerProbe {
+    override suspend fun probe(
+        device: ai.passman.domain.connectivity.model.TrustedDevice,
+        host: String,
+        timeoutMs: Long,
+    ) = ai.passman.domain.connectivity.service.ProbeResult.PeerConfirmed
+}
+
 private object UnusedFingerprintService : FingerprintService {
     override fun digest(bytes: ByteArray): ByteArray = unused()
     override fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray = unused()

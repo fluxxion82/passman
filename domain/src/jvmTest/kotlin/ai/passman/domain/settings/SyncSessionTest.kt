@@ -9,6 +9,8 @@ import ai.passman.domain.connectivity.model.PairingSecurity
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.connectivity.repository.TrustedDevicesRepository
 import ai.passman.domain.connectivity.service.FingerprintService
+import ai.passman.domain.connectivity.service.PeerProbe
+import ai.passman.domain.connectivity.service.ProbeResult
 import ai.passman.domain.settings.exception.TransferFailure
 import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.settings.model.ReconcileAction
@@ -795,6 +797,202 @@ class SyncSessionTest {
 
     // endregion
 
+    // region: address resolution
+
+    /**
+     * A multi-homed peer answers on two addresses, and pushing to both lands the vault twice: the
+     * second upload re-enters the peer's staging path, raises a conflict against the copy the first
+     * one just delivered, and the user is asked to reconcile their own duplicate. Race the *probes*;
+     * push once.
+     */
+    @Test
+    fun `two addresses confirming together still push exactly once`() = runTest {
+        val device = PAIRED_DEVICE.copy(knownHosts = listOf(SECOND_HOST))
+        val push = Script("push", Outcome.Success(Unit))
+        val pull = Script("pull", Outcome.Success(Unit))
+
+        session(
+            transfer = FakeTransferRepository(),
+            trusted = FakeTrustedDevices(device),
+            push = push,
+            pull = pull,
+            device = device,
+            probe = ScriptedProbe { ProbeResult.PeerConfirmed },
+        ).toList()
+
+        assertEquals(1, push.calls, "one push, whatever answered")
+        assertEquals(HOST, push.lastDevice?.lastHost, "and to the first address that confirmed")
+    }
+
+    /** The resolved address is what the transport dials, not the stored one. */
+    @Test
+    fun `push and pull are handed the address that answered`() = runTest {
+        val device = PAIRED_DEVICE.copy(knownHosts = listOf(SECOND_HOST))
+        val push = Script("push", Outcome.Success(Unit))
+        val pull = Script("pull", Outcome.Success(Unit))
+
+        session(
+            transfer = FakeTransferRepository(),
+            trusted = FakeTrustedDevices(device),
+            push = push,
+            pull = pull,
+            device = device,
+            probe = ScriptedProbe { host -> if (host == SECOND_HOST) ProbeResult.PeerConfirmed else ProbeResult.Unreachable },
+        ).toList()
+
+        assertEquals(SECOND_HOST, push.lastDevice?.lastHost)
+        assertEquals(SECOND_HOST, pull.lastDevice?.lastHost)
+        assertEquals(PAIRED_DEVICE.name, push.lastDevice?.name, "identity is still the record the user chose")
+    }
+
+    /**
+     * A completed handshake that then refuses the request is still proof the peer is there - k2k
+     * reports any non-200 as a null body, and the server refuses that route outright for a pairing
+     * awaiting re-verification.
+     */
+    @Test
+    fun `a peer that answers without a key still resolves`() = runTest {
+        val push = Script("push", Outcome.Success(Unit))
+        val pull = Script("pull", Outcome.Success(Unit))
+
+        val states = session(
+            transfer = FakeTransferRepository(),
+            push = push,
+            pull = pull,
+            probe = ScriptedProbe { ProbeResult.PeerPresentNoKey },
+        ).toList()
+
+        assertEquals(1, push.calls)
+        assertIs<SyncSessionState.Success>(states.last())
+    }
+
+    /** A refused pin is an answer. Retrying it would spend the budget on a known wrong address. */
+    @Test
+    fun `an address that proves it is not the peer is never probed twice`() = runTest {
+        val device = PAIRED_DEVICE.copy(knownHosts = listOf(SECOND_HOST))
+        val probe = ScriptedProbe { host ->
+            if (host == HOST) ProbeResult.NotPeer else ProbeResult.Unreachable
+        }
+
+        session(
+            transfer = FakeTransferRepository(),
+            trusted = FakeTrustedDevices(device),
+            push = Script("push", Outcome.Success(Unit)),
+            pull = Script("pull", Outcome.Success(Unit)),
+            device = device,
+            probe = probe,
+        ).toList()
+
+        assertEquals(1, probe.callsFor(HOST), "a refused pin is dropped for the session")
+    }
+
+    /** Once a host is proven live the session stays on it; a pull retry must not re-resolve. */
+    @Test
+    fun `a pull retry does not probe again`() = runTest {
+        val probe = ScriptedProbe { ProbeResult.PeerConfirmed }
+
+        session(
+            transfer = FakeTransferRepository(),
+            push = Script("push", Outcome.Success(Unit)),
+            pull = Script("pull", unreachable(), Outcome.Success(Unit)),
+            probe = probe,
+        ).toList()
+
+        assertEquals(1, probe.totalCalls, "the host is proven; re-resolving could switch it mid-session")
+    }
+
+    @Test
+    fun `the stamp records the address that worked`() = runTest {
+        val device = PAIRED_DEVICE.copy(knownHosts = listOf(SECOND_HOST))
+        val trusted = FakeTrustedDevices(device)
+
+        session(
+            transfer = FakeTransferRepository(),
+            trusted = trusted,
+            push = Script("push", Outcome.Success(Unit)),
+            pull = Script("pull", Outcome.Success(Unit)),
+            device = device,
+            probe = ScriptedProbe { host -> if (host == SECOND_HOST) ProbeResult.PeerConfirmed else ProbeResult.Unreachable },
+        ).toList()
+
+        assertEquals(SECOND_HOST, trusted.lastSyncStamp?.second, "not the address we started from")
+    }
+
+    /**
+     * Nothing stored belongs to a network this device is on, and nothing answered. Waiting out the
+     * full minute would be waiting for something that cannot arrive.
+     */
+    @Test
+    fun `a peer on another network fails fast rather than waiting out the budget`() = runTest {
+        val push = Script("push", Outcome.Success(Unit))
+
+        val states = session(
+            transfer = FakeTransferRepository(localAddresses = listOf(LOCAL_10)),
+            push = push,
+            pull = Script("pull", Outcome.Success(Unit)),
+            probe = ScriptedProbe { ProbeResult.Unreachable },
+        ).toList()
+
+        val error = assertIs<SyncSessionState.Error>(states.last())
+        assertIs<TransferFailure.PeerNotOnNetwork>(error.failure)
+        assertEquals(0, push.calls, "nothing was ever dialled")
+        assertTrue(testScheduler.currentTime < 15_000, "gave up in seconds, not the full minute; was ${testScheduler.currentTime}ms")
+    }
+
+    /**
+     * The same shape with no prefix information. Unknown must never narrow: an empty local-address
+     * list is an absence of evidence, not evidence of absence.
+     */
+    @Test
+    fun `an unknown local network never triggers the fast failure`() = runTest {
+        val states = session(
+            transfer = FakeTransferRepository(localAddresses = emptyList()),
+            push = Script("push", unreachable(), repeatLast = true),
+            pull = Script("pull", Outcome.Success(Unit)),
+            probe = ScriptedProbe { ProbeResult.Unreachable },
+        ).toList()
+
+        val error = assertIs<SyncSessionState.Error>(states.last())
+        assertIs<TransferFailure.PeerSyncTimeout>(error.failure)
+        assertTrue(testScheduler.currentTime >= 60_000, "the full budget was honoured; was ${testScheduler.currentTime}ms")
+    }
+
+    /** A zero prefix is k2k's "I do not know", and it must not narrow either. */
+    @Test
+    fun `an unknown prefix length never triggers the fast failure`() = runTest {
+        val states = session(
+            transfer = FakeTransferRepository(localAddresses = listOf(LOCAL_10.copy(prefixLength = 0))),
+            push = Script("push", unreachable(), repeatLast = true),
+            pull = Script("pull", Outcome.Success(Unit)),
+            probe = ScriptedProbe { ProbeResult.Unreachable },
+        ).toList()
+
+        assertIs<TransferFailure.PeerSyncTimeout>(assertIs<SyncSessionState.Error>(states.last()).failure)
+    }
+
+    /**
+     * A pairing awaiting re-verification has no TLS material by policy. Resolution has nothing to
+     * work with, and the existing refusal is the accurate error - not a network complaint.
+     */
+    @Test
+    fun `a pairing awaiting re-verification is never probed`() = runTest {
+        val device = PAIRED_DEVICE.copy(pairingSecurity = PairingSecurity.AwaitingConfirmation)
+        val probe = ScriptedProbe { ProbeResult.Refused }
+
+        session(
+            transfer = FakeTransferRepository(),
+            trusted = FakeTrustedDevices(device),
+            push = Script("push", Outcome.Success(Unit)),
+            pull = Script("pull", Outcome.Success(Unit)),
+            device = device,
+            probe = probe,
+        ).toList()
+
+        assertEquals(0, probe.totalCalls, "resolution has nothing to offer a pairing it cannot dial")
+    }
+
+    // endregion
+
     // region: harness
 
     private fun TestScope.session(
@@ -803,21 +1001,52 @@ class SyncSessionTest {
         push: Script,
         pull: Script,
         device: TrustedDevice = PAIRED_DEVICE,
+        probe: PeerProbe = AlwaysConfirms,
     ): Flow<SyncSessionState> = runSyncSession(
         device = device,
         trustedDevices = trusted,
         fingerprintService = FakeFingerprintService,
         transferRepository = transfer,
+        peerProbe = probe,
         push = push::invoke,
         pull = pull::invoke,
         clock = SchedulerClock(testScheduler),
     )
+
+    /** Answers per address; records what it was asked, so a test can pin what was *not* re-probed. */
+    private class ScriptedProbe(private val answer: (host: String) -> ProbeResult) : PeerProbe {
+        private val asked = mutableListOf<String>()
+
+        val totalCalls: Int get() = asked.size
+
+        fun callsFor(host: String): Int = asked.count { it == host }
+
+        override suspend fun probe(device: TrustedDevice, host: String, timeoutMs: Long): ProbeResult {
+            asked += host
+            return answer(host)
+        }
+    }
+
+    private object AlwaysConfirms : PeerProbe {
+        override suspend fun probe(device: TrustedDevice, host: String, timeoutMs: Long) =
+            ProbeResult.PeerConfirmed
+    }
 
     private fun unreachable() =
         Outcome.Error("peer is down", TransferFailure.PeerUnreachable(HOST))
 
     private companion object {
         const val HOST = "192.168.1.42"
+        const val SECOND_HOST = "192.168.1.77"
+
+        /** A local address on a different network from [HOST], so nothing stored is plausible. */
+        val LOCAL_10 = LocalAddress(
+            address = "10.0.0.5",
+            interfaceName = "en0",
+            siteLocal = true,
+            onDefaultRoute = true,
+            prefixLength = 24,
+        )
         val PAIRED_DEVICE = TrustedDevice(
             name = "laptop",
             fingerprint = "AA:BB:CC",
@@ -890,7 +1119,11 @@ private class Script(
     }
 }
 
-private class FakeTransferRepository(private val startFailure: Throwable? = null) : TransferRepository {
+private class FakeTransferRepository(
+    private val startFailure: Throwable? = null,
+    /** What this device is attached to. Empty is the honest default and must never narrow anything. */
+    private val localAddresses: List<LocalAddress> = emptyList(),
+) : TransferRepository {
     var startCount: Int = 0
         private set
     var stopCount: Int = 0
@@ -913,7 +1146,7 @@ private class FakeTransferRepository(private val startFailure: Throwable? = null
     override suspend fun startPairingServer() = Unit
     override suspend fun stopPairingServer() = Unit
     override suspend fun getIpAddress(): String = "127.0.0.1"
-    override suspend fun getLocalAddresses(): List<LocalAddress> = emptyList()
+    override suspend fun getLocalAddresses(): List<LocalAddress> = localAddresses
     override suspend fun executeReconcileAction(reconcileAction: ReconcileAction): Outcome<Unit> =
         Outcome.Success(Unit)
 

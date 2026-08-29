@@ -245,6 +245,7 @@ val domainModule = module {
             fingerprintService = get(),
             passwordEventPersistence = get(),
             recordSyncOutcome = get(),
+            peerProbe = get(),
         )
     }
     single {
@@ -255,6 +256,7 @@ val domainModule = module {
             fingerprintService = get(),
             pgpEventPersistence = get(),
             recordSyncOutcome = get(),
+            peerProbe = get(),
         )
     }
     single {
@@ -265,6 +267,7 @@ val domainModule = module {
             fingerprintService = get(),
             keystoreEventPersistence = get(),
             recordSyncOutcome = get(),
+            peerProbe = get(),
         )
     }
 

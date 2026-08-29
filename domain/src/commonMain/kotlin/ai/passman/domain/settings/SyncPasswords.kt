@@ -3,7 +3,11 @@ package ai.passman.domain.settings
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.base.model.isSuccessful
 import ai.passman.domain.connectivity.model.SyncOps
+import ai.passman.domain.connectivity.model.PairingSecurity
 import ai.passman.domain.connectivity.model.TrustedDevice
+import ai.passman.domain.connectivity.service.PeerProbe
+import ai.passman.domain.connectivity.service.ProbeResult
+import ai.passman.domain.settings.model.sameSubnet
 import ai.passman.domain.connectivity.repository.TrustedDevicesRepository
 import ai.passman.domain.connectivity.service.FingerprintService
 import ai.passman.domain.connectivity.verifyTrustedFingerprint
@@ -38,6 +42,7 @@ class SyncPasswords(
     private val fingerprintService: FingerprintService,
     private val passwordEventPersistence: PasswordEventPersistence,
     private val recordSyncOutcome: RecordSyncOutcome,
+    private val peerProbe: PeerProbe,
     /**
      * Injectable only so wrapper-level tests can drive the session on the same virtual clock their
      * `delay`s run on. Production always uses the system clock.
@@ -53,6 +58,7 @@ class SyncPasswords(
         trustedDevices = trustedDevices,
         fingerprintService = fingerprintService,
         transferRepository = transferRepository,
+        peerProbe = peerProbe,
         clock = clock,
         push = { paired -> passwordRepository.pushPasswordDatabase(paired) },
         pull = { paired -> passwordRepository.pullPasswordDatabase(paired) },
@@ -68,6 +74,7 @@ class SyncPgpKeys(
     private val fingerprintService: FingerprintService,
     private val pgpEventPersistence: PgpEventPersistence,
     private val recordSyncOutcome: RecordSyncOutcome,
+    private val peerProbe: PeerProbe,
     /**
      * Injectable only so wrapper-level tests can drive the session on the same virtual clock their
      * `delay`s run on. Production always uses the system clock.
@@ -83,6 +90,7 @@ class SyncPgpKeys(
         trustedDevices = trustedDevices,
         fingerprintService = fingerprintService,
         transferRepository = transferRepository,
+        peerProbe = peerProbe,
         clock = clock,
         push = { paired -> pgpRepository.pushPgpKeys(paired) },
         pull = { paired -> pgpRepository.pullPgpKeys(paired) },
@@ -98,6 +106,7 @@ class SyncKeystores(
     private val fingerprintService: FingerprintService,
     private val keystoreEventPersistence: KeystoreEventPersistence,
     private val recordSyncOutcome: RecordSyncOutcome,
+    private val peerProbe: PeerProbe,
     /**
      * Injectable only so wrapper-level tests can drive the session on the same virtual clock their
      * `delay`s run on. Production always uses the system clock.
@@ -113,6 +122,7 @@ class SyncKeystores(
         trustedDevices = trustedDevices,
         fingerprintService = fingerprintService,
         transferRepository = transferRepository,
+        peerProbe = peerProbe,
         clock = clock,
         push = { paired -> keystoreRepository.pushKeystores(paired) },
         pull = { paired -> keystoreRepository.pullKeystores(paired) },
@@ -154,18 +164,33 @@ private fun Flow<SyncSessionState>.recordingOutcomes(
     onSuccess: suspend () -> Unit,
 ): Flow<SyncSessionState> {
     var terminalRecorded = false
+    // The address the session is actually working against, which is not `device.lastHost` once
+    // resolution picks a different candidate. `SyncSessionState.Error` carries no host, so it cannot
+    // be recovered at the terminal state and has to be tracked on the way past. Reset alongside
+    // `terminalRecorded` for the same reason: a cold flow must behave identically on a second
+    // collection.
+    var loggedHost = device.lastHost
     return onStart {
         // Reset per collection, not per flow instance. Every caller builds a fresh flow by calling
         // the wrapper's invoke(host) again, so today this never differs — but a cold flow has to
         // behave the same on its second collection as its first, and without this the captured flag
         // would still read true from the previous run and silently skip the cancellation record.
         terminalRecorded = false
+        loggedHost = device.lastHost
     }.onEach { state ->
+        when (state) {
+            is SyncSessionState.AwaitingPeer -> loggedHost = state.host
+            is SyncSessionState.Syncing -> loggedHost = state.host
+            is SyncSessionState.Success -> loggedHost = state.host
+            SyncSessionState.Idle, is SyncSessionState.Error -> Unit
+        }
         if (state is SyncSessionState.Success) {
             onSuccess()
         }
         if (state is SyncSessionState.Success || state is SyncSessionState.Error) {
-            withContext(NonCancellable) { recordSyncOutcome.recordTerminalState(artifact, device, state) }
+            withContext(NonCancellable) {
+                recordSyncOutcome.recordTerminalState(artifact, device, loggedHost, state)
+            }
             terminalRecorded = true
         }
     }.onCompletion { cause ->
@@ -174,7 +199,7 @@ private fun Flow<SyncSessionState>.recordingOutcomes(
                 recordSyncOutcome(
                     RecordSyncOutcome.Params(
                         artifact = artifact,
-                        host = device.lastHost,
+                        host = loggedHost,
                         deviceName = device.name,
                         outcome = SyncLogEntry.OUTCOME_CANCELLED,
                     ),
@@ -210,13 +235,14 @@ private fun Flow<SyncSessionState>.recordingOutcomes(
 private suspend fun RecordSyncOutcome.recordTerminalState(
     artifact: String,
     device: TrustedDevice,
+    host: String,
     state: SyncSessionState,
 ) {
     when (state) {
         is SyncSessionState.Success -> invoke(
             RecordSyncOutcome.Params(
                 artifact = artifact,
-                host = device.lastHost,
+                host = host,
                 deviceName = device.name,
                 outcome = SyncLogEntry.OUTCOME_SUCCESS,
             ),
@@ -225,7 +251,7 @@ private suspend fun RecordSyncOutcome.recordTerminalState(
         is SyncSessionState.Error -> invoke(
             RecordSyncOutcome.Params(
                 artifact = artifact,
-                host = device.lastHost,
+                host = host,
                 deviceName = device.name,
                 outcome = if (state.failure is TransferFailure.SyncCancelled) {
                     SyncLogEntry.OUTCOME_CANCELLED
@@ -244,6 +270,14 @@ private suspend fun RecordSyncOutcome.recordTerminalState(
 }
 
 private const val SYNC_TIMEOUT_SECONDS = 60
+
+/**
+ * How long one address gets to answer.
+ *
+ * Short on purpose: several candidates are tried inside a single 3s tick, and a probe that has not
+ * answered in a second and a half is not going to inside this session's budget either.
+ */
+private const val PROBE_TIMEOUT_MS = 1_500L
 
 // Shared by both retry loops below (push and pull): a pull failing with PeerUnreachable gets the
 // same cadence the push already had, out of the same 60s budget rather than a second one of its
@@ -319,6 +353,7 @@ internal fun runSyncSession(
     trustedDevices: TrustedDevicesRepository,
     fingerprintService: FingerprintService,
     transferRepository: TransferRepository,
+    peerProbe: PeerProbe,
     push: suspend (TrustedDevice) -> Outcome<Unit>,
     pull: suspend (TrustedDevice) -> Outcome<Unit>,
     clock: Clock = Clock.System,
@@ -367,7 +402,29 @@ internal fun runSyncSession(
         // stamp - and since updateLastSync writes lastHost back, a successful sync then silently
         // reverted their edit. Every state this flow emits, every retry and the final stamp now
         // name the same address as the pin the transport uses.
-        val host = paired.lastHost
+        // Every address this pairing has ever answered on, best guess first. `lastHost` leads
+        // because it is either the last address that worked or one the user typed deliberately.
+        val candidates = (listOf(paired.lastHost) + paired.knownHosts)
+            .filter { it.isNotBlank() }
+            .distinct()
+        val host = candidates.firstOrNull() ?: paired.lastHost
+
+        // Whether any stored address even belongs to a network this device is attached to. Not a
+        // reachability proof - IP routes between subnets, so a peer on another VLAN is perfectly
+        // reachable - which is why a false answer only shortens the wait and never refuses to try.
+        //
+        // "No evidence" is not "no". An empty address list, or a prefix of 0, means the platform did
+        // not tell us; narrowing on that would invent a failure. Only a positive answer counts.
+        val localAddresses = runCatching { transferRepository.getLocalAddresses() }.getOrDefault(emptyList())
+        val canJudgeNetwork = localAddresses.any { it.prefixLength in 1..32 }
+        val anyPlausible = candidates.any { candidate ->
+            localAddresses.any { sameSubnet(candidate, it.address, it.prefixLength) }
+        }
+
+        // A pairing awaiting re-verification has no TLS material by policy, so no address can be
+        // probed and every probe would answer Refused. Push's own refusal is the accurate error;
+        // resolution would only replace it with a complaint about the network.
+        val resolves = paired.pairingSecurity != PairingSecurity.AwaitingConfirmation
 
         try {
             // NonCancellable, not a plain suspend call: withContext still checks
@@ -405,15 +462,68 @@ internal fun runSyncSession(
         var lastError: Outcome.Error? = null
         var pushSucceeded = false
         var sessionSucceeded = false
+        // Null until an address answers. Once set the session stays on it: re-resolving after a
+        // successful push could switch hosts mid-session and deliver the vault twice.
+        var resolved: String? = if (resolves) null else host
+        // Addresses that answered and proved they are not this peer. An answer, not an absence.
+        val refutedHosts = mutableSetOf<String>()
+        var probedAtLeastOnce = false
 
         // One shared 60s budget covers both the push retries below and the pull retries that follow a
         // successful push. A second, pull-only deadline would let a session run up to 120s end to end.
         while (!sessionSucceeded && clock.now().toEpochMilliseconds() < deadlineMs) {
+            if (resolved == null) {
+                val live = candidates.filterNot { it in refutedHosts }
+                var refusedOutright = false
+                for (candidate in live) {
+                    when (peerProbe.probe(paired, candidate, PROBE_TIMEOUT_MS)) {
+                        // Both mean the pin matched, which is the only thing a probe can prove.
+                        ProbeResult.PeerConfirmed, ProbeResult.PeerPresentNoKey -> {
+                            resolved = candidate
+                            break
+                        }
+                        // Never retried: something is there and it is provably not this device.
+                        ProbeResult.NotPeer -> refutedHosts += candidate
+                        // Keep it; the peer may simply not have tapped Sync yet.
+                        ProbeResult.Unreachable -> Unit
+                        // No TLS material at all, so no address will do better. Fall back to the
+                        // stored host and let push report the real reason.
+                        ProbeResult.Refused -> {
+                            refusedOutright = true
+                            break
+                        }
+                    }
+                }
+                probedAtLeastOnce = true
+                if (refusedOutright) resolved = host
+            }
+            if (resolved == null) {
+                // Nothing answered. Give up early only on a *positive* finding: we could judge the
+                // local network, and not one stored address belongs to it. Anything less than that
+                // is an absence of evidence, and the sixty seconds exist for the ordinary case where
+                // the peer's owner has not tapped Sync yet.
+                if (canJudgeNetwork && !anyPlausible && probedAtLeastOnce) {
+                    emit(
+                        SyncSessionState.Error(
+                            TransferFailure.PeerNotOnNetwork(paired.name),
+                            friendlyMessage(TransferFailure.PeerNotOnNetwork(paired.name), ""),
+                        ),
+                    )
+                    return@flow
+                }
+                delay(retryDelayMs(clock, deadlineMs))
+                val elapsed = ((clock.now().toEpochMilliseconds() - startMs) / 1_000L).toInt()
+                emit(SyncSessionState.AwaitingPeer(host, elapsed))
+                continue
+            }
+            // The record the user chose, pointed at the address that actually answered. Identity
+            // downstream is name and fingerprint, both untouched; only the dial target moves.
+            val target = paired.copy(lastHost = resolved)
             if (!pushSucceeded) {
-                when (val attempt = push(paired)) {
+                when (val attempt = push(target)) {
                     is Outcome.Success -> {
                         pushSucceeded = true
-                        emit(SyncSessionState.Syncing(host))
+                        emit(SyncSessionState.Syncing(resolved))
                         // Falls through to the pull attempt below within the same iteration.
                     }
                     is Outcome.Error -> {
@@ -421,7 +531,7 @@ internal fun runSyncSession(
                         if (attempt.cause is TransferFailure.PeerUnreachable) {
                             delay(retryDelayMs(clock, deadlineMs))
                             val elapsed = ((clock.now().toEpochMilliseconds() - startMs) / 1_000L).toInt()
-                            emit(SyncSessionState.AwaitingPeer(host, elapsed))
+                            emit(SyncSessionState.AwaitingPeer(resolved, elapsed))
                             continue
                         } else {
                             // Non-retryable (FingerprintMismatch, PublicKeyFetchFailure, etc.)
@@ -433,9 +543,9 @@ internal fun runSyncSession(
             }
 
             // pushSucceeded is true here, either from this iteration or a previous pull retry.
-            when (val pullAttempt = pull(paired)) {
+            when (val pullAttempt = pull(target)) {
                 is Outcome.Success -> {
-                    emit(SyncSessionState.Success(host))
+                    emit(SyncSessionState.Success(resolved))
                     // The chooser sorts by lastSyncedAt; stamping here is what keeps its
                     // top row and the fast path pointing at the device that actually works.
                     //
@@ -444,7 +554,7 @@ internal fun runSyncSession(
                     // an address that two pairings can legitimately share, so the "Just now" could
                     // land on a device the user never tapped while the one they did tap kept
                     // reading "Never synced" — and the chooser would then sort the wrong row first.
-                    trustedDevices.updateLastSync(paired.name, host, clock.now().toEpochMilliseconds())
+                    trustedDevices.updateLastSync(paired.name, resolved, clock.now().toEpochMilliseconds())
                     sessionSucceeded = true
                 }
                 is Outcome.Error -> {
