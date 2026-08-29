@@ -3,7 +3,9 @@ package ai.passman.repo.di
 import ai.passman.keystore.JvmKeyStoreClient
 import ai.passman.keystore.KeystoreClient
 import ai.passman.pgp.service.PgpClient
+import ai.passman.domain.connectivity.service.PeerProbe
 import ai.passman.platform.transfer.ArtifactSyncClient
+import ai.passman.platform.transfer.TlsPeerProbe
 import ai.passman.platform.transfer.JvmKeystoreTransferService
 import ai.passman.platform.transfer.JvmPgpTransferService
 import ai.passman.platform.transfer.KeystoreTransferService
@@ -44,6 +46,10 @@ val jvmRepoModule = module {
     single {
         ArtifactSyncClient(syncTlsProvider = get(), hybridKeyManager = get(), mlDsaKeyManager = get())
     }
+
+    // Same pinned TLS the sync client uses, so a probe answers about exactly the connection a real
+    // sync would make.
+    single<PeerProbe> { TlsPeerProbe(syncTlsProvider = get()) }
 
     single<PgpTransferService> { JvmPgpTransferService(client = get()) }
     single<KeystoreTransferService> { JvmKeystoreTransferService(client = get()) }
