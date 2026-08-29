@@ -25,5 +25,19 @@ sealed class TransferFailure {
      * log persists as `detail`, so getting it wrong there makes it a permanent false record.
      */
     data class PeerSyncTimeout(val host: String, val reachedPeer: Boolean = false): Failure.FeatureFailure()
+    /**
+     * Every address stored for this device belongs to a network this device is not on, and nothing
+     * turned up on the one it is.
+     *
+     * Distinct from [PeerSyncTimeout] because the honest advice differs: a timeout means "tap Sync on
+     * the other device", while this means "the two devices are not on the same network at all", and
+     * telling someone to tap Sync on a laptop that is three networks away wastes their minute. It
+     * also arrives in about eight seconds rather than sixty, because there is nothing left to wait
+     * for once no candidate is even plausible.
+     *
+     * Carries the device *name*, not a host: the addresses involved are precisely the ones the peer
+     * no longer holds, so naming one would point the user at a number that means nothing.
+     */
+    data class PeerNotOnNetwork(val deviceName: String): Failure.FeatureFailure()
     data object SyncCancelled: Failure.FeatureFailure()
 }

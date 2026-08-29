@@ -35,8 +35,21 @@ fun friendlyMessage(failure: Failure, fallback: String): String = when (failure)
             // second copy of the sentence that could quietly drift from the first.
             fallback.ifBlank { peerReachedTimeoutMessage(failure.host) }
         } else {
-            "Peer at ${failure.host} did not enter sync mode. Tap Sync on the peer device to sync."
+            // Names no host: a session now tries several addresses, so singling one out stopped
+            // being the whole story.
+            "Couldn't reach the other device. Make sure it's awake and tap Sync on it too."
         }
+    is TransferFailure.PeerNotOnNetwork ->
+        // No address, deliberately: every one this device holds for the peer belongs to a network it
+        // is not on, so quoting one points the user at a number that means nothing to them.
+        //
+        // The guest-network clause is hedged because it has to be. AP client isolation and "the peer
+        // is asleep" are indistinguishable from here - both look like every probe failing - and a
+        // confident wrong diagnosis is worse than none, especially since this same sentence is what
+        // RecordSyncOutcome persists into the sync log.
+        "'${failure.deviceName}' isn't on this network. Its saved addresses belong to a different " +
+            "one - bring both devices onto the same Wi-Fi, then tap Sync on both. If you're on " +
+            "guest or public Wi-Fi, it may block devices from reaching each other."
     is TransferFailure.SyncCancelled ->
         "Sync cancelled."
     else -> fallback.ifBlank { "Sync failed." }
