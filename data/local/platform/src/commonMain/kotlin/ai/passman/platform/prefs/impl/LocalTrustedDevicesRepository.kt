@@ -180,7 +180,22 @@ class LocalTrustedDevicesRepository(
         timestampMs: Long,
     ) {
         mutate("updateLastSync $name") { devices ->
-            devices.map { if (it.name == name) it.copy(lastHost = host, lastSyncedAt = timestampMs) else it }
+            devices.map {
+                if (it.name == name) {
+                    it.copy(
+                        lastHost = host,
+                        // Promoted only here, and only from a session that completed: this is the
+                        // one call site that knows a pinned handshake succeeded against `host`.
+                        // `updateHost` deliberately does not, because a typed address is a guess.
+                        knownHosts = (listOf(host) + it.knownHosts)
+                            .distinct()
+                            .take(TrustedDevice.MAX_KNOWN_HOSTS),
+                        lastSyncedAt = timestampMs,
+                    )
+                } else {
+                    it
+                }
+            }
         }
     }
 

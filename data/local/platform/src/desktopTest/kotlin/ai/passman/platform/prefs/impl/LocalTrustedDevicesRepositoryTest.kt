@@ -91,6 +91,102 @@ class LocalTrustedDevicesRepositoryTest {
         assertEquals(listOf(phone), devices.getAll(), "a remove under one account must not reach into another")
     }
 
+    /**
+     * A peer answers on a different address on every network its owner takes it to, and one stored
+     * `lastHost` is only ever right for the last one. `knownHosts` remembers the addresses a *pinned
+     * session actually succeeded on*, so returning to a network already synced on costs a probe
+     * rather than sixty seconds of retrying an address that cannot answer.
+     */
+    @Test
+    fun `updateLastSync promotes the winning address into knownHosts`() = runBlocking {
+        val factory = NamedStores()
+        val preferences = SwitchableUser("ster")
+        val devices = repository(factory, preferences)
+        devices.add(laptop, PairingOwner.current(preferences))
+
+        devices.updateLastSync(laptop.name, "10.0.0.9", 111L)
+
+        val stored = devices.getAll().single()
+        assertEquals("10.0.0.9", stored.lastHost)
+        assertEquals(listOf("10.0.0.9"), stored.knownHosts)
+    }
+
+    @Test
+    fun `knownHosts keeps the most recent first and caps at four`() = runBlocking {
+        val factory = NamedStores()
+        val preferences = SwitchableUser("ster")
+        val devices = repository(factory, preferences)
+        devices.add(laptop, PairingOwner.current(preferences))
+
+        listOf("10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5").forEachIndexed { i, host ->
+            devices.updateLastSync(laptop.name, host, i.toLong())
+        }
+
+        assertEquals(
+            listOf("10.0.0.5", "10.0.0.4", "10.0.0.3", "10.0.0.2"),
+            devices.getAll().single().knownHosts,
+            "most recent first, and the oldest falls off rather than growing without bound",
+        )
+    }
+
+    @Test
+    fun `re-syncing on a remembered address moves it to the front rather than duplicating it`() = runBlocking {
+        val factory = NamedStores()
+        val preferences = SwitchableUser("ster")
+        val devices = repository(factory, preferences)
+        devices.add(laptop, PairingOwner.current(preferences))
+
+        devices.updateLastSync(laptop.name, "10.0.0.1", 1L)
+        devices.updateLastSync(laptop.name, "10.0.0.2", 2L)
+        devices.updateLastSync(laptop.name, "10.0.0.1", 3L)
+
+        assertEquals(listOf("10.0.0.1", "10.0.0.2"), devices.getAll().single().knownHosts)
+    }
+
+    /**
+     * A record written before `knownHosts` existed has to keep working. The store decodes with
+     * `ignoreUnknownKeys` and the field is defaulted, so it reads back empty and `lastHost` is still
+     * tried first — no migration pass, and nothing to go wrong halfway through one.
+     */
+    @Test
+    fun `a record stored before knownHosts existed reads back with an empty list`() = runBlocking {
+        val factory = NamedStores()
+        val preferences = SwitchableUser("ster")
+        // Written by hand exactly as an older build would have: no knownHosts key at all.
+        factory.seedRaw(
+            STER_STORE,
+            """[{"name":"laptop","fingerprint":"AA:BB","lastHost":"10.0.0.4","lastSyncedAt":7}]""",
+        )
+        val devices = repository(factory, preferences)
+
+        val stored = devices.getAll().single()
+
+        assertEquals(emptyList(), stored.knownHosts)
+        assertEquals("10.0.0.4", stored.lastHost, "the address it did store still works")
+
+        // And the first successful sync starts the history rather than tripping over its absence.
+        devices.updateLastSync("laptop", "10.0.0.4", 8L)
+        assertEquals(listOf("10.0.0.4"), devices.getAll().single().knownHosts)
+    }
+
+    /**
+     * Deliberately asymmetric. A typed address is a *guess*, and a wrong guess that entered the
+     * proven set would be probed on every future sync forever.
+     */
+    @Test
+    fun `updateHost does not enter the proven set`() = runBlocking {
+        val factory = NamedStores()
+        val preferences = SwitchableUser("ster")
+        val devices = repository(factory, preferences)
+        devices.add(laptop, PairingOwner.current(preferences))
+
+        devices.updateHost(laptop.name, "10.0.0.9")
+
+        val stored = devices.getAll().single()
+        assertEquals("10.0.0.9", stored.lastHost)
+        assertEquals(emptyList(), stored.knownHosts, "a typed address is a guess, not a proven host")
+    }
+
     @Test
     fun `updateHost repoints only the named device and leaves everything else alone`() = runBlocking {
         val factory = NamedStores()
@@ -519,6 +615,19 @@ class LocalTrustedDevicesRepositoryTest {
                 .putString(DEVICES_KEY, Json.encodeToString(devices.toList()))
         }
 
+        /**
+         * Seeds a literal payload, for records an older build's schema would have written.
+         *
+         * The scope marker goes in too: an account store without it is *cleared* on first open (see
+         * `openAccountStore`), so a seed that omits it silently seeds nothing.
+         */
+        fun seedRaw(name: String, json: String) {
+            stores.getOrPut(name) { MapSettings() }.apply {
+                putString(SCOPE_MARKER, SCOPE_MARKER_VALUE)
+                putString(DEVICES_KEY, json)
+            }
+        }
+
         /** Makes the next [times] `clear()` calls on [name] fail, the way a prefs node can. */
         fun failClears(name: String, times: Int) {
             failingClears[name] = times
@@ -625,6 +734,11 @@ class LocalTrustedDevicesRepositoryTest {
     private companion object {
         const val LEGACY_STORE = "trusted_devices"
         const val STER_STORE = "trusted_devices_ster"
+
+        // Mirrored from LocalTrustedDevicesRepository, whose companion is private. An account store
+        // missing this marker is cleared on first open, so a raw seed without it seeds nothing.
+        const val SCOPE_MARKER = "__passman_account_scoped__"
+        const val SCOPE_MARKER_VALUE = "1"
         const val WORK_STORE = "trusted_devices_work"
         const val DEVICES_KEY = "devices"
         const val TIMEOUT_MS = 10_000L
