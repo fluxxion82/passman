@@ -72,4 +72,17 @@ class Ipv4SubnetTest {
         assertFalse(sameSubnet("192.168.1.256", "192.168.1.7", 24))
         assertFalse(sameSubnet("192.168.1.1.1", "192.168.1.7", 24))
     }
+
+    /**
+     * A leading zero is not a formatting nit. `inet_aton` and much of the networking world read
+     * `010` as octal 8 while a plain decimal parse reads 10, so accepting it means answering "same
+     * subnet" about an address the OS would resolve somewhere else.
+     */
+    @Test
+    fun aLeadingZeroOctetIsRefused() {
+        assertFalse(sameSubnet("010.4.1.9", "10.4.1.9", 24))
+        assertFalse(sameSubnet("001.002.003.004", "1.2.3.4", 24))
+        // A bare zero octet is still perfectly ordinary.
+        assertTrue(sameSubnet("10.0.0.5", "10.0.0.7", 24))
+    }
 }

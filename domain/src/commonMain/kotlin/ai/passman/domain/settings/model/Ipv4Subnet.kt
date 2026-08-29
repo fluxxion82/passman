@@ -38,6 +38,10 @@ private fun ipv4ToInt(literal: String): Int? {
         // Rejects "", "+1", "1e2", " 1" and anything non-decimal; toIntOrNull alone would accept a
         // leading sign, and an octet is unsigned by definition.
         if (part.isEmpty() || part.length > 3 || !part.all { it in '0'..'9' }) return null
+        // And rejects a leading zero, which is not a formatting nit: `inet_aton` and much of the
+        // networking world read `010` as octal 8 while this parser would read 10. Accepting it means
+        // answering "same subnet" about an address the OS would resolve somewhere else entirely.
+        if (part.length > 1 && part[0] == '0') return null
         val octet = part.toIntOrNull() ?: return null
         if (octet !in 0..255) return null
         value = (value shl 8) or octet
