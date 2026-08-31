@@ -50,6 +50,45 @@ class BiometricUnlockTest {
     )
     private val unlock = BiometricUnlock(bioAuthService = service, store = store)
 
+    /**
+     * A password change retires the enrolment, and until now a failure to do so was only logged.
+     *
+     * The blob and the key are removed independently, so a usable stale enrolment needs *both* to
+     * fail — but that is exactly the case that matters: the sealed copy holds the password that was
+     * just retired, and because keyrings are per-device and identity files never sync, that password
+     * is still live on the user's other devices. One fingerprint would hand it over after they
+     * deliberately rotated it.
+     *
+     * The key discard is the security-critical half: without the key the blob is inert. So it is
+     * retried rather than logged once.
+     */
+    @Test
+    fun `a failed key discard is retried so the stale blob cannot be opened`() = runBlocking {
+        assertIs<Outcome.Success<Unit>>(unlock.enroll(user, masterPassword))
+        service.failNextDiscards(1)
+
+        unlock.disable(user)
+
+        assertFalse(service.hasKey(alias), "the retry has to actually destroy the key")
+        assertNull(store.read(user))
+    }
+
+    /** And when the retry also fails, the caller is told rather than left believing it worked. */
+    @Test
+    fun `disable reports that it could not finish`() = runBlocking {
+        assertIs<Outcome.Success<Unit>>(unlock.enroll(user, masterPassword))
+        service.failNextDiscards(Int.MAX_VALUE)
+
+        assertFalse(unlock.disable(user), "an unfinished disable must not look like a finished one")
+    }
+
+    @Test
+    fun `disable reports success when it finished`() = runBlocking {
+        assertIs<Outcome.Success<Unit>>(unlock.enroll(user, masterPassword))
+
+        assertTrue(unlock.disable(user))
+    }
+
     @Test
     fun `unlock returns the password that was enrolled`() = runBlocking {
         assertIs<Outcome.Success<Unit>>(unlock.enroll(user, masterPassword))

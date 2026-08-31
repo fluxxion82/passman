@@ -12,6 +12,7 @@ import ai.passman.keystore.KeystoreClient
 import ai.passman.keystore.LowPbePkcs12Writer
 import ai.passman.keystore.model.Keystore
 import ai.passman.platform.crypto.JvmSecureRandomService
+import ai.passman.platform.prefs.BiometricUnlockStore
 import ai.passman.platform.prefs.EncryptionSettingsFactory
 import ai.passman.platform.prefs.impl.LocalBiometricUnlockPreferences
 import ai.passman.platform.repository.BiometricUnlock
@@ -125,6 +126,7 @@ class KeyringBootstrapTest {
     private val user = "alice"
     private val loginPassword = "correct horse battery staple"
     private val newPassword = "a second correct horse"
+    private val bioAlias = "passman.biometric-unlock.$user"
 
     @BeforeTest
     fun setUp() {
@@ -773,6 +775,146 @@ class KeyringBootstrapTest {
         assertIs<Outcome.Error>(outcome)
         assertTrue(repository.biometricUnlockState(user).enrolled)
         assertIs<Outcome.Success<AppUser>>(repository().bioLogin(user))
+    }
+
+    /**
+     * A recovered password the credential check rejects as *invalid* is proof the sealed copy is
+     * stale: it holds a password this account no longer uses. `bioLogin` retires the enrolment on
+     * that proof, because a stale sealed copy is not a broken convenience — it is the password the
+     * user rotated away from, which (keyrings being per-device, identity files never syncing) is
+     * still the live password on their other devices, recoverable here with one fingerprint.
+     */
+    @Test
+    fun `bioLogin retires the enrolment when the sealed password no longer verifies`() = runBlocking<Unit> {
+        val repository = repository()
+        assertIs<Outcome.Success<AppUser>>(signup(repository))
+        assertIs<Outcome.Success<Unit>>(repository.enable(user, loginPassword))
+        repository.logout()
+        // The password was changed on another device and the new credential synced here; the
+        // wrapped copy still seals the old one.
+        prefs.credentials[user] = credentialFor(newPassword)
+
+        val outcome = repository().bioLogin(user)
+
+        assertIs<Outcome.Error>(outcome)
+        assertEquals(AuthFailure.InvalidPassword, outcome.cause)
+        assertNull(vaultSession().current, "a rejected recovered password must not open a session")
+        assertNull(biometricStore.read(user), "the stale wrapped password must not stay recoverable")
+        assertFalse(bioAuth.hasKey(bioAlias), "the hardware key goes with it")
+        assertFalse(repository.biometricUnlockState(user).enrolled)
+
+        // And the next attempt reports not-set-up instead of prompting for an unlock that can only
+        // be rejected again.
+        val next = repository().bioLogin(user)
+        assertIs<Outcome.Error>(next)
+        assertEquals(AuthFailure.BioAuthNotSetUp, next.cause)
+    }
+
+    /**
+     * Only *invalid* retires it. A missing credential says nothing about whether the sealed copy is
+     * right — this is the restore drill, or a preferences store that lost a write — and clearing on
+     * it would throw away a working enrolment over a transient fault.
+     */
+    @Test
+    fun `a bioLogin refused for a missing credential leaves the enrolment alone`() = runBlocking<Unit> {
+        val repository = repository()
+        assertIs<Outcome.Success<AppUser>>(signup(repository))
+        assertIs<Outcome.Success<Unit>>(repository.enable(user, loginPassword))
+        repository.logout()
+        prefs.credentials.remove(user)
+
+        val outcome = repository().bioLogin(user)
+
+        assertIs<Outcome.Error>(outcome)
+        assertEquals(AuthFailure.NoStoredCredentials, outcome.cause)
+        assertNotNull(biometricStore.read(user), "a fault that is not a wrong password must not cost the enrolment")
+        assertTrue(bioAuth.hasKey(bioAlias))
+
+        // Left *working*, not merely present: put the credential back and the same enrolment signs in.
+        prefs.credentials[user] = credentialFor(loginPassword)
+        assertIs<Outcome.Success<AppUser>>(repository().bioLogin(user))
+    }
+
+    /**
+     * Same rule past the credential check: the recovered password *verified*, so the sealed copy is
+     * the right one, and whatever broke afterwards — here the keyring, standing in for any storage
+     * fault — is not a reason to lose it.
+     */
+    @Test
+    fun `a bioLogin that fails after the credential check leaves the enrolment alone`() = runBlocking<Unit> {
+        val repository = repository()
+        assertIs<Outcome.Success<AppUser>>(signup(repository))
+        assertIs<Outcome.Success<Unit>>(repository.enable(user, loginPassword))
+        repository.logout()
+        val keyringBefore = keyringFile().readBytes()
+        keyringFile().writeBytes(keyringBefore.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() })
+
+        val outcome = repository().bioLogin(user)
+
+        assertIs<Outcome.Error>(outcome)
+        assertIs<AuthFailure.GeneralAuthFailure>(outcome.cause, "a keyring fault is not an invalid password")
+        assertNotNull(biometricStore.read(user))
+        assertTrue(bioAuth.hasKey(bioAlias))
+
+        // The fault passes, the enrolment still works.
+        keyringFile().writeBytes(keyringBefore)
+        assertIs<Outcome.Success<AppUser>>(repository().bioLogin(user))
+    }
+
+    /** The unchanged case stated positively: a fingerprint that works is not a reason to forget it. */
+    @Test
+    fun `a successful bioLogin leaves the enrolment in place`() = runBlocking<Unit> {
+        val repository = repository()
+        assertIs<Outcome.Success<AppUser>>(signup(repository))
+        assertIs<Outcome.Success<Unit>>(repository.enable(user, loginPassword))
+        repository.logout()
+
+        assertIs<Outcome.Success<AppUser>>(repository().bioLogin(user))
+
+        assertNotNull(biometricStore.read(user))
+        assertTrue(bioAuth.hasKey(bioAlias))
+        assertTrue(repository.biometricUnlockState(user).enrolled)
+        repository.logout()
+        assertIs<Outcome.Success<AppUser>>(repository().bioLogin(user))
+    }
+
+    /**
+     * The end-to-end shape of the hole the retirement closes.
+     *
+     * A password change retires the enrolment best-effort — the change has already committed, so a
+     * clear that fails cannot fail the change. Wedge *both* halves of that clear (the blob remove
+     * and both key-discard attempts) and the change leaves the old master password sealed on disk
+     * under a live key: recoverable with one fingerprint, and still the live password on the user's
+     * other devices. Nothing on the change path ever tries again — the next `bioLogin` is what
+     * retires it, off the proof that the recovered password no longer verifies.
+     */
+    @Test
+    fun `the next bioLogin retires an enrolment a password change could not`() = runBlocking<Unit> {
+        val store = FlakyBiometricStore(biometricStore)
+        biometricUnlock = BiometricUnlock(bioAuthService = bioAuth, store = store)
+        val repository = repository()
+        assertIs<Outcome.Success<AppUser>>(signup(repository))
+        assertIs<Outcome.Success<Unit>>(repository.enable(user, loginPassword))
+        store.failRemoves = 1
+        bioAuth.failNextDiscards(2) // the attempt and its retry — a keystore wedged for the duration
+
+        val changed = repository.changeUserPassword(loginPassword, newPassword)
+
+        assertIs<Outcome.Success<AppUser>>(changed)
+        prefs.upsert(changed.value) // the ChangeUserPassword use case persists the new credential
+        // The bug state, as a precondition: the change committed, and the password the user just
+        // rotated away from is still one fingerprint from recovery.
+        val survivor = biometricUnlock.unlock(user)
+        assertIs<Outcome.Success<String>>(survivor)
+        assertEquals(loginPassword, survivor.value, "fixture precondition: the old password survived the change")
+
+        val outcome = repository().bioLogin(user)
+
+        assertIs<Outcome.Error>(outcome)
+        assertEquals(AuthFailure.InvalidPassword, outcome.cause)
+        assertNull(biometricStore.read(user), "the backstop must finish what the change could not")
+        assertFalse(bioAuth.hasKey(bioAlias))
+        assertFalse(repository.biometricUnlockState(user).enrolled)
     }
 
     /**
@@ -1877,6 +2019,21 @@ class KeyringBootstrapTest {
             Outcome.Error("simulated failure", ai.passman.domain.keystore.exception.KeystoreFailure.ChangePasswordFailure)
         } else {
             delegate.reencodeIdentityStoreIfLegacy(username, keystoreDir, password)
+        }
+    }
+
+    /**
+     * Real store behaviour, except that [remove] can be made to fail — an encrypted-preferences
+     * write failing at exactly the moment a password change tries to retire the enrolment.
+     */
+    private class FlakyBiometricStore(private val delegate: BiometricUnlockStore) : BiometricUnlockStore by delegate {
+        var failRemoves = 0
+        override suspend fun remove(username: String) {
+            if (failRemoves > 0) {
+                failRemoves--
+                throw java.io.IOException("simulated preferences write failure")
+            }
+            delegate.remove(username)
         }
     }
 

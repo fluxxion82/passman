@@ -195,7 +195,25 @@ class LocalUserRepository(
             is Outcome.Error -> return unlocked
             is Outcome.Success -> unlocked.value
         }
-        return login(username, password)
+        val outcome = login(username, password)
+        // A recovered password that the credential check rejects is *proof* the sealed copy is
+        // stale — it sealed a password this account no longer uses. Retire it here rather than
+        // leaving it to be recovered again.
+        //
+        // This is the backstop for a password change whose `disable` could not finish. That path
+        // retries, but it commits either way, and if the keystore was wedged at that moment nothing
+        // else would ever clear the blob. Worth more than tidiness: the password it seals is the one
+        // the user just rotated away from, which — because keyrings are per-device and identity
+        // files never sync — is still live on their other devices.
+        //
+        // Only InvalidPassword. Every other failure (no stored credentials, a storage error) says
+        // nothing about whether the sealed copy is right, and clearing on those would throw away a
+        // working enrolment over a transient fault.
+        if (outcome is Outcome.Error && outcome.cause is AuthFailure.InvalidPassword) {
+            KLogger.w { "biometric unlock: the sealed password no longer verifies; retiring the enrolment" }
+            biometricUnlock.disable(username)
+        }
+        return outcome
     }
 
     /**
@@ -216,7 +234,15 @@ class LocalUserRepository(
         }
     }
 
-    override suspend fun disable(username: String) = biometricUnlock.disable(username)
+    /**
+     * The settings toggle. The result is deliberately dropped here and not on the password-change
+     * path: this one is user-initiated and self-correcting — a failure leaves the enrolment in
+     * place, `state()` reports it as still enrolled, and the switch the user just flipped comes back
+     * on. Nothing is stale, because the sealed password is still the current one.
+     */
+    override suspend fun disable(username: String) {
+        biometricUnlock.disable(username)
+    }
 
     override suspend fun enrolmentOffered(username: String): Boolean =
         biometricUnlock.enrolmentOffered(username)

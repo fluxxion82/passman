@@ -27,8 +27,15 @@ class FakeBioAuthService(
     /** Set to make the next (and every later) unlock fail with this reason. */
     var unlockFailure: BioAuthFailure? = null
 
-    /** Aliases whose key this service was asked to destroy, in order. */
+    /** Aliases whose key this service was asked to destroy, in order — attempts, not successes. */
     val discarded = mutableListOf<String>()
+
+    /** How many of the next [discard] calls should throw, the way a wedged keystore would. */
+    private var discardFailuresRemaining = 0
+
+    fun failNextDiscards(times: Int) {
+        discardFailuresRemaining = times
+    }
 
     /** The secrets [enroll] was handed, so a test can prove what was wrapped. */
     val enrolledSecrets = mutableListOf<String>()
@@ -61,6 +68,11 @@ class FakeBioAuthService(
 
     override suspend fun discard(alias: String) {
         discarded += alias
+        if (discardFailuresRemaining > 0) {
+            discardFailuresRemaining--
+            // A wedged keystore, which is the case that leaves a stale blob openable.
+            error("keystore unavailable")
+        }
         keys.remove(alias)
     }
 

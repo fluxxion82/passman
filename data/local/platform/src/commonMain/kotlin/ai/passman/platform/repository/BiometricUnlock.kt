@@ -114,8 +114,14 @@ class BiometricUnlock(
      * That order is not arbitrary. Blob-then-key means the worst interruption leaves a key nothing
      * points at, which is inert; key-then-blob leaves a blob that looks like a working enrolment and
      * fails at the sensor.
+     *
+     * @return whether the enrolment is genuinely gone. **Callers that retire an enrolment because
+     * the sealed password is no longer the right one must not ignore this.** A password change
+     * commits whether or not this succeeds, and a sealed copy that survives holds the password that
+     * was just retired — which, because keyrings are per-device and identity files never sync, is
+     * still the live password on the user's other devices.
      */
-    suspend fun disable(username: String) = clear(username)
+    suspend fun disable(username: String): Boolean = clear(username)
 
     /**
      * Whether [username] has already had its one chance to be offered enrolment.
@@ -128,18 +134,45 @@ class BiometricUnlock(
 
     suspend fun recordEnrolmentOffered(username: String) = store.recordEnrolmentOffered(username)
 
-    private suspend fun clear(username: String) {
-        runCatching { store.remove(username) }
+    /**
+     * @return true only when both halves are gone.
+     *
+     * The key discard is retried, and the blob removal is not, because they are not equally
+     * important. Without the key the blob is inert — it is unopenable ciphertext — so destroying the
+     * key is what actually retires an enrolment. A blob left behind with no key is the same inert
+     * residue an interrupted [clear] leaves, and the next [unlock] reports
+     * [BioAuthFailure.PermanentlyInvalidated] and clears it. A key left behind with a blob still on
+     * disk is the dangerous one, and is the case worth a second attempt.
+     */
+    private suspend fun clear(username: String): Boolean {
+        val blobRemoved = runCatching { store.remove(username) }
             .onFailure {
                 if (it is CancellationException) throw it
                 KLogger.e(it) { "biometric unlock: could not remove the stored enrolment for $username" }
             }
+            .isSuccess
+
+        var keyDiscarded = discardKey(username)
+        if (!keyDiscarded) {
+            keyDiscarded = discardKey(username)
+            if (!keyDiscarded) {
+                KLogger.e {
+                    "biometric unlock: the hardware key for $username survived two discard attempts. " +
+                        "If a stored blob also survived, the password it seals is still recoverable " +
+                        "with a biometric on this device."
+                }
+            }
+        }
+        return blobRemoved && keyDiscarded
+    }
+
+    private suspend fun discardKey(username: String): Boolean =
         runCatching { bioAuthService.discard(alias(username)) }
             .onFailure {
                 if (it is CancellationException) throw it
                 KLogger.e(it) { "biometric unlock: could not discard the hardware key for $username" }
             }
-    }
+            .isSuccess
 
     /**
      * One key per account, under a namespaced alias.
