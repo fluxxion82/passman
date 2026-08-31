@@ -66,14 +66,23 @@ class FakeBioAuthService(
         return BioAuthService.UnlockOutcome.Unlocked(plain)
     }
 
-    override suspend fun discard(alias: String) {
+    /**
+     * Fails by **returning false**, the way `AndroidBioAuthService` does — it catches its own
+     * `deleteEntry` failure and reports it rather than throwing.
+     *
+     * An earlier version of this fake threw instead, which made the retry above it look reachable
+     * when on Android it was not: `discard` returned normally after a failed deletion, so the caller
+     * saw success. A test double that fails in a way the real implementation cannot is worse than no
+     * test at all.
+     */
+    override suspend fun discard(alias: String): Boolean {
         discarded += alias
         if (discardFailuresRemaining > 0) {
             discardFailuresRemaining--
-            // A wedged keystore, which is the case that leaves a stale blob openable.
-            error("keystore unavailable")
+            return false
         }
         keys.remove(alias)
+        return true
     }
 
     private companion object {

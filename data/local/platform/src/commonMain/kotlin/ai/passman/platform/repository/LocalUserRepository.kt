@@ -41,6 +41,15 @@ import org.koin.mp.KoinPlatform
 private const val SALT_BYTES = 48
 
 /**
+ * The shortest hash or salt that could plausibly be a real credential.
+ *
+ * Only used to decide whether a verification *failure* is trustworthy enough to retire a biometric
+ * enrolment on — deliberately far below any real value, because the cost of guessing high is
+ * throwing away a working enrolment.
+ */
+private const val MIN_CREDENTIAL_BYTES = 16
+
+/**
  * The one form of a master password that ever reaches a KDF, a keyring wrap, or a biometric seal.
  *
  * `LoginUser` and `SignUpUser` `trim()` the typed password before calling in, so every credential on
@@ -209,7 +218,7 @@ class LocalUserRepository(
         // Only InvalidPassword. Every other failure (no stored credentials, a storage error) says
         // nothing about whether the sealed copy is right, and clearing on those would throw away a
         // working enrolment over a transient fault.
-        if (outcome is Outcome.Error && outcome.cause is AuthFailure.InvalidPassword) {
+        if (outcome is Outcome.Error && outcome.cause is AuthFailure.InvalidPassword && credentialIsWellFormed(username)) {
             KLogger.w { "biometric unlock: the sealed password no longer verifies; retiring the enrolment" }
             biometricUnlock.disable(username)
         }
@@ -427,9 +436,19 @@ class LocalUserRepository(
                 // the way here clears it; every failure path above leaves the old password current
                 // and the enrolment correct.
                 //
-                // Best-effort by design: the change has already committed and cannot be undone by a
-                // preferences write that failed, so a failure here is logged inside disable().
-                biometricUnlock.disable(user.userName)
+                // The change has already committed and cannot be undone by a preferences write that
+                // failed, so this cannot fail the operation — but it is not therefore ignorable. A
+                // surviving enrolment seals the password that was just rotated away, which is still
+                // the live password on this user's other devices, and one fingerprint hands it over.
+                // `bioLogin` retires it on its next use; this line says so loudly in the meantime,
+                // because "next use" may never come for someone who always types their password.
+                if (!biometricUnlock.disable(user.userName)) {
+                    KLogger.e {
+                        "biometric unlock: could not retire the enrolment after a password change. " +
+                            "The previous password may still be recoverable with a biometric on this " +
+                            "device until the next biometric login retires it."
+                    }
+                }
 
                 Outcome.Success(changed)
             }
@@ -958,6 +977,36 @@ class LocalUserRepository(
         val salt = secureRandom.nextBytes(SALT_BYTES)
         val hash = passwordHasher.derive(password, salt, params)
         return Password(hash = encodeBase64(hash), salt = encodeBase64(salt), kdf = params)
+    }
+
+    /**
+     * Whether [username]'s stored credential is intact enough for a verification result to mean
+     * anything.
+     *
+     * `verifyPassword` maps a blank hash or salt to "does not verify", which reaches the caller as
+     * [AuthFailure.InvalidPassword] — indistinguishable from an actually wrong password. That is the
+     * right answer for *logging in*, and the wrong basis for **throwing an enrolment away**: a
+     * corrupt credential record would destroy a sealed copy of what is still the user's current
+     * password, costing them a re-enrolment over a fault that has nothing to do with biometrics.
+     *
+     * Missing entirely counts as malformed too. Absence is already reported as
+     * [AuthFailure.NoStoredCredentials] rather than `InvalidPassword`, so this is belt and braces
+     * against that ordering ever changing.
+     */
+    private suspend fun credentialIsWellFormed(username: String): Boolean {
+        val stored = userPreferences.getStoredCredentials(username) ?: return false
+        if (stored.hash.isBlank() || stored.salt.isBlank()) return false
+        // Blank is not the only shape corruption takes. A truncated hash still decodes, still
+        // derives, and still fails `constantTimeEquals` on size — reaching here as InvalidPassword
+        // exactly like a wrong password would. Undecodable or implausibly short material is
+        // therefore refused too.
+        //
+        // What this cannot catch, and does not pretend to: corruption that preserves the length. A
+        // same-length wrong hash is indistinguishable from a wrong password by construction, and no
+        // check here can separate them.
+        val decoded = runCatching { decodeBase64(stored.hash) to decodeBase64(stored.salt) }.getOrNull()
+            ?: return false
+        return decoded.first.size >= MIN_CREDENTIAL_BYTES && decoded.second.size >= MIN_CREDENTIAL_BYTES
     }
 
     /** Verify [password] against [stored] using the params it was derived under (null = legacy PBKDF2). */

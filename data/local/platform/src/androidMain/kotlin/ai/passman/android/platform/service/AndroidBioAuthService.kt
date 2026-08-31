@@ -144,12 +144,16 @@ internal class AndroidBioAuthService(
         }
     }
 
-    override suspend fun discard(alias: String) {
+    override suspend fun discard(alias: String): Boolean =
         withContext(coroutinesContextFacade.io) {
+            // Reported, not swallowed. This used to log a warning and return, which made a failed
+            // deletion indistinguishable from a successful one — so a caller retiring an enrolment
+            // whose sealed password had just been rotated away could not tell that the key survived,
+            // and neither could it retry.
             runCatching { keyStore.deleteEntry(alias) }
                 .onFailure { KLogger.w(it) { "biometric unlock: could not delete the key for this account" } }
+                .isSuccess
         }
-    }
 
     /**
      * Show the system prompt with [cipher] bound to it, and hand back the authorised cipher.

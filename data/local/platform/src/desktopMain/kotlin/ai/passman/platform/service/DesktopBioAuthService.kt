@@ -20,5 +20,6 @@ internal class DesktopBioAuthService : BioAuthService {
     override suspend fun unlock(alias: String, wrapped: WrappedSecret): BioAuthService.UnlockOutcome =
         BioAuthService.UnlockOutcome.Failed(BioAuthFailure.Unavailable)
 
-    override suspend fun discard(alias: String) = Unit
+    /** Nothing was ever created, so nothing can fail to be destroyed. */
+    override suspend fun discard(alias: String): Boolean = true
 }

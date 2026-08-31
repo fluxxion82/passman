@@ -82,6 +82,26 @@ class BiometricUnlockTest {
         assertFalse(unlock.disable(user), "an unfinished disable must not look like a finished one")
     }
 
+    /**
+     * Both halves, not just the interesting one. An earlier version returned only the key result,
+     * which no test caught — the two are independent and "gone" means both.
+     */
+    @Test
+    fun `disable reports failure when the blob survives even though the key went`() = runBlocking {
+        assertIs<Outcome.Success<Unit>>(unlock.enroll(user, masterPassword))
+        val wedged = BiometricUnlock(bioAuthService = service, store = RefusingRemoveStore(store))
+
+        assertFalse(wedged.disable(user), "a blob left on disk is an unfinished disable")
+        assertFalse(service.hasKey(alias), "even though the key really did go")
+    }
+
+    /** A store whose `remove` refuses, the way a wedged preferences file would. */
+    private class RefusingRemoveStore(
+        private val delegate: ai.passman.platform.prefs.BiometricUnlockStore,
+    ) : ai.passman.platform.prefs.BiometricUnlockStore by delegate {
+        override suspend fun remove(username: String) = error("preferences unavailable")
+    }
+
     @Test
     fun `disable reports success when it finished`() = runBlocking {
         assertIs<Outcome.Success<Unit>>(unlock.enroll(user, masterPassword))

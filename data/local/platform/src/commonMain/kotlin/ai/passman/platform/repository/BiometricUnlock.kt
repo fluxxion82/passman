@@ -166,13 +166,18 @@ class BiometricUnlock(
         return blobRemoved && keyDiscarded
     }
 
+    /**
+     * Both halves matter: a keystore can fail by throwing *or* by reporting it could not delete.
+     * Treating "did not throw" as success is what made an earlier version of this retry unreachable
+     * on Android, whose `discard` caught its own failure and returned normally.
+     */
     private suspend fun discardKey(username: String): Boolean =
         runCatching { bioAuthService.discard(alias(username)) }
             .onFailure {
                 if (it is CancellationException) throw it
                 KLogger.e(it) { "biometric unlock: could not discard the hardware key for $username" }
             }
-            .isSuccess
+            .getOrDefault(false)
 
     /**
      * One key per account, under a namespaced alias.

@@ -784,6 +784,33 @@ class KeyringBootstrapTest {
      * user rotated away from, which (keyrings being per-device, identity files never syncing) is
      * still the live password on their other devices, recoverable here with one fingerprint.
      */
+    /**
+     * A corrupt credential record verifies as "wrong password" — `verifyPassword` maps a blank hash
+     * or salt to false, which reaches the caller as `InvalidPassword`, indistinguishable from an
+     * actually wrong one.
+     *
+     * That is the right answer for logging in and the wrong basis for throwing an enrolment away:
+     * the sealed copy may still hold the user's current password, and destroying it costs them a
+     * re-enrolment over a fault that has nothing to do with biometrics.
+     */
+    @Test
+    fun `a bioLogin refused because the credential record is corrupt leaves the enrolment alone`() = runBlocking<Unit> {
+        val repository = repository()
+        assertIs<Outcome.Success<AppUser>>(signup(repository))
+        assertIs<Outcome.Success<Unit>>(repository.enable(user, loginPassword))
+        val before = assertNotNull(biometricStore.read(user))
+
+        // A blank hash is what a damaged credential store looks like from here, and `verifyPassword`
+        // reports it as "does not verify" — the same answer a genuinely wrong password gets.
+        prefs.upsert(AppUser.LoggedIn(user, credentialFor(loginPassword).copy(hash = "")))
+
+        val outcome = repository.bioLogin(user)
+
+        assertIs<Outcome.Error>(outcome)
+        assertEquals(before, biometricStore.read(user), "a corrupt record must not cost the enrolment")
+        assertTrue(bioAuth.hasKey(bioAlias), "nor the hardware key")
+    }
+
     @Test
     fun `bioLogin retires the enrolment when the sealed password no longer verifies`() = runBlocking<Unit> {
         val repository = repository()

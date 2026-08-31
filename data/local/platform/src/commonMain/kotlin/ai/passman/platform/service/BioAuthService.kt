@@ -46,8 +46,16 @@ interface BioAuthService {
     /** Prompt, and on a match unseal [wrapped] with [alias]'s key. */
     suspend fun unlock(alias: String, wrapped: WrappedSecret): UnlockOutcome
 
-    /** Destroy [alias]'s key. Silent about an alias that has none. */
-    suspend fun discard(alias: String)
+    /**
+     * Destroy [alias]'s key. Silent about an alias that has none.
+     *
+     * @return whether the key is genuinely gone. **Report a failure rather than swallowing it.**
+     * Without its key a stored blob is inert ciphertext, so destroying the key is what actually
+     * retires an enrolment — a caller retiring one because its sealed password is no longer valid
+     * needs to know whether that happened, and can retry. An implementation that logs and returns
+     * normally makes the retirement unverifiable and the retry unreachable.
+     */
+    suspend fun discard(alias: String): Boolean
 
     sealed interface EnrollOutcome {
         data class Enrolled(val wrapped: WrappedSecret) : EnrollOutcome
