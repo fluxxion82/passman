@@ -27,8 +27,9 @@ internal interface MacSecurityApi {
     /**
      * Seal [plaintext] to [tag]'s public key.
      *
-     * Also promptless — public-key encryption needs no authorisation. Verified on hardware: a
-     * 19-byte payload produces a 96-byte ECIES blob with no Touch ID sheet.
+     * Also promptless — public-key encryption needs no authorisation. Verified on hardware: the
+     * ECIES blob is `plaintext + 81` bytes (65-byte uncompressed ephemeral P-256 point, the
+     * ciphertext, a 16-byte GCM tag — 100 bytes for a 19-byte payload) with no Touch ID sheet.
      */
     fun seal(tag: String, plaintext: ByteArray): NativeOutcome<ByteArray>
 

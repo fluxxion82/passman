@@ -21,6 +21,9 @@ import ai.passman.platform.repository.LocalUserRepository
 import ai.passman.platform.repository.PasswordEntryIdentity
 import ai.passman.platform.service.BioAuthService
 import ai.passman.platform.service.DesktopBioAuthService
+import ai.passman.platform.service.mac.DesktopBiometryStateStore
+import ai.passman.platform.service.mac.JnaMacSecurityApi
+import ai.passman.platform.service.mac.MacosBioAuthService
 import ai.passman.platform.service.DesktopQrCodeService
 import ai.passman.platform.service.DesktopSettingsService
 import ai.passman.platform.service.DesktopSystemClipboard
@@ -82,7 +85,23 @@ val platformModule = module {
     }
     single<SettingsService> { DesktopSettingsService(clipboard = get()) }
     single<QrCodeService> { DesktopQrCodeService() }
-    single<BioAuthService> { DesktopBioAuthService() }
+    // Selected by OS, because the shared code above this cannot be: `BioAuthService` is one binding
+    // and desktop is three platforms. macOS has a Secure Enclave; Windows Hello would need its own
+    // implementation (a signing key, so a different construction entirely); Linux has no way to gate
+    // key *use* on a fingerprint at all — `fprintd` can only answer a boolean, which is exactly the
+    // design `BioAuthService` was rewritten to forbid. The stub reports `NoHardware`, which hides
+    // the setting rather than offering one that can never work.
+    single<BioAuthService> {
+        if (isMacOs()) {
+            MacosBioAuthService(
+                api = JnaMacSecurityApi(),
+                stateStore = DesktopBiometryStateStore(encryptedFactory = get()),
+                coroutinesContextFacade = get(),
+            )
+        } else {
+            DesktopBioAuthService()
+        }
+    }
     single<BiometricUnlockStore> {
         LocalBiometricUnlockPreferences(encryptedFactory = get(), coroutinesContextFacade = get())
     }
@@ -158,3 +177,14 @@ val platformModule = module {
         )
     }
 }
+
+/**
+ * Whether this JVM is on macOS.
+ *
+ * Deliberately a name check rather than anything cleverer: the alternative is constructing the
+ * Secure Enclave binding to find out, and `Native.load` of a framework that does not exist throws
+ * from a Koin factory — which would take the whole graph down on Windows and Linux rather than
+ * quietly reporting no hardware.
+ */
+private fun isMacOs(): Boolean =
+    System.getProperty("os.name").orEmpty().lowercase().startsWith("mac")
