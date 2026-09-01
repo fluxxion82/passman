@@ -199,7 +199,11 @@ open class LoginViewModel(
                 // a string this account has never had and every later unlock would fail the
                 // credential check.
                 val outcome = setBiometricUnlock(SetBiometricUnlock.Request.Enable(password.trim()))
-                if (outcome is Outcome.Error) KLogger.d { "biometric enrolment refused: ${outcome.message}" }
+                // Not debug. The user pressed a button that says enable, and a refusal here leaves
+                // no trace anywhere they will look — the screen moves on and the settings toggle is
+                // simply off, which reads as never having asked. That is how a total failure of
+                // desktop enrolment went unnoticed until someone opened settings and tried again.
+                if (outcome is Outcome.Error) KLogger.w { "biometric enrolment refused: ${outcome.message}" }
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (failure: Exception) {
