@@ -72,7 +72,22 @@ internal class MacosBioAuthService(
     /** Serialises enrolment per instance; see [enroll] for the interleaving it prevents. */
     private val enrolLock = Mutex()
 
+    /**
+     * Whether the Enclave will actually refuse this build's key use without a biometric.
+     *
+     * Measured once — it is a property of how this process is signed and which keychain it can
+     * reach, neither of which changes while it runs — and measured at all because
+     * `SecKeyCreateRandomKey` reports success for a key whose access control was thrown away. See
+     * [MacSecurityApi.biometricGateEnforced].
+     */
+    private val gateEnforced: Boolean by lazy { api.biometricGateEnforced() }
+
     override suspend fun canAuthenticate(): BiometricAvailability = onIo {
+        // NoHardware rather than Unavailable, for the reason DesktopBioAuthService gives: there is
+        // nothing to try later. A build that cannot hold the access control will not start being
+        // able to, so the settings row is hidden rather than left there to fail on every press.
+        // The Touch ID sensor is real; what is missing is this process's ability to make it matter.
+        if (!gateEnforced) return@onIo BiometricAvailability.NoHardware
         when (api.biometryStatus()) {
             BiometryStatus.Available -> BiometricAvailability.Available
             BiometryStatus.NotEnrolled -> BiometricAvailability.NotEnrolled
@@ -87,6 +102,11 @@ internal class MacosBioAuthService(
         // then leaves the first holding ciphertext for a key that no longer exists — an enrolment
         // that looks made and can never open.
         enrolLock.withLock {
+            // Refused rather than made unprotected. An enrolment here would seal the master password
+            // under a key anything can use, and hand the user a fingerprint prompt as evidence that
+            // it could not.
+            if (!gateEnforced) return@withLock BioAuthService.EnrollOutcome.Failed(BioAuthFailure.Unavailable)
+
             // Read before anything is created. Without a baseline there is no way to tell later
             // that the fingerprint set changed, and a dead enrolment would report itself as
             // "try again" forever — see [unlock].
@@ -130,6 +150,16 @@ internal class MacosBioAuthService(
         // A missing baseline means this enrolment predates the snapshot or its store was lost;
         // either way invalidation can no longer be told from an ordinary failure, and an enrolment
         // that can never report itself retired is worse than one asked to be made again.
+        // An enrolment made before this build could tell — the gate was assumed, not measured — is
+        // a sealed copy of the master password with nothing guarding it. Destroyed rather than
+        // offered, and destroyed rather than merely refused, because leaving it costs the user a
+        // secret they believe is protected.
+        if (!gateEnforced) {
+            KLogger.e { "biometric unlock: this build cannot enforce the biometric; retiring this enrolment" }
+            retire(alias)
+            return@onIo BioAuthService.UnlockOutcome.Failed(BioAuthFailure.PermanentlyInvalidated)
+        }
+
         val recorded = stateStore.read(alias)
         val current = api.biometryStateHash()
         if (recorded == null) {

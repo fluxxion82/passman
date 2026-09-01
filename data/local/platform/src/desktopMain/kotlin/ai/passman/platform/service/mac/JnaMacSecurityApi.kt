@@ -116,6 +116,7 @@ internal class JnaMacSecurityApi : MacSecurityApi {
     private val selInit = selector("init")
     private val selRelease = selector("release")
     private val selInvalidate = selector("invalidate")
+    private val selSetInteractionNotAllowed = selector("setInteractionNotAllowed:")
     private val selCanEvaluatePolicyError = selector("canEvaluatePolicy:error:")
     private val selEvaluatedPolicyDomainState = selector("evaluatedPolicyDomainState")
     private val selLength = selector("length")
@@ -135,6 +136,11 @@ internal class JnaMacSecurityApi : MacSecurityApi {
     /** `objc_msgSend` for `-(void)` methods with no arguments. */
     private fun msgSendVoid(receiver: Pointer, sel: Pointer) {
         msgSend.invokeVoid(arrayOf<Any>(receiver, sel))
+    }
+
+    /** `objc_msgSend` for exactly `-(void)setFlag:(BOOL)value`. */
+    private fun msgSendVoidBool(receiver: Pointer, sel: Pointer, value: Boolean) {
+        msgSend.invokeVoid(arrayOf<Any>(receiver, sel, if (value) 1.toByte() else 0.toByte()))
     }
 
     /** `objc_msgSend` for `-(NSInteger)`/`-(NSUInteger)` getters. */
@@ -186,6 +192,7 @@ internal class JnaMacSecurityApi : MacSecurityApi {
     private val kSecAttrAccessibleWhenUnlockedThisDeviceOnly = secConstant("kSecAttrAccessibleWhenUnlockedThisDeviceOnly")
     private val kSecReturnRef = secConstant("kSecReturnRef")
     private val kSecUseDataProtectionKeychain = secConstant("kSecUseDataProtectionKeychain")
+    private val kSecUseAuthenticationContext = secConstant("kSecUseAuthenticationContext")
     private val eciesAlgorithm = secConstant("kSecKeyAlgorithmECIESEncryptionCofactorVariableIVX963SHA256AESGCM")
 
     private val kCFBooleanTrue = cfConstant("kCFBooleanTrue")
@@ -328,6 +335,14 @@ internal class JnaMacSecurityApi : MacSecurityApi {
 
     override fun unseal(tag: String, blob: ByteArray, reason: String): NativeOutcome<ByteArray> =
         guarded("unseal") { unsealImpl(tag, blob) }
+
+    override fun biometricGateEnforced(): Boolean = try {
+        biometricGateEnforcedImpl()
+    } catch (t: Throwable) {
+        // Unmeasurable is not permission to assume it works.
+        KLogger.e { "biometricGateEnforced: self-test failed: ${t::class.simpleName}: ${t.message}" }
+        false
+    }
 
     override fun deleteKey(tag: String): Boolean = try {
         deleteKeyImpl(tag)
@@ -512,6 +527,73 @@ internal class JnaMacSecurityApi : MacSecurityApi {
         return false
     }
 
+    /**
+     * Build a key the way an enrolment does, then try to open it with interaction refused.
+     *
+     * The tag is fixed and the key is torn down in a `finally`, so a crashed run leaves at most one
+     * stray key that the next run deletes before creating its own. Nothing of the user's is touched:
+     * the self-test never names an account's tag.
+     */
+    private fun biometricGateEnforcedImpl(): Boolean {
+        try {
+            if (createKeyImpl(SELF_TEST_TAG) is NativeOutcome.Failure) {
+                KLogger.w { "biometric unlock: no key could be created for the self-test" }
+                return false
+            }
+            val sealed = sealImpl(SELF_TEST_TAG, SELF_TEST_PLAINTEXT)
+            if (sealed !is NativeOutcome.Success) {
+                KLogger.w { "biometric unlock: the self-test key would not seal" }
+                return false
+            }
+            val opened = openWithoutInteraction(SELF_TEST_TAG, sealed.value)
+            if (opened) {
+                KLogger.e {
+                    "biometric unlock: this build cannot enforce a biometric on Secure Enclave key " +
+                        "use — a key created with biometryCurrentSet opened with no authentication. " +
+                        "The access control is dropped by the keychain this process can reach, which " +
+                        "needs a signed app with the entitlement to use the data-protection keychain. " +
+                        "Biometric unlock stays off rather than becoming a prompt with nothing behind it."
+                }
+            }
+            return !opened
+        } finally {
+            deleteKeyImpl(SELF_TEST_TAG)
+        }
+    }
+
+    /**
+     * True when [blob] opened *without* any authentication happening.
+     *
+     * `setInteractionNotAllowed:` is what keeps this promptless: with it set, an operation that
+     * would need the user cannot ask and fails instead. So a success here is not "the user
+     * authenticated quickly", it is "nothing was required".
+     */
+    private fun openWithoutInteraction(tag: String, blob: ByteArray): Boolean = cfScope { scope ->
+        val context = newLaContext() ?: return@cfScope false
+        try {
+            msgSendVoidBool(context, selSetInteractionNotAllowed, true)
+            val query = scope.own(
+                cfDict(
+                    kSecClass to kSecClassKey,
+                    kSecAttrApplicationTag to scope.own(cfData(tag.toByteArray(Charsets.UTF_8))),
+                    kSecReturnRef to kCFBooleanTrue,
+                    kSecUseDataProtectionKeychain to kCFBooleanFalse,
+                    kSecUseAuthenticationContext to context,
+                ),
+            )
+            val result = PointerByReference()
+            if (sec.SecItemCopyMatching(query, result) != ERR_SEC_SUCCESS) return@cfScope false
+            val privateKey = result.value?.let { scope.own(it) } ?: return@cfScope false
+            val data = scope.own(cfData(blob))
+            val error = PointerByReference()
+            val opened = sec.SecKeyCreateDecryptedData(privateKey, eciesAlgorithm, data, error)
+            error.value?.let { scope.own(it) }
+            opened?.let { scope.own(it) } != null
+        } finally {
+            releaseLaContext(context)
+        }
+    }
+
     private fun biometryStatusImpl(): BiometryStatus = inAutoreleasePool {
         val context = newLaContext() ?: return@inAutoreleasePool BiometryStatus.Unavailable
         try {
@@ -580,6 +662,10 @@ internal class JnaMacSecurityApi : MacSecurityApi {
         const val JVM_DOMAIN = "ai.passman.jna"
 
         const val ERR_SEC_SUCCESS = 0
+
+        /** Never an account's tag: the self-test must not be able to touch a real enrolment. */
+        const val SELF_TEST_TAG = "ai.passman.biometric-unlock.self-test"
+        val SELF_TEST_PLAINTEXT = "self-test".toByteArray()
 
         /** Enough to clear any tag a bug could realistically have duplicated into. */
         const val MAX_DELETE_PASSES = 16

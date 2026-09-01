@@ -40,6 +40,26 @@ internal interface MacSecurityApi {
      */
     fun unseal(tag: String, blob: ByteArray, reason: String): NativeOutcome<ByteArray>
 
+    /**
+     * Whether this process can actually make the Enclave refuse a key use without a biometric.
+     *
+     * Not a capability question — a measurement, and it has to be one. `SecKeyCreateRandomKey`
+     * accepts an access control with `biometryCurrentSet` and reports success whether or not the
+     * constraint is kept: against the legacy keychain the ACL is silently dropped, the stored key
+     * carries no access control at all, and every later decrypt succeeds with no prompt. Nothing in
+     * the creation path says so. The only honest way to know is to build a key exactly as [enroll]
+     * does, seal to it, and try to open it with interaction refused — a key that is genuinely gated
+     * cannot be opened that way, and one that is not opens immediately.
+     *
+     * Promptless in both outcomes, because interaction is refused rather than merely unlikely.
+     *
+     * False means this build cannot offer biometric unlock at all. It is not a degraded mode: a
+     * sealed master password behind an ungated key is a copy of the password with a prompt drawn
+     * over it, which is exactly the arrangement [ai.passman.platform.service.BioAuthService] was
+     * rewritten to stop the app from shipping.
+     */
+    fun biometricGateEnforced(): Boolean
+
     /** Destroy [tag]'s key. True when it is gone, including when there was nothing to delete. */
     fun deleteKey(tag: String): Boolean
 

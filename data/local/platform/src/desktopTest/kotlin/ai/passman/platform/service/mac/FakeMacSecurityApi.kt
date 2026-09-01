@@ -32,6 +32,16 @@ internal class FakeMacSecurityApi(
 
     override fun biometryStatus(): BiometryStatus = status
 
+    /**
+     * True by default, because every other test is about a machine where the gate is real.
+     *
+     * Settable so the one test that matters can model the machine where it is not: an Enclave that
+     * accepts `biometryCurrentSet` and then never enforces it.
+     */
+    var gateEnforced: Boolean = true
+
+    override fun biometricGateEnforced(): Boolean = gateEnforced
+
     override fun createKey(tag: String): NativeOutcome<Unit> {
         createFailure?.let { return it }
         keys[tag] = nextMask++
