@@ -37,10 +37,37 @@ class BiometricUnlock(
     private val store: BiometricUnlockStore,
 ) {
 
-    suspend fun state(username: String): BiometricUnlockState = BiometricUnlockState(
-        availability = availability(),
-        enrolled = store.read(username) != null,
-    )
+    /**
+     * Also where an enrolment this platform can no longer enforce gets destroyed.
+     *
+     * It cannot wait for the next [unlock]: an unenforceable platform reports no hardware, which
+     * hides the button, so the unlock that would have retired the blob never happens and a sealed
+     * master password nothing is guarding stays on disk indefinitely. This is the first thing the
+     * login screen asks about an account, so it is where the account gets cleaned up.
+     *
+     * Keyed on [BioAuthService.enrolmentsAreEnforceable] and deliberately not on availability. A
+     * closed laptop lid reports no hardware too, and destroying a working enrolment because someone
+     * docked their machine would be a bug of the same shape as the one this prevents, pointed the
+     * other way.
+     */
+    suspend fun state(username: String): BiometricUnlockState {
+        val enrolled = store.read(username) != null
+        if (enrolled && !enforceable()) {
+            KLogger.e { "biometric unlock: this platform can no longer enforce enrolments; destroying $username's" }
+            clear(username)
+            return BiometricUnlockState(availability = availability(), enrolled = false)
+        }
+        return BiometricUnlockState(availability = availability(), enrolled = enrolled)
+    }
+
+    /** A failure to decide is answered "enforceable": no unverified answer may destroy an enrolment. */
+    private suspend fun enforceable(): Boolean =
+        runCatching { bioAuthService.enrolmentsAreEnforceable() }
+            .onFailure {
+                if (it is CancellationException) throw it
+                KLogger.e(it) { "biometric unlock: could not tell whether enrolments are enforceable" }
+            }
+            .getOrDefault(true)
 
     /** The device half of [state], for callers with no account to ask about yet. */
     suspend fun availability(): BiometricAvailability = bioAuthService.canAuthenticate()

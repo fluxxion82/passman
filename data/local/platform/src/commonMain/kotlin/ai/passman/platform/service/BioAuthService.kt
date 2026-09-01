@@ -43,6 +43,23 @@ interface BioAuthService {
      */
     suspend fun enroll(alias: String, secret: ByteArray): EnrollOutcome
 
+    /**
+     * Whether an enrolment made on this platform can still be *enforced* by it.
+     *
+     * Distinct from [canAuthenticate], and the distinction is the point. That answers "could a
+     * prompt run", which a sensor being busy or a laptop lid being shut can change from one minute
+     * to the next; an enrolment must survive those. This answers "if the key were used right now,
+     * would the platform actually demand a biometric", which for a given build does not change at
+     * all — and when it is false the stored blob is a copy of the master password with nothing
+     * guarding it, so keeping it is worse than losing the setting.
+     *
+     * Defaulted true because on every platform that can hold the constraint at all, an enrolment
+     * that exists is an enrolment that is enforced. Only an implementation that can find itself
+     * unable to enforce one needs to say so — and it has to *measure* that rather than infer it
+     * from an API call succeeding.
+     */
+    suspend fun enrolmentsAreEnforceable(): Boolean = true
+
     /** Prompt, and on a match unseal [wrapped] with [alias]'s key. */
     suspend fun unlock(alias: String, wrapped: WrappedSecret): UnlockOutcome
 

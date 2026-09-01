@@ -82,6 +82,8 @@ internal class MacosBioAuthService(
      */
     private val gateEnforced: Boolean by lazy { api.biometricGateEnforced() }
 
+    override suspend fun enrolmentsAreEnforceable(): Boolean = onIo { gateEnforced }
+
     override suspend fun canAuthenticate(): BiometricAvailability = onIo {
         // NoHardware rather than Unavailable, for the reason DesktopBioAuthService gives: there is
         // nothing to try later. A build that cannot hold the access control will not start being

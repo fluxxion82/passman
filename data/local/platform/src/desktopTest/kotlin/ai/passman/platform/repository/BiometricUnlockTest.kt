@@ -7,6 +7,7 @@ import ai.passman.domain.user.models.BiometricAvailability
 import ai.passman.platform.prefs.EncryptionSettingsFactory
 import ai.passman.platform.prefs.impl.LocalBiometricUnlockPreferences
 import ai.passman.platform.service.BioAuthFailure
+import ai.passman.platform.service.BioAuthService
 import com.russhwolf.settings.MapSettings
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
@@ -355,5 +356,64 @@ class BiometricUnlockTest {
         override val default: CoroutineContext = Dispatchers.Unconfined
         override val unconfined: CoroutineContext = Dispatchers.Unconfined
         override val errorHandler: CoroutineContext = Dispatchers.Unconfined
+    }
+
+    // --- enrolments the platform can no longer enforce ------------------------------------------
+
+    /**
+     * The blob has to go without waiting for an unlock, because the unlock will never come.
+     *
+     * A platform that cannot enforce the constraint reports no hardware, the login screen hides the
+     * button, and the retirement that lives in `unlock` becomes unreachable — leaving a sealed
+     * master password that anything able to reach the key can open. Asking about the account is the
+     * last remaining moment to notice.
+     */
+    @Test
+    fun `an enrolment the platform cannot enforce is destroyed when the account is asked about`() = runBlocking {
+        val unlock = BiometricUnlock(bioAuthService = service, store = store)
+        assertIs<Outcome.Success<Unit>>(unlock.enroll(user, masterPassword))
+
+        service.enrolmentsEnforceable = false
+        val state = unlock.state(user)
+
+        assertFalse(state.enrolled, "an enrolment that guards nothing must not be reported as one")
+        assertNull(store.read(user), "the sealed password must be gone, not merely unreported")
+        assertFalse(service.hasKey(alias), "the key must go too")
+    }
+
+    /**
+     * And a working enrolment must survive the states that merely look like it.
+     *
+     * A closed laptop lid reports no hardware exactly as an unenforceable build does. Destroying an
+     * enrolment because someone docked their machine is the same bug pointed the other way, and it
+     * costs the user their setting for nothing.
+     */
+    @Test
+    fun `an enrolment survives the sensor being unavailable`() = runBlocking {
+        val unlock = BiometricUnlock(bioAuthService = service, store = store)
+        assertIs<Outcome.Success<Unit>>(unlock.enroll(user, masterPassword))
+
+        service.availability = BiometricAvailability.NoHardware
+        val state = unlock.state(user)
+
+        assertTrue(state.enrolled, "the enrolment is still enforced; only the sensor is out of reach")
+        assertNotNull(store.read(user))
+        Unit
+    }
+
+    /** An unanswerable question must not destroy anything either. */
+    @Test
+    fun `an enrolment survives a failure to decide whether it is enforceable`() = runBlocking {
+        val throwing = object : BioAuthService by service {
+            override suspend fun enrolmentsAreEnforceable(): Boolean = error("cannot tell")
+        }
+        val enrolling = BiometricUnlock(bioAuthService = service, store = store)
+        assertIs<Outcome.Success<Unit>>(enrolling.enroll(user, masterPassword))
+
+        val state = BiometricUnlock(bioAuthService = throwing, store = store).state(user)
+
+        assertTrue(state.enrolled)
+        assertNotNull(store.read(user))
+        Unit
     }
 }

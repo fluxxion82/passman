@@ -18,6 +18,14 @@ class FakeBioAuthService(
     var availability: BiometricAvailability = BiometricAvailability.Available,
 ) : BioAuthService {
 
+    /**
+     * True by default: on a platform that can hold the constraint, an enrolment that exists is
+     * enforced. Settable for the build that cannot, where the stored blob guards nothing.
+     */
+    var enrolmentsEnforceable: Boolean = true
+
+    override suspend fun enrolmentsAreEnforceable(): Boolean = enrolmentsEnforceable
+
     /** The aliases that currently hold a key, and the mask each one seals with. */
     private val keys = mutableMapOf<String, Byte>()
 
