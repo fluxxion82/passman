@@ -97,7 +97,25 @@ compose.desktop {
                 runtimeEntitlementsFile.set(project.file("macos-runtime-entitlements.plist"))
 
                 if (provisioningProfileValue != null) {
-                    provisioningProfile.set(project.file(provisioningProfileValue))
+                    // Staged through the build directory rather than handed over as-is, because two
+                    // things about the path matter and neither is obvious from a failure.
+                    //
+                    // The bundle needs the profile at `Contents/embedded.provisionprofile` exactly;
+                    // the plugin copies it in under whatever name it already has, and a profile
+                    // under any other name is both ignored by macOS and an unsigned stray that
+                    // makes codesign refuse the bundle outright. And jpackage receives its
+                    // arguments in a file it splits on whitespace, so a path with a space in it —
+                    // which is every profile Xcode manages, under "Provisioning Profiles" —
+                    // arrives truncated as a file that does not exist.
+                    //
+                    // Copying fixes both: any name, any path, one correct result.
+                    val stagedProfile = tasks.register<Copy>("stageProvisioningProfile") {
+                        from(provisioningProfileValue) { rename { "embedded.provisionprofile" } }
+                        into(layout.buildDirectory.dir("signing"))
+                    }
+                    provisioningProfile.set(
+                        layout.file(stagedProfile.map { it.destinationDir.resolve("embedded.provisionprofile") }),
+                    )
                 } else {
                     logger.warn(
                         "[apps:desk] passmanProvisioningProfile not set — the app will be signed with " +
