@@ -1,0 +1,214 @@
+package ai.passman.platform.service.mac
+
+import ai.passman.domain.user.models.BiometricAvailability
+import ai.passman.platform.service.BioAuthFailure
+import ai.passman.platform.service.BioAuthService
+import ai.passman.platform.service.WrappedSecret
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
+import kotlinx.coroutines.runBlocking
+
+/**
+ * The decidable half of Touch ID unlock: which native failure means what, and what happens to a
+ * key when an enrolment goes wrong.
+ *
+ * None of this needs a Mac. That is the point of [MacSecurityApi] — the Enclave calls sit behind it
+ * and everything worth pinning sits above.
+ */
+class MacosBioAuthServiceTest {
+
+    private val alias = "passman.biometric-unlock.alice"
+    private val secret = "correct horse battery staple".encodeToByteArray()
+    private val api = FakeMacSecurityApi()
+    private val state = InMemoryBiometryState()
+    private val service = MacosBioAuthService(api, state)
+
+    // --- availability ---------------------------------------------------------------------------
+
+    @Test
+    fun `availability maps each platform answer to its own case`() = runBlocking {
+        assertEquals(BiometricAvailability.Available, service.canAuthenticate())
+
+        api.status = BiometryStatus.NotEnrolled
+        assertEquals(BiometricAvailability.NotEnrolled, service.canAuthenticate())
+
+        api.status = BiometryStatus.NoHardware
+        assertEquals(BiometricAvailability.NoHardware, service.canAuthenticate())
+
+        api.status = BiometryStatus.Unavailable
+        assertEquals(BiometricAvailability.Unavailable, service.canAuthenticate())
+    }
+
+    // --- enrol ----------------------------------------------------------------------------------
+
+    @Test
+    fun `enrol seals under a fresh key and the blob opens again`() = runBlocking {
+        val enrolled = assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+
+        val opened = assertIs<BioAuthService.UnlockOutcome.Unlocked>(service.unlock(alias, enrolled.wrapped))
+        assertContentEquals(secret, opened.secret)
+    }
+
+    /**
+     * macOS ECIES carries its nonce inside the ciphertext, so there is no separate IV to store. The
+     * empty array is deliberate and the store round-trips it; a caller that assumed a non-empty IV
+     * would be wrong on this platform.
+     */
+    @Test
+    fun `the sealed secret carries no separate iv on this platform`() = runBlocking {
+        val enrolled = assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+
+        assertEquals(0, enrolled.wrapped.iv.size)
+        assertTrue(enrolled.wrapped.ciphertext.isNotEmpty())
+    }
+
+    /** Enrolling again must not leave the previous key behind for a blob that no longer exists. */
+    @Test
+    fun `enrolling twice replaces the key rather than accumulating them`() = runBlocking {
+        val first = assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+        val second = assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+
+        // The old blob was sealed to a key that no longer exists.
+        val stale = service.unlock(alias, first.wrapped)
+        assertIs<BioAuthService.UnlockOutcome.Unlocked>(service.unlock(alias, second.wrapped))
+        assertFalse(
+            stale is BioAuthService.UnlockOutcome.Unlocked &&
+                stale.secret.contentEquals(secret),
+            "a blob from the replaced key must not still open",
+        )
+    }
+
+    /**
+     * A half-made enrolment is worse than none: a key with nothing stored against it is a prompt
+     * that can never produce a password.
+     */
+    @Test
+    fun `a failed seal leaves no key behind`() = runBlocking {
+        api.sealFailure = NativeOutcome.Failure(OS_STATUS_DOMAIN, -25293, "nope")
+
+        assertIs<BioAuthService.EnrollOutcome.Failed>(service.enroll(alias, secret.copyOf()))
+
+        assertFalse(api.hasKey(alias), "the key created for this enrolment has to go with it")
+    }
+
+    @Test
+    fun `enrol records the biometric state it was made under`() = runBlocking {
+        api.stateHash = byteArrayOf(9, 9)
+
+        assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+
+        assertContentEquals(byteArrayOf(9, 9), state.read(alias))
+    }
+
+    // --- invalidation ---------------------------------------------------------------------------
+
+    /**
+     * The property the whole feature rests on. The Enclave enforces it; this asserts we *report* it
+     * correctly, because a dead key reported as "try again" is a button that fails forever.
+     */
+    @Test
+    fun `a changed fingerprint set retires the enrolment`() = runBlocking {
+        val enrolled = assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+        api.stateHash = byteArrayOf(4, 5, 6) // the user added a finger
+
+        val outcome = assertIs<BioAuthService.UnlockOutcome.Failed>(service.unlock(alias, enrolled.wrapped))
+
+        assertEquals(BioAuthFailure.PermanentlyInvalidated, outcome.reason)
+        assertFalse(api.hasKey(alias), "a key that can never satisfy its ACL again is cleaned up")
+    }
+
+    /** A blob whose key is gone is the same situation by a different route. */
+    @Test
+    fun `a missing key is reported as permanently invalidated`() = runBlocking {
+        val enrolled = assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+        api.deleteKey(alias)
+
+        val outcome = assertIs<BioAuthService.UnlockOutcome.Failed>(service.unlock(alias, enrolled.wrapped))
+
+        assertEquals(BioAuthFailure.PermanentlyInvalidated, outcome.reason)
+    }
+
+    /**
+     * Unknown state must not be read as changed state. If the platform will not say what the
+     * biometric set is, retiring the enrolment on that basis would destroy a working one.
+     */
+    @Test
+    fun `an unreadable biometric state does not retire anything`() = runBlocking {
+        val enrolled = assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+        api.stateHash = null
+
+        assertIs<BioAuthService.UnlockOutcome.Unlocked>(service.unlock(alias, enrolled.wrapped))
+        assertTrue(api.hasKey(alias))
+    }
+
+    // --- failure mapping ------------------------------------------------------------------------
+
+    @Test
+    fun `each native failure maps to the case whose remedy is different`() = runBlocking {
+        val enrolled = assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+
+        val cases = listOf(
+            Triple(LA_DOMAIN, -2L, BioAuthFailure.Cancelled),        // userCancel
+            Triple(LA_DOMAIN, -4L, BioAuthFailure.Cancelled),        // systemCancel
+            Triple(LA_DOMAIN, -9L, BioAuthFailure.Cancelled),        // appCancel
+            Triple(OS_STATUS_DOMAIN, -128L, BioAuthFailure.Cancelled), // errSecUserCanceled
+            Triple(LA_DOMAIN, -1L, BioAuthFailure.Failed),           // authenticationFailed
+            Triple(LA_DOMAIN, -8L, BioAuthFailure.Lockout),          // biometryLockout
+            Triple(LA_DOMAIN, -6L, BioAuthFailure.Unavailable),      // biometryNotAvailable
+            Triple(OS_STATUS_DOMAIN, -34018L, BioAuthFailure.Unavailable), // missing entitlement
+            Triple("com.example.unknown", 42L, BioAuthFailure.Failed), // never crash on a new code
+        )
+
+        for ((domain, code, expected) in cases) {
+            api.unsealFailure = NativeOutcome.Failure(domain, code, null)
+            val outcome = assertIs<BioAuthService.UnlockOutcome.Failed>(service.unlock(alias, enrolled.wrapped))
+            assertEquals(expected, outcome.reason, "$domain $code")
+        }
+    }
+
+    /** The prompt has to say what it is for; an unexplained system sheet is how users learn to click through. */
+    @Test
+    fun `the prompt carries a reason`() = runBlocking {
+        val enrolled = assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+        api.unsealReasons.clear()
+
+        service.unlock(alias, enrolled.wrapped)
+
+        assertTrue(api.unsealReasons.single().isNotBlank())
+    }
+
+    // --- discard --------------------------------------------------------------------------------
+
+    @Test
+    fun `discard reports whether the key is really gone`() = runBlocking {
+        assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+
+        assertTrue(service.discard(alias))
+        assertFalse(api.hasKey(alias))
+
+        api.deleteSucceeds = false
+        assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+        assertFalse(service.discard(alias), "a keystore that refused must not read as success")
+    }
+
+    @Test
+    fun `discard forgets the recorded biometric state too`() = runBlocking {
+        assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+
+        service.discard(alias)
+
+        assertEquals(null, state.read(alias), "state for a key that no longer exists is litter")
+    }
+}
+
+/** The state snapshot, in memory. Production keeps it in the desktop preferences. */
+internal class InMemoryBiometryState : BiometryStateStore {
+    private val values = mutableMapOf<String, ByteArray>()
+    override fun read(alias: String): ByteArray? = values[alias]
+    override fun write(alias: String, hash: ByteArray) { values[alias] = hash }
+    override fun remove(alias: String) { values.remove(alias) }
+}
