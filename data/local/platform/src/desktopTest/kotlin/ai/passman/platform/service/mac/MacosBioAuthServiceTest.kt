@@ -271,6 +271,50 @@ class MacosBioAuthServiceTest {
 
         assertEquals(null, state.read(alias), "state for a key that no longer exists is litter")
     }
+
+    // --- one machine, two builds ----------------------------------------------------------------
+
+    /**
+     * A debug build must not reach the key behind a release enrolment for the same account.
+     *
+     * Everything else per-variant is already separate — data directory, preferences node,
+     * credential-store master key — but the keychain access group comes from the entitlement, and
+     * both variants ship one of those. So the Enclave tag is the last thing that could collide, and
+     * it would: it is built from the account name, and the same name exists in both vaults.
+     * Enrolling in a debug build would replace the release build's key, and the next real unlock
+     * would report an enrolment retired by a build the user was only testing with.
+     *
+     * One fake Enclave serves both services here. Two would make the collision impossible and the
+     * test meaningless.
+     */
+    @Test
+    fun `a debug build's enrolment leaves a release build's key alone`() = runBlocking {
+        val shared = FakeMacSecurityApi()
+        val release = MacosBioAuthService(shared, InMemoryBiometryState())
+        val debug = MacosBioAuthService(shared, InMemoryBiometryState(), keyNamespace = "debug.")
+        val made = assertIs<BioAuthService.EnrollOutcome.Enrolled>(release.enroll(alias, secret.copyOf()))
+
+        assertIs<BioAuthService.EnrollOutcome.Enrolled>(debug.enroll(alias, secret.copyOf()))
+
+        assertIs<BioAuthService.UnlockOutcome.Unlocked>(release.unlock(alias, made.wrapped))
+        assertTrue(shared.hasKey(alias), "the release key must survive a debug enrolment")
+        assertTrue(shared.hasKey("debug.$alias"), "and the debug build must have its own")
+    }
+
+    /** And retiring one must not retire the other. */
+    @Test
+    fun `discarding in one build leaves the other build's key alone`() = runBlocking {
+        val shared = FakeMacSecurityApi()
+        val release = MacosBioAuthService(shared, InMemoryBiometryState())
+        val debug = MacosBioAuthService(shared, InMemoryBiometryState(), keyNamespace = "debug.")
+        assertIs<BioAuthService.EnrollOutcome.Enrolled>(release.enroll(alias, secret.copyOf()))
+        assertIs<BioAuthService.EnrollOutcome.Enrolled>(debug.enroll(alias, secret.copyOf()))
+
+        assertTrue(debug.discard(alias))
+
+        assertTrue(shared.hasKey(alias), "discarding a debug enrolment must not touch the release one")
+        assertFalse(shared.hasKey("debug.$alias"))
+    }
 }
 
 /** The state snapshot, in memory. Production keeps it in the desktop preferences. */

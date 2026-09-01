@@ -19,6 +19,7 @@ import ai.passman.platform.repository.LocalPasswordRepository
 import ai.passman.platform.repository.BiometricUnlock
 import ai.passman.platform.repository.LocalUserRepository
 import ai.passman.platform.repository.PasswordEntryIdentity
+import ai.passman.repo.DesktopProfile
 import ai.passman.platform.service.BioAuthService
 import ai.passman.platform.service.DesktopBioAuthService
 import ai.passman.platform.service.mac.DesktopBiometryStateStore
@@ -97,6 +98,10 @@ val platformModule = module {
                 api = JnaMacSecurityApi(),
                 stateStore = DesktopBiometryStateStore(encryptedFactory = get()),
                 coroutinesContextFacade = get(),
+                // Both variants carry the same keychain access group — it comes from the
+                // entitlement, which is one file — so this is the only thing keeping a debug
+                // enrolment from replacing the Enclave key behind a real one of the same name.
+                keyNamespace = if (get<DesktopProfile>().isDebug) "debug." else "",
             )
         } else {
             DesktopBioAuthService()

@@ -191,6 +191,14 @@ tasks.test {
 // A packaged distribution must never carry the debug variant: it would point real users at the
 // debug data dir and prefs node, and register log sinks that write account names and vault paths
 // to disk. Fail the build rather than produce that artifact.
+//
+// `createDistributable` is deliberately absent from this list, and the distinction it draws is
+// between an artifact that reaches other people and one that does not. It writes an .app into the
+// build directory and nothing else; every task that turns that into something installable is still
+// prod-only. Gating it too made the *signed* build prod-only, and signing is now the difference
+// between biometric unlock working and being quietly unenforceable — so testing the feature at all
+// meant running the real vault, which is a worse trade than this. `runDistributable` runs what
+// `createDistributable` built, so it follows the same rule.
 listOf(
     "package",
     "packageDmg",
@@ -201,7 +209,6 @@ listOf(
     "packageReleaseMsi",
     "packageReleaseDeb",
     "packageReleaseDistributionForCurrentOS",
-    "createDistributable",
     "createReleaseDistributable",
 ).forEach { taskName ->
     tasks.matching { it.name == taskName }.configureEach {

@@ -67,6 +67,17 @@ internal class MacosBioAuthService(
     private val api: MacSecurityApi,
     private val stateStore: BiometryStateStore,
     private val coroutinesContextFacade: CoroutinesContextFacade? = null,
+    /**
+     * Keeps one build's Enclave keys out of another's.
+     *
+     * Every other piece of per-variant state is already separated — data directory, preferences
+     * node, credential-store master key — but a keychain access group is granted by entitlement and
+     * both variants ship the same one, so the key tag is the only thing left that could collide.
+     * It would, too: the tag is `passman.biometric-unlock.<username>`, and the same account name
+     * exists in both vaults. Enrolling in one build would then replace the other's key and silently
+     * retire an enrolment in a vault it has no business touching.
+     */
+    private val keyNamespace: String = "",
 ) : BioAuthService {
 
     /** Serialises enrolment per instance; see [enroll] for the interleaving it prevents. */
@@ -115,7 +126,7 @@ internal class MacosBioAuthService(
             val baseline = api.biometryStateHash()
                 ?: return@withLock BioAuthService.EnrollOutcome.Failed(BioAuthFailure.Unavailable)
 
-            when (val created = api.createKey(alias)) {
+            when (val created = api.createKey(tag(alias))) {
                 is NativeOutcome.Failure -> {
                     // Deliberately no teardown. A failed create means no new key exists, so there is
                     // nothing of ours to clean up — and deleting the alias here would destroy the
@@ -126,7 +137,7 @@ internal class MacosBioAuthService(
                 is NativeOutcome.Success -> Unit
             }
 
-            when (val sealed = api.seal(alias, secret)) {
+            when (val sealed = api.seal(tag(alias), secret)) {
                 is NativeOutcome.Failure -> failedEnroll(alias, sealed)
                 is NativeOutcome.Success -> {
                     // Every failure past this point tears the key down, because from here a key
@@ -175,7 +186,7 @@ internal class MacosBioAuthService(
             return@onIo BioAuthService.UnlockOutcome.Failed(BioAuthFailure.PermanentlyInvalidated)
         }
 
-        when (val opened = api.unseal(alias, wrapped.ciphertext, PROMPT_REASON)) {
+        when (val opened = api.unseal(tag(alias), wrapped.ciphertext, PROMPT_REASON)) {
             is NativeOutcome.Success -> BioAuthService.UnlockOutcome.Unlocked(opened.value)
             is NativeOutcome.Failure -> {
                 val reason = opened.asBioAuthFailure()
@@ -188,8 +199,14 @@ internal class MacosBioAuthService(
     override suspend fun discard(alias: String): Boolean = onIo { retire(alias) }
 
     /** Key first, then the state that describes it — state for a key that is gone is only litter. */
+    /**
+     * The Enclave tag for [alias]. The state store is *not* namespaced here — it already lives in a
+     * per-variant preferences node, so adding a second qualifier would only make the key longer.
+     */
+    private fun tag(alias: String): String = "$keyNamespace$alias"
+
     private fun retire(alias: String): Boolean {
-        val gone = api.deleteKey(alias)
+        val gone = api.deleteKey(tag(alias))
         stateStore.remove(alias)
         return gone
     }
