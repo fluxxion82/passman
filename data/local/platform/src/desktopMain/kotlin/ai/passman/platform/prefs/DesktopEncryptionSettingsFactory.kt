@@ -45,7 +45,7 @@ class DesktopEncryptionSettingsFactory(
         val safeName = name.replace(Regex("[^A-Za-z0-9_.-]"), "_")
         val node = Preferences.userRoot().node("${profile.encryptedNodeName}/$safeName")
         migrateLegacyFlatNode(node)
-        return PreferencesSettings(EncryptedPreferences(masterKey, node))
+        return encryptedSettings(masterKey, node)
     }
 
     /**
@@ -261,12 +261,15 @@ internal class EncryptedPreferences(
     override fun putByteArray(p0: String?, p1: ByteArray?) = put(p0, p1.toString())
     override fun getByteArray(p0: String?, p1: ByteArray?): ByteArray? = get(p0, null)?.toByteArray() ?: p1
     /**
-     * Null for any key stored in the digested form — a digest does not invert.
+     * The decryptable key names, with null for any stored in the digested form.
      *
-     * Nothing in this codebase enumerates an encrypted store's keys; each one addresses its
-     * entries by name. If something ever needs to, it needs an index entry it writes itself, not
-     * this. Tolerating the undecryptable rather than throwing keeps a single long key from
-     * breaking an enumeration of all the others.
+     * A digest does not invert, so those names cannot be recovered here — which is exactly why no
+     * *read* may be built on this. [EncryptedPreferencesSettings] exists because the stock adapter
+     * was: it answered `getStringOrNull` by testing membership in this list, so a digested entry
+     * read back as absent however well it had been written.
+     *
+     * Tolerating the undecryptable rather than throwing keeps one long key from breaking an
+     * enumeration of all the others.
      */
     override fun keys(): Array<String?> =
         delegate.keys().map { runCatching { decryptWithIV(it) }.getOrNull() }.toTypedArray()
@@ -305,4 +308,57 @@ internal class EncryptedPreferences(
     override fun removeNodeChangeListener(p0: NodeChangeListener?) = delegate.removeNodeChangeListener(p0)
     override fun exportNode(p0: OutputStream?) = delegate.exportNode(p0)
     override fun exportSubtree(p0: OutputStream?) = delegate.exportSubtree(p0)
+}
+
+/**
+ * [Settings] over [EncryptedPreferences] that looks an entry up by name.
+ *
+ * `PreferencesSettings` answers every `get*OrNull` and `hasKey` with `key in delegate.keys()`,
+ * which over an encrypted store means decrypting every key name in the node on every read. That is
+ * wasteful, and over a store that can hold a *digested* name it is wrong: such a name does not
+ * decrypt, so it can never appear in that list and the entry reads back as absent no matter what
+ * was written. Desktop biometric unlock enrolled successfully and then reported itself invalidated
+ * at the next logout for precisely this reason — the recorded biometric state was written, and
+ * unreadable.
+ *
+ * Reading by name is also what the underlying store already does well: [EncryptedPreferences.get]
+ * re-derives the stored name from the key it is given.
+ *
+ * `keys` and `size` still enumerate, because that is what they mean. They cannot see digested
+ * entries; nothing addresses this store that way, and anything needing it needs an index of its
+ * own rather than this.
+ */
+/**
+ * The one place an encrypted store is assembled.
+ *
+ * Production reaches it through [DesktopEncryptionSettingsFactory.createEncrypted], which needs the
+ * platform credential store and so cannot run in a unit test; the tests reach it directly with a
+ * key of their own. Without a shared seam the two could drift — the tests passing against the right
+ * adapter while the app built the wrong one, which is exactly the failure that shipped.
+ */
+internal fun encryptedSettings(masterKey: Key, node: Preferences): Settings =
+    EncryptedPreferencesSettings(EncryptedPreferences(masterKey, node))
+
+internal class EncryptedPreferencesSettings(
+    private val prefs: Preferences,
+) : Settings by PreferencesSettings(prefs) {
+
+    override val keys: Set<String> get() = prefs.keys().filterNotNull().toSet()
+    override val size: Int get() = prefs.keys().size
+
+    override fun hasKey(key: String): Boolean = prefs.get(key, null) != null
+
+    override fun getStringOrNull(key: String): String? = prefs.get(key, null)
+
+    // Each mirrors the conversion its non-null counterpart in [EncryptedPreferences] performs, so
+    // a value round-trips the same way whichever accessor reads it.
+    override fun getIntOrNull(key: String): Int? = prefs.get(key, null)?.toIntOrNull()
+
+    override fun getLongOrNull(key: String): Long? = prefs.get(key, null)?.toLongOrNull()
+
+    override fun getFloatOrNull(key: String): Float? = prefs.get(key, null)?.toFloatOrNull()
+
+    override fun getDoubleOrNull(key: String): Double? = prefs.get(key, null)?.toDoubleOrNull()
+
+    override fun getBooleanOrNull(key: String): Boolean? = prefs.get(key, null)?.toBoolean()
 }
