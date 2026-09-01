@@ -17,6 +17,7 @@ import java.util.prefs.PreferenceChangeListener
 import java.util.prefs.Preferences
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
+import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.io.encoding.Base64
@@ -102,6 +103,10 @@ internal class EncryptedPreferences(
     private companion object {
         const val AES_GCM_NOPADDING = "AES/GCM/NoPadding"
         const val IV_SIZE_BYTES = 12
+        const val HMAC_SHA256 = "HmacSHA256"
+
+        /** Marks a key stored as a digest rather than as ciphertext. */
+        const val DIGEST_MARKER = "#h#"
         const val TAG_LENGTH_BIT = 128
 
         /**
@@ -141,9 +146,44 @@ internal class EncryptedPreferences(
         Base64.encode(iv + encryptedValue)
     }
 
+    /**
+     * The stored form of a preference *key*.
+     *
+     * Normally the key encrypted under a deterministic IV, so the same name always lands on the
+     * same entry and lookups work by re-encrypting. But `java.util.prefs` caps a key at
+     * [Preferences.MAX_KEY_LENGTH] characters and throws otherwise, and this encoding *grows* the
+     * name: `Base64(12-byte IV + name + 16-byte tag)` leaves room for only 32 characters of
+     * original key. Past that every write threw `IllegalArgumentException` — a store whose keys
+     * carry a username or a device id crosses that line on ordinary input, and the failure looks
+     * nothing like "the name was too long".
+     *
+     * So an over-long key falls back to a fixed-length keyed digest. Keyed, not a bare hash,
+     * because the point of encrypting names at all is that the file must not reveal which accounts
+     * exist: an unkeyed digest of `wrapped_<username>` can be confirmed by guessing the username,
+     * which is exactly what the encryption was hiding. HMAC under the same master key leaks no
+     * more than the ciphertext form does.
+     *
+     * Only the over-long keys change shape, so every entry written before this existed keeps its
+     * exact previous name and no migration is needed. The trade is that a digested key cannot be
+     * read back — see [keys].
+     */
     private fun encryptWithHashedIV(value: String?): String? {
-        val iv = value?.let { deterministicIv(it) }
-        return iv?.let { encryptWithIV(value, it) }
+        val iv = value?.let { deterministicIv(it) } ?: return null
+        val encrypted = encryptWithIV(value, iv) ?: return null
+        return if (encrypted.length <= Preferences.MAX_KEY_LENGTH) encrypted else digestedKey(value)
+    }
+
+    /**
+     * A fixed-length stand-in for a key too long to store encrypted.
+     *
+     * [DIGEST_MARKER] keeps the two forms apart by construction rather than by argument: a short
+     * key's ciphertext could in principle be the same length as a digest, and a prefix costs three
+     * characters out of the [Preferences.MAX_KEY_LENGTH] budget to remove the question entirely.
+     */
+    private fun digestedKey(value: String): String {
+        val material = requireNotNull(secretKey.encoded) { "the master key exposes no bytes to derive from" }
+        val mac = Mac.getInstance(HMAC_SHA256).apply { init(SecretKeySpec(material, HMAC_SHA256)) }
+        return DIGEST_MARKER + Base64.encode(mac.doFinal("$DIGEST_MARKER$value".toByteArray()))
     }
 
     private fun deterministicIv(value: String): ByteArray {
@@ -220,7 +260,16 @@ internal class EncryptedPreferences(
     override fun getDouble(p0: String?, p1: Double): Double = get(p0, null)?.toDouble() ?: p1
     override fun putByteArray(p0: String?, p1: ByteArray?) = put(p0, p1.toString())
     override fun getByteArray(p0: String?, p1: ByteArray?): ByteArray? = get(p0, null)?.toByteArray() ?: p1
-    override fun keys(): Array<String?> = delegate.keys().map { decryptWithIV(it) }.toTypedArray()
+    /**
+     * Null for any key stored in the digested form — a digest does not invert.
+     *
+     * Nothing in this codebase enumerates an encrypted store's keys; each one addresses its
+     * entries by name. If something ever needs to, it needs an index entry it writes itself, not
+     * this. Tolerating the undecryptable rather than throwing keeps a single long key from
+     * breaking an enumeration of all the others.
+     */
+    override fun keys(): Array<String?> =
+        delegate.keys().map { runCatching { decryptWithIV(it) }.getOrNull() }.toTypedArray()
     override fun childrenNames(): Array<String> = delegate.childrenNames()
     override fun parent(): Preferences = delegate.parent()
     override fun node(p0: String?): Preferences = delegate.node(p0)
