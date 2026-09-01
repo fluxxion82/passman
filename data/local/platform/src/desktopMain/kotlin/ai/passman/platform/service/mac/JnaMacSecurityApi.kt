@@ -97,7 +97,18 @@ internal interface SecurityFrameworkLib : Library {
  *   [NativeOutcome.Failure] carrying the real CFError domain and code, and JVM-side surprises are
  *   caught and folded into a synthetic domain that the mapping upstream treats as retryable.
  */
-internal class JnaMacSecurityApi : MacSecurityApi {
+internal class JnaMacSecurityApi(
+    /**
+     * Prefixes the self-test tag, for the same reason [MacosBioAuthService] prefixes account tags:
+     * two builds share one keychain access group. The self-test creates and deletes its key inside
+     * a single call, so a collision needs both builds running at once — but when it happens one
+     * build tears down the other's key mid-test, the measurement comes back false, and a working
+     * feature switches itself off for reasons nothing in the logs would explain.
+     */
+    private val keyNamespace: String = "",
+) : MacSecurityApi {
+
+    private val selfTestTag = "$keyNamespace$SELF_TEST_TAG"
 
     private val cf: CoreFoundationLib = Native.load("CoreFoundation", CoreFoundationLib::class.java)
     private val sec: SecurityFrameworkLib = Native.load("Security", SecurityFrameworkLib::class.java)
@@ -561,16 +572,16 @@ internal class JnaMacSecurityApi : MacSecurityApi {
      */
     private fun biometricGateEnforcedImpl(): Boolean {
         try {
-            if (createKeyImpl(SELF_TEST_TAG) is NativeOutcome.Failure) {
+            if (createKeyImpl(selfTestTag) is NativeOutcome.Failure) {
                 KLogger.w { "biometric unlock: no key could be created for the self-test" }
                 return false
             }
-            val sealed = sealImpl(SELF_TEST_TAG, SELF_TEST_PLAINTEXT)
+            val sealed = sealImpl(selfTestTag, SELF_TEST_PLAINTEXT)
             if (sealed !is NativeOutcome.Success) {
                 KLogger.w { "biometric unlock: the self-test key would not seal" }
                 return false
             }
-            val opened = openWithoutInteraction(SELF_TEST_TAG, sealed.value)
+            val opened = openWithoutInteraction(selfTestTag, sealed.value)
             if (opened) {
                 KLogger.e {
                     "biometric unlock: this build cannot enforce a biometric on Secure Enclave key " +
@@ -582,7 +593,7 @@ internal class JnaMacSecurityApi : MacSecurityApi {
             }
             return !opened
         } finally {
-            deleteKeyImpl(SELF_TEST_TAG)
+            deleteKeyImpl(selfTestTag)
         }
     }
 

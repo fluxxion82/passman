@@ -94,14 +94,15 @@ val platformModule = module {
     // the setting rather than offering one that can never work.
     single<BioAuthService> {
         if (isMacOs()) {
+            val keyNamespace = if (get<DesktopProfile>().isDebug) "debug." else ""
             MacosBioAuthService(
-                api = JnaMacSecurityApi(),
+                api = JnaMacSecurityApi(keyNamespace = keyNamespace),
                 stateStore = DesktopBiometryStateStore(encryptedFactory = get()),
                 coroutinesContextFacade = get(),
                 // Both variants carry the same keychain access group — it comes from the
                 // entitlement, which is one file — so this is the only thing keeping a debug
                 // enrolment from replacing the Enclave key behind a real one of the same name.
-                keyNamespace = if (get<DesktopProfile>().isDebug) "debug." else "",
+                keyNamespace = keyNamespace,
             )
         } else {
             DesktopBioAuthService()
