@@ -66,9 +66,20 @@ class MacosBioAuthServiceTest {
         assertTrue(enrolled.wrapped.ciphertext.isNotEmpty())
     }
 
-    /** Enrolling again must not leave the previous key behind for a blob that no longer exists. */
+    /**
+     * Re-enrolling hands back a blob that opens, and the one it replaced stops opening.
+     *
+     * Scoped deliberately at what this level can actually decide. Whether the *key* is replaced is
+     * settled below [MacSecurityApi] by the keychain, and the fake replaces by construction — so
+     * this test would pass against an implementation that accumulated keys, and cannot be read as
+     * evidence that none does. It is not idle either: the service still has to seal under the new
+     * key and return the new blob rather than the old one.
+     *
+     * The replacement itself is enforced in `JnaMacSecurityApi.deleteKeyImpl` and checked against
+     * real hardware, because that is the only place the behaviour exists.
+     */
     @Test
-    fun `enrolling twice replaces the key rather than accumulating them`() = runBlocking {
+    fun `re-enrolling returns a blob that opens and retires the one before it`() = runBlocking {
         val first = assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
         val second = assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
 

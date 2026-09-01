@@ -214,10 +214,20 @@ internal class JnaMacSecurityApi : MacSecurityApi {
         }
     }
 
-    private inline fun <T> cfScope(block: (CfScope) -> T): T {
+    /**
+     * A CF ownership scope, inside an autorelease pool.
+     *
+     * The pool is here rather than at each call site because every native path in this file goes
+     * through this function, and the Security framework autoreleases on paths that look purely
+     * C-level: `SecKeyCreateDecryptedData` starts LocalAuthentication machinery in-process, which
+     * is Objective-C. Without a pool on the thread the runtime parks those objects in a
+     * placeholder pool that never drains, so a Dispatchers.IO thread accumulates them for as long
+     * as it lives. Ordering matters: the scope's own +1 releases run first, then the pool pops.
+     */
+    private inline fun <T> cfScope(block: (CfScope) -> T): T = inAutoreleasePool {
         val scope = CfScope()
         try {
-            return block(scope)
+            block(scope)
         } finally {
             scope.releaseAll()
         }
@@ -344,9 +354,20 @@ internal class JnaMacSecurityApi : MacSecurityApi {
 
     private fun createKeyImpl(tag: String): NativeOutcome<Unit> = cfScope { scope ->
         // "Replacing any existing one": a second permanent key under the same tag would make every
-        // later lookup ambiguous, so the old one goes first. Not-found is fine; a delete failing
-        // for a real reason will resurface as the create failing.
-        deleteKeyImpl(tag)
+        // later lookup ambiguous, so the old one goes first. This used to ignore the result on the
+        // theory that a failed delete resurfaces as the create failing. It does not — a create
+        // under an occupied tag succeeds, leaving two keys and an ambiguous lookup. Refusing here
+        // is what keeps the tag single-valued.
+        if (!deleteKeyImpl(tag)) {
+            // Not an OSStatus failure: an `errSecItemNotFound` here would be read upstream as
+            // PermanentlyInvalidated and tell the user their enrolment is gone for good. A tag
+            // that would not clear is a retry, and the synthetic domain maps to exactly that.
+            return@cfScope NativeOutcome.Failure(
+                JVM_DOMAIN,
+                0,
+                "createKey: the existing key for this tag could not be removed",
+            )
+        }
 
         val aclError = PointerByReference()
         val acl = sec.SecAccessControlCreateWithFlags(
@@ -445,17 +466,50 @@ internal class JnaMacSecurityApi : MacSecurityApi {
         NativeOutcome.Success(cfDataToBytes(opened))
     }
 
-    private fun deleteKeyImpl(tag: String): Boolean = cfScope { scope ->
-        val query = scope.own(
-            cfDict(
-                kSecClass to kSecClassKey,
-                kSecAttrApplicationTag to scope.own(cfData(tag.toByteArray(Charsets.UTF_8))),
-                kSecUseDataProtectionKeychain to kCFBooleanFalse,
-            ),
-        )
-        val status = sec.SecItemDelete(query)
-        // Nothing to delete is the state the caller asked for.
-        status == ERR_SEC_SUCCESS || status.toLong() == ERR_SEC_ITEM_NOT_FOUND
+    /**
+     * Delete *every* key under [tag], and report honestly whether the tag ended up empty.
+     *
+     * One `SecItemDelete` is not enough. The keychain identifies a `kSecClassKey` item by its
+     * public-key hash, not by the application tag this code queries on, so several keys can live
+     * under one tag — a second `SecKeyCreateRandomKey` with the same tag succeeds rather than
+     * replacing — and a class-and-tag `SecItemDelete` then removes **one** of them and still
+     * returns `errSecSuccess`. Confirmed against this machine's Enclave: two keys, one delete,
+     * status 0, one key left standing.
+     *
+     * A single call would therefore answer "the tag is clear" while a key survives, which is wrong
+     * in both directions that matter. [copyKeyRef] takes the first match of an ambiguous lookup, so
+     * a survivor can be the key an unlock happens to find *after* the fingerprint matched — a
+     * prompt that succeeds and still cannot open the blob, every time. And `discard` promises the
+     * key is genuinely gone, which is the whole of what retires an enrolment.
+     *
+     * So: delete until the keychain says there is nothing left. The pass limit guards against a
+     * query that keeps matching and never deletes; hitting it means the tag's state is unknown, and
+     * reporting failure is the safe direction — a caller that retries costs a prompt, a caller
+     * wrongly told the key is gone leaves one behind.
+     */
+    private fun deleteKeyImpl(tag: String): Boolean {
+        repeat(MAX_DELETE_PASSES) {
+            val status = cfScope { scope ->
+                val query = scope.own(
+                    cfDict(
+                        kSecClass to kSecClassKey,
+                        kSecAttrApplicationTag to scope.own(cfData(tag.toByteArray(Charsets.UTF_8))),
+                        kSecUseDataProtectionKeychain to kCFBooleanFalse,
+                    ),
+                )
+                sec.SecItemDelete(query)
+            }
+            when {
+                // Nothing left to delete is the state the caller asked for.
+                status.toLong() == ERR_SEC_ITEM_NOT_FOUND -> return true
+                status != ERR_SEC_SUCCESS -> {
+                    KLogger.e { "deleteKey: the keychain refused to delete this tag's key (OSStatus $status)" }
+                    return false
+                }
+            }
+        }
+        KLogger.e { "deleteKey: keys under this tag kept reappearing after $MAX_DELETE_PASSES deletes" }
+        return false
     }
 
     private fun biometryStatusImpl(): BiometryStatus = inAutoreleasePool {
@@ -475,6 +529,11 @@ internal class JnaMacSecurityApi : MacSecurityApi {
             val error = errorOut.value ?: return@inAutoreleasePool BiometryStatus.Unavailable
             when (msgSendLong(error, selCode)) {
                 LA_ERROR_BIOMETRY_NOT_ENROLLED -> BiometryStatus.NotEnrolled
+                // `biometryNotAvailable` is not only "this Mac has no sensor" — a MacBook run
+                // closed on an external display reports it too, and the two are indistinguishable
+                // from here. Read as no-hardware, which hides the settings row: a sensorless Mac
+                // gets no row it could never switch on, and a docked MacBook gets the row back on
+                // opening the lid. Neither loses an enrolment; only the row goes away.
                 LA_ERROR_BIOMETRY_NOT_AVAILABLE -> BiometryStatus.NoHardware
                 else -> BiometryStatus.Unavailable
             }
@@ -521,6 +580,9 @@ internal class JnaMacSecurityApi : MacSecurityApi {
         const val JVM_DOMAIN = "ai.passman.jna"
 
         const val ERR_SEC_SUCCESS = 0
+
+        /** Enough to clear any tag a bug could realistically have duplicated into. */
+        const val MAX_DELETE_PASSES = 16
 
         /** LAPolicyDeviceOwnerAuthenticationWithBiometrics. */
         const val LA_POLICY_BIOMETRICS = 1L
