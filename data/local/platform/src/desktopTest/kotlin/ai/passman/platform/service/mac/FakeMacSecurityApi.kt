@@ -15,6 +15,8 @@ internal class FakeMacSecurityApi(
 ) : MacSecurityApi {
 
     private val keys = mutableMapOf<String, Byte>()
+    /** The biometric state each key was created under — the fake's stand-in for the ACL. */
+    private val keyState = mutableMapOf<String, ByteArray?>()
     private var nextMask: Byte = 1
 
     var stateHash: ByteArray? = byteArrayOf(1, 2, 3)
@@ -33,6 +35,7 @@ internal class FakeMacSecurityApi(
     override fun createKey(tag: String): NativeOutcome<Unit> {
         createFailure?.let { return it }
         keys[tag] = nextMask++
+        keyState[tag] = stateHash?.copyOf()
         return NativeOutcome.Success(Unit)
     }
 
@@ -46,6 +49,16 @@ internal class FakeMacSecurityApi(
         unsealReasons += reason
         unsealFailure?.let { return it }
         val mask = keys[tag] ?: return itemNotFound()
+        // `biometryCurrentSet`, modelled. A key created under one enrolled fingerprint set cannot be
+        // used once that set changes, and the Enclave reports it with the *ambiguous* code — the
+        // same one an ordinary mismatch gives. Without this the suite would pass against a key
+        // created with `biometryAny` or `userPresence`, which is to say against no security property
+        // at all; the service's own state comparison is what has to catch it first.
+        val createdUnder = keyState[tag]
+        val now = stateHash
+        if (createdUnder != null && now != null && !createdUnder.contentEquals(now)) {
+            return NativeOutcome.Failure(OS_STATUS_DOMAIN, ERR_SEC_AUTH_FAILED, "ACL no longer satisfiable")
+        }
         return NativeOutcome.Success(ByteArray(blob.size) { (blob[it].toInt() xor mask.toInt()).toByte() })
     }
 
@@ -53,6 +66,7 @@ internal class FakeMacSecurityApi(
         deleted += tag
         if (!deleteSucceeds) return false
         keys.remove(tag)
+        keyState.remove(tag)
         return true
     }
 

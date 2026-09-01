@@ -6,6 +6,8 @@ import ai.passman.logging.KLogger
 import ai.passman.platform.service.BioAuthFailure
 import ai.passman.platform.service.BioAuthService
 import ai.passman.platform.service.WrappedSecret
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** CFError domains. Classification is by domain first: both use small negative integers. */
@@ -13,6 +15,13 @@ internal const val LA_DOMAIN = "com.apple.LocalAuthentication"
 internal const val OS_STATUS_DOMAIN = "NSOSStatusErrorDomain"
 
 internal const val ERR_SEC_ITEM_NOT_FOUND = -25300L
+
+/**
+ * The ambiguous one. A key whose `biometryCurrentSet` ACL can no longer be satisfied reports this,
+ * and so does an ordinary "that was the wrong finger" — which is why invalidation is classified from
+ * the recorded biometric state rather than from the error.
+ */
+internal const val ERR_SEC_AUTH_FAILED = -25293L
 
 /** Where the biometric-state snapshot lives between sessions. Not a secret — a classification hint. */
 internal interface BiometryStateStore {
@@ -60,6 +69,9 @@ internal class MacosBioAuthService(
     private val coroutinesContextFacade: CoroutinesContextFacade? = null,
 ) : BioAuthService {
 
+    /** Serialises enrolment per instance; see [enroll] for the interleaving it prevents. */
+    private val enrolLock = Mutex()
+
     override suspend fun canAuthenticate(): BiometricAvailability = onIo {
         when (api.biometryStatus()) {
             BiometryStatus.Available -> BiometricAvailability.Available
@@ -70,19 +82,43 @@ internal class MacosBioAuthService(
     }
 
     override suspend fun enroll(alias: String, secret: ByteArray): BioAuthService.EnrollOutcome = onIo {
-        when (val created = api.createKey(alias)) {
-            is NativeOutcome.Failure -> return@onIo failedEnroll(alias, created)
-            is NativeOutcome.Success -> Unit
-        }
-        when (val sealed = api.seal(alias, secret)) {
-            is NativeOutcome.Failure -> failedEnroll(alias, sealed)
-            is NativeOutcome.Success -> {
-                // Recorded *after* the seal succeeded, so a failed enrolment leaves no state behind
-                // claiming a key that was torn down.
-                api.biometryStateHash()?.let { stateStore.write(alias, it) }
-                // No IV: macOS ECIES derives its nonce inside the KDF, so the whole sealed form is
-                // the ciphertext. The empty array is what the store round-trips.
-                BioAuthService.EnrollOutcome.Enrolled(WrappedSecret(sealed.value, ByteArray(0)))
+        // Serialised per alias. Two enrolments racing on one account can otherwise interleave so
+        // that the first seals against the second's replacement key, and a cleanup by the second
+        // then leaves the first holding ciphertext for a key that no longer exists — an enrolment
+        // that looks made and can never open.
+        enrolLock.withLock {
+            // Read before anything is created. Without a baseline there is no way to tell later
+            // that the fingerprint set changed, and a dead enrolment would report itself as
+            // "try again" forever — see [unlock].
+            val baseline = api.biometryStateHash()
+                ?: return@withLock BioAuthService.EnrollOutcome.Failed(BioAuthFailure.Unavailable)
+
+            when (val created = api.createKey(alias)) {
+                is NativeOutcome.Failure -> {
+                    // Deliberately no teardown. A failed create means no new key exists, so there is
+                    // nothing of ours to clean up — and deleting the alias here would destroy the
+                    // *previous*, working key when the failure happened before it was replaced.
+                    KLogger.e { "biometric unlock: could not create a key (${created.domain} ${created.code})" }
+                    return@withLock BioAuthService.EnrollOutcome.Failed(created.asBioAuthFailure())
+                }
+                is NativeOutcome.Success -> Unit
+            }
+
+            when (val sealed = api.seal(alias, secret)) {
+                is NativeOutcome.Failure -> failedEnroll(alias, sealed)
+                is NativeOutcome.Success -> {
+                    // Every failure past this point tears the key down, because from here a key
+                    // exists and an enrolment that cannot be completed must not leave one behind.
+                    val stored = runCatching { stateStore.write(alias, baseline) }
+                    if (stored.isFailure) {
+                        retire(alias)
+                        KLogger.e { "biometric unlock: could not record the biometric state" }
+                        return@withLock BioAuthService.EnrollOutcome.Failed(BioAuthFailure.Unavailable)
+                    }
+                    // No IV: macOS ECIES derives its nonce inside the KDF, so the whole sealed form
+                    // is the ciphertext. The empty array is what the store round-trips.
+                    BioAuthService.EnrollOutcome.Enrolled(WrappedSecret(sealed.value, ByteArray(0)))
+                }
             }
         }
     }
@@ -91,9 +127,17 @@ internal class MacosBioAuthService(
         // Checked before prompting, so a user whose enrolment is already dead is told so rather than
         // asked for a fingerprint that cannot help. Only a *positive* mismatch counts: an unreadable
         // state is not a changed one, and retiring on it would destroy a working enrolment.
+        // A missing baseline means this enrolment predates the snapshot or its store was lost;
+        // either way invalidation can no longer be told from an ordinary failure, and an enrolment
+        // that can never report itself retired is worse than one asked to be made again.
         val recorded = stateStore.read(alias)
         val current = api.biometryStateHash()
-        if (recorded != null && current != null && !recorded.contentEquals(current)) {
+        if (recorded == null) {
+            KLogger.w { "biometric unlock: no recorded biometric state for this enrolment; retiring it" }
+            retire(alias)
+            return@onIo BioAuthService.UnlockOutcome.Failed(BioAuthFailure.PermanentlyInvalidated)
+        }
+        if (current != null && !recorded.contentEquals(current)) {
             KLogger.i { "biometric unlock: the enrolled biometric set changed; retiring this enrolment" }
             retire(alias)
             return@onIo BioAuthService.UnlockOutcome.Failed(BioAuthFailure.PermanentlyInvalidated)
@@ -126,7 +170,7 @@ internal class MacosBioAuthService(
         return BioAuthService.EnrollOutcome.Failed(failure.asBioAuthFailure())
     }
 
-    private suspend fun <T> onIo(block: () -> T): T =
+    private suspend fun <T> onIo(block: suspend () -> T): T =
         coroutinesContextFacade?.let { withContext(it.io) { block() } } ?: block()
 
     private companion object {

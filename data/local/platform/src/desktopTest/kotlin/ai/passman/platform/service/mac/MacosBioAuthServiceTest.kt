@@ -95,6 +95,63 @@ class MacosBioAuthServiceTest {
         assertFalse(api.hasKey(alias), "the key created for this enrolment has to go with it")
     }
 
+    /**
+     * A failed create must not take the enrolment that was already working.
+     *
+     * The teardown on a failed enrolment exists for a key that *was* made and cannot be completed.
+     * A create that never produced one is the opposite case: there is nothing of ours to remove, and
+     * removing the alias anyway destroys the previous key — turning a transient failure into a lost
+     * enrolment the user must notice and rebuild.
+     */
+    @Test
+    fun `a failed create leaves an existing enrolment alone`() = runBlocking {
+        val existing = assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+        api.createFailure = NativeOutcome.Failure(OS_STATUS_DOMAIN, -25293, "transient")
+
+        assertIs<BioAuthService.EnrollOutcome.Failed>(service.enroll(alias, secret.copyOf()))
+
+        api.createFailure = null
+        val opened = assertIs<BioAuthService.UnlockOutcome.Unlocked>(service.unlock(alias, existing.wrapped))
+        assertContentEquals(secret, opened.secret, "the enrolment that already worked still works")
+    }
+
+    /**
+     * Past the seal there is a key, so anything that stops the enrolment completing has to take it
+     * with it — otherwise the Enclave keeps a key nothing will ever reference.
+     */
+    @Test
+    fun `a failure recording the biometric state tears the key down`() = runBlocking {
+        val failing = MacosBioAuthService(api, RefusingStateStore())
+
+        assertIs<BioAuthService.EnrollOutcome.Failed>(failing.enroll(alias, secret.copyOf()))
+
+        assertFalse(api.hasKey(alias), "a key no blob will ever point at must not survive")
+    }
+
+    /**
+     * Without a baseline the service cannot tell an invalidated key from a wrong finger later, so it
+     * refuses rather than making an enrolment that could never report itself retired.
+     */
+    @Test
+    fun `enrolment is refused when the biometric state cannot be read`() = runBlocking {
+        api.stateHash = null
+
+        assertIs<BioAuthService.EnrollOutcome.Failed>(service.enroll(alias, secret.copyOf()))
+        assertFalse(api.hasKey(alias))
+    }
+
+    /** An enrolment with no recorded baseline — from an older build, or a lost store — is retired. */
+    @Test
+    fun `an enrolment with no recorded state is retired rather than trusted`() = runBlocking {
+        val enrolled = assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
+        state.remove(alias)
+
+        val outcome = assertIs<BioAuthService.UnlockOutcome.Failed>(service.unlock(alias, enrolled.wrapped))
+
+        assertEquals(BioAuthFailure.PermanentlyInvalidated, outcome.reason)
+        assertFalse(api.hasKey(alias))
+    }
+
     @Test
     fun `enrol records the biometric state it was made under`() = runBlocking {
         api.stateHash = byteArrayOf(9, 9)
@@ -211,4 +268,11 @@ internal class InMemoryBiometryState : BiometryStateStore {
     override fun read(alias: String): ByteArray? = values[alias]
     override fun write(alias: String, hash: ByteArray) { values[alias] = hash }
     override fun remove(alias: String) { values.remove(alias) }
+}
+
+/** A state store whose write refuses, the way a wedged preferences file would. */
+internal class RefusingStateStore : BiometryStateStore {
+    override fun read(alias: String): ByteArray? = null
+    override fun write(alias: String, hash: ByteArray) = error("preferences unavailable")
+    override fun remove(alias: String) = Unit
 }
