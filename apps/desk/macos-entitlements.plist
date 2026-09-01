@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Entitlements for the packaged macOS app.
+
+  The first three are what a JVM needs and are not optional: HotSpot compiles to memory it then
+  executes, and JNA unpacks `libjnidispatch.dylib` at runtime and dlopens it from a temp path, which
+  library validation refuses. They are what Compose supplies by default; this file replaces that
+  default, so dropping one breaks the app rather than merely weakening it.
+
+  The keychain group is what makes biometric unlock real. Without it the process cannot reach the
+  data-protection keychain, and the legacy keychain accepts a Secure Enclave access control carrying
+  `biometryCurrentSet` and then silently stores the key with no access control at all — a key that
+  decrypts for anybody, behind a fingerprint prompt that never appears. Measured both ways on real
+  hardware.
+
+  These three are *restricted* entitlements: codesign will embed them whatever you write here, and
+  the system honours them only if a provisioning profile authorises them. Unauthorised, the app is
+  killed at launch. See `passmanProvisioningProfile` in build.gradle.kts.
+-->
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+    <key>com.apple.application-identifier</key>
+    <string>GPX68LJ584.ai.passman</string>
+    <key>com.apple.developer.team-identifier</key>
+    <string>GPX68LJ584</string>
+    <key>keychain-access-groups</key>
+    <array>
+        <string>GPX68LJ584.ai.passman</string>
+    </array>
+</dict>
+</plist>

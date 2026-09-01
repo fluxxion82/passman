@@ -51,6 +51,10 @@ val notarizationPassword  = providers.gradleProperty("passmanNotarizationPasswor
 val signingIdentity       = providers.gradleProperty("passmanSigningIdentity")
     .orElse(providers.environmentVariable("PASSMAN_SIGNING_IDENTITY"))
 val signingKeychain       = providers.gradleProperty("passmanSigningKeychain")
+// Path to a `.provisionprofile` authorising this app's restricted entitlements. Not committed: the
+// repo is public and a profile carries the team's identity and certificates. Xcode keeps the ones
+// it manages in ~/Library/Developer/Xcode/UserData/Provisioning Profiles/.
+val provisioningProfile   = providers.gradleProperty("passmanProvisioningProfile")
     .orElse(providers.environmentVariable("PASSMAN_SIGNING_KEYCHAIN"))
     .orElse("/Library/Keychains/System.keychain")
 
@@ -58,6 +62,7 @@ val signingIdentityValue       = signingIdentity.orNull?.takeIf { it.isNotBlank(
 val appleIdValue               = appleId.orNull?.takeIf { it.isNotBlank() }
 val appleTeamIdValue           = appleTeamId.orNull?.takeIf { it.isNotBlank() }
 val notarizationPasswordValue  = notarizationPassword.orNull?.takeIf { it.isNotBlank() }
+val provisioningProfileValue   = provisioningProfile.orNull?.takeIf { it.isNotBlank() }
 
 compose.desktop {
     application {
@@ -76,6 +81,30 @@ compose.desktop {
             macOS {
                 iconFile.set(project.file("src/main/resources/icons/icon.icns"))
                 bundleID = "ai.passman"
+
+                // Biometric unlock on macOS lives or dies here.
+                //
+                // The Secure Enclave key it depends on has to sit in the data-protection keychain,
+                // which needs the keychain group in the entitlements below and a profile
+                // authorising it. Without both, key creation fails with errSecMissingEntitlement,
+                // the service's own self-test answers false, and biometric unlock stays off — the
+                // app degrades honestly rather than shipping a fingerprint prompt over a key
+                // anything can use, which is what the legacy keychain silently produced.
+                //
+                // These also replace Compose's default entitlements rather than adding to them, so
+                // the three JVM ones are repeated in the file. Dropping them stops the app booting.
+                entitlementsFile.set(project.file("macos-entitlements.plist"))
+                runtimeEntitlementsFile.set(project.file("macos-runtime-entitlements.plist"))
+
+                if (provisioningProfileValue != null) {
+                    provisioningProfile.set(project.file(provisioningProfileValue))
+                } else {
+                    logger.warn(
+                        "[apps:desk] passmanProvisioningProfile not set — the app will be signed with " +
+                            "entitlements no profile authorises. macOS will refuse to launch it. Set " +
+                            "passmanProvisioningProfile in ~/.gradle/gradle.properties to a .provisionprofile path."
+                    )
+                }
 
                 if (signingIdentityValue != null) {
                     signing {

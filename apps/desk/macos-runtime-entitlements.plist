@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Entitlements for the bundled JRE, which is signed separately from the app.
+
+  Deliberately not the app's list: the runtime needs the three that let a JVM run, and has no
+  business holding a keychain group. Only the app's own code talks to the keychain, and a
+  restricted entitlement on a second binary is a second thing a provisioning profile has to
+  authorise for no gain.
+-->
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+</dict>
+</plist>

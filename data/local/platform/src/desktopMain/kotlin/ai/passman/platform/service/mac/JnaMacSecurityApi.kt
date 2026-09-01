@@ -61,11 +61,22 @@ internal interface SecurityFrameworkLib : Library {
  *
  * ## The rules this file lives by
  *
- * - **Legacy keychain only.** Every `SecItem`/`SecKey` dictionary carries
- *   `kSecUseDataProtectionKeychain = false`. The data-protection keychain needs a
- *   `keychain-access-groups` entitlement that a plain JVM process cannot carry — claiming it gets
- *   the process killed at launch — and the Secure Enclave key comes out identical without it.
- *   Verified on this hardware by the Swift spike that preceded this binding.
+ * - **Data-protection keychain only.** Every `SecItem`/`SecKey` dictionary carries
+ *   `kSecUseDataProtectionKeychain = true`, and there is deliberately no fallback.
+ *
+ *   An earlier version of this file used the legacy keychain, on the reasoning that the
+ *   `keychain-access-groups` entitlement kills an unentitled process and the Enclave key "comes out
+ *   identical" without it. The first half is true of an *unauthorised* claim; the second half is
+ *   false, and was measured on key creation rather than on the guarantee. The legacy keychain
+ *   accepts an access control carrying `biometryCurrentSet`, reports success, stores the key with
+ *   no access control at all, and then decrypts for anyone. Measured both ways on this hardware:
+ *   signed with the entitlement and an authorising profile, the same key refuses to decrypt with
+ *   interaction suppressed; unsigned, it hands the plaintext straight back.
+ *
+ *   So there is nothing to fall back *to*. Without the entitlement key creation fails with
+ *   `errSecMissingEntitlement`, [biometricGateEnforced] answers false, and the feature turns itself
+ *   off — which is the correct outcome, and a far better one than a keychain that silently drops
+ *   the only thing protecting the master password.
  * - **CF ownership.** Anything returned by a `*Create*`/`*Copy*` function — including the
  *   `CFErrorRef` written to an out-parameter — is +1 and is released in a `finally` ([CfScope]).
  *   `*Get*` functions ([CoreFoundationLib.CFErrorGetDomain]) follow the Get rule and are not
@@ -405,8 +416,7 @@ internal class JnaMacSecurityApi : MacSecurityApi {
                 kSecAttrKeyType to kSecAttrKeyTypeECSECPrimeRandom,
                 kSecAttrKeySizeInBits to scope.own(cfNumber(EC_KEY_SIZE_BITS)),
                 kSecAttrTokenID to kSecAttrTokenIDSecureEnclave,
-                // Legacy keychain, deliberately: see the class comment.
-                kSecUseDataProtectionKeychain to kCFBooleanFalse,
+                kSecUseDataProtectionKeychain to kCFBooleanTrue,
                 kSecPrivateKeyAttrs to privateKeyAttrs,
             ),
         )
@@ -431,7 +441,7 @@ internal class JnaMacSecurityApi : MacSecurityApi {
                 kSecClass to kSecClassKey,
                 kSecAttrApplicationTag to scope.own(cfData(tag.toByteArray(Charsets.UTF_8))),
                 kSecReturnRef to kCFBooleanTrue,
-                kSecUseDataProtectionKeychain to kCFBooleanFalse,
+                kSecUseDataProtectionKeychain to kCFBooleanTrue,
             ),
         )
         val result = PointerByReference()
@@ -502,14 +512,22 @@ internal class JnaMacSecurityApi : MacSecurityApi {
      * reporting failure is the safe direction — a caller that retries costs a prompt, a caller
      * wrongly told the key is gone leaves one behind.
      */
-    private fun deleteKeyImpl(tag: String): Boolean {
+    private fun deleteKeyImpl(tag: String): Boolean =
+        // Both keychains, and the legacy one is not vestigial: a build before the entitlement
+        // existed created its keys there, and those are exactly the keys that guard nothing. The
+        // blob is what holds the password and is removed by the caller, but leaving an unprotected
+        // Enclave key behind because this method stopped looking where it used to put them is not a
+        // cleanup anyone would want to explain.
+        deleteFrom(tag, kCFBooleanTrue) and deleteFrom(tag, kCFBooleanFalse)
+
+    private fun deleteFrom(tag: String, dataProtection: Pointer): Boolean {
         repeat(MAX_DELETE_PASSES) {
             val status = cfScope { scope ->
                 val query = scope.own(
                     cfDict(
                         kSecClass to kSecClassKey,
                         kSecAttrApplicationTag to scope.own(cfData(tag.toByteArray(Charsets.UTF_8))),
-                        kSecUseDataProtectionKeychain to kCFBooleanFalse,
+                        kSecUseDataProtectionKeychain to dataProtection,
                     ),
                 )
                 sec.SecItemDelete(query)
@@ -517,6 +535,13 @@ internal class JnaMacSecurityApi : MacSecurityApi {
             when {
                 // Nothing left to delete is the state the caller asked for.
                 status.toLong() == ERR_SEC_ITEM_NOT_FOUND -> return true
+                // Nor can anything of ours be in a keychain this process cannot reach. Without the
+                // entitlement the data-protection keychain refuses the query outright, and reading
+                // that as a failed delete would be wrong twice over: it would report a surviving
+                // key that cannot exist, and it would block the key *creation* that begins by
+                // clearing the tag — turning "this build cannot use biometrics" into "this build
+                // cannot delete", which is a much harder sentence to act on.
+                status.toLong() == ERR_SEC_MISSING_ENTITLEMENT -> return true
                 status != ERR_SEC_SUCCESS -> {
                     KLogger.e { "deleteKey: the keychain refused to delete this tag's key (OSStatus $status)" }
                     return false
@@ -577,7 +602,7 @@ internal class JnaMacSecurityApi : MacSecurityApi {
                     kSecClass to kSecClassKey,
                     kSecAttrApplicationTag to scope.own(cfData(tag.toByteArray(Charsets.UTF_8))),
                     kSecReturnRef to kCFBooleanTrue,
-                    kSecUseDataProtectionKeychain to kCFBooleanFalse,
+                    kSecUseDataProtectionKeychain to kCFBooleanTrue,
                     kSecUseAuthenticationContext to context,
                 ),
             )
@@ -662,6 +687,9 @@ internal class JnaMacSecurityApi : MacSecurityApi {
         const val JVM_DOMAIN = "ai.passman.jna"
 
         const val ERR_SEC_SUCCESS = 0
+
+        /** No entitlement for the data-protection keychain, so nothing of ours is in it. */
+        const val ERR_SEC_MISSING_ENTITLEMENT = -34018L
 
         /** Never an account's tag: the self-test must not be able to touch a real enrolment. */
         const val SELF_TEST_TAG = "ai.passman.biometric-unlock.self-test"
