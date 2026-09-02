@@ -370,8 +370,7 @@ class JvmPortableVaultRecovery(
         val parent = checkNotNull(target.parentFile)
         parent.mkdirs()
         SecureFiles.ownerOnlyDir(parent)
-        val temporary = File.createTempFile("${target.name}.", ".tmp", parent)
-        SecureFiles.ownerOnly(temporary)
+        val temporary = SecureFiles.ownerOnlyTempFile("${target.name}.", ".tmp", parent)
         try {
             temporary.outputStream().use { output ->
                 output.write(bytes)

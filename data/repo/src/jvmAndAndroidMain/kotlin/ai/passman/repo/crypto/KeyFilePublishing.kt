@@ -10,6 +10,8 @@ import java.nio.channels.FileChannel
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 
 /**
  * `O_EXCL` publication for the PQ key managers, chosen over a shared advisory lock deliberately.
@@ -23,6 +25,8 @@ import java.nio.file.StandardOpenOption
  * picks exactly one winner, and the loser is told rather than silently overwriting.
  */
 internal object KeyFilePublishing {
+
+    private val OWNER_ONLY = setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
 
     /**
      * Publish [bytes] at [file] if and only if no file exists there — the first-generation path.
@@ -57,9 +61,11 @@ internal object KeyFilePublishing {
      * behaviour it replaces.
      */
     fun publishNew(file: File, bytes: ByteArray): Boolean {
-        val staged = File.createTempFile("${file.name}.", DirectoryBundler.TEMP_FILE_SUFFIX, file.parentFile)
+        // Owner-only from creation rather than chmod-ed afterwards: `File.createTempFile` opens at
+        // 0666 and lets the umask narrow it to 0644, so the old form had an interval in which the
+        // file existed world-readable and a *second* call had to succeed to close it.
+        val staged = SecureFiles.ownerOnlyTempFile("${file.name}.", DirectoryBundler.TEMP_FILE_SUFFIX, file.parentFile)
         try {
-            SecureFiles.ownerOnly(staged) // owner-only before any key-bearing byte is written
             FileChannel.open(staged.toPath(), StandardOpenOption.WRITE).use { channel ->
                 val buffer = ByteBuffer.wrap(bytes)
                 while (buffer.hasRemaining()) channel.write(buffer) // write() is allowed to be short
@@ -71,13 +77,24 @@ internal object KeyFilePublishing {
                 true
             } catch (_: FileAlreadyExistsException) {
                 false
-            } catch (e: Exception) {
-                // UnsupportedOperationException, or an IOException from a volume without links.
-                KLogger.e(e) { "hard-link publish unavailable for ${file.name}; falling back to CREATE_NEW" }
+            } catch (e: UnsupportedOperationException) {
+                // The only thing that means "this volume cannot do hard links". Anything else is a
+                // failure of *this* attempt, and must not be read as a property of the filesystem:
+                // the fallback claims the name and then writes, leaving the target zero-length for
+                // the duration, which is the husk window a concurrent starter quarantines — and
+                // that is how a live publisher's identity gets replaced. It used to catch every
+                // Exception, so a transient AccessDeniedException from another process holding the
+                // directory momentarily unreadable routed straight into it.
+                KLogger.e(e) { "hard links unsupported for ${file.name}; falling back to CREATE_NEW" }
                 publishByCreateNew(file, bytes)
             }
         } finally {
-            staged.delete()
+            // Reported, not discarded. `delete()` answers with a boolean and every call site here
+            // used to throw it away, which is why a stranded staging husk — holding sealed key
+            // bytes — showed up only as a test failing on a directory listing, twice, months apart.
+            if (staged.exists() && !staged.delete()) {
+                KLogger.e { "could not remove the staging file $staged; it holds sealed key material" }
+            }
             DurableFiles.syncDirectory(file.parentFile)
         }
     }
@@ -127,12 +144,17 @@ internal object KeyFilePublishing {
             val suffix = if (attempt == 0) "" else "-$attempt"
             val candidate = File(directory, "$baseName.corrupt-$timestamp$suffix")
             try {
-                Files.createFile(candidate.toPath())
+                // Owner-only as a creation attribute: the unreadable key file is about to be moved
+                // onto this placeholder, and a placeholder that is briefly 0644 is a window on the
+                // one path whose whole purpose is not losing key material.
+                Files.createFile(candidate.toPath(), PosixFilePermissions.asFileAttribute(OWNER_ONLY))
             } catch (_: FileAlreadyExistsException) {
                 attempt++
                 continue
+            } catch (_: UnsupportedOperationException) {
+                Files.createFile(candidate.toPath())
+                SecureFiles.ownerOnly(candidate)
             }
-            SecureFiles.ownerOnly(candidate)
             return candidate
         }
     }

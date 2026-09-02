@@ -185,7 +185,7 @@ class HybridKeyManager(
      */
     private fun persistNew(file: File, keyPair: HybridKem.KeyPair, sessionKey: VaultSessionKey) {
         val sealed = sealPrivate(keyPair, sessionKey)
-        file.parentFile?.apply { mkdirs(); let(SecureFiles::ownerOnlyDir) }
+        file.parentFile?.apply { SecureFiles.ownerOnlyDirs(this) }
         check(KeyFilePublishing.publishNew(file, sealed)) {
             "$FILE_NAME appeared while a replacement keypair was being generated; another process won " +
                 "the claim - discarding this keypair and loading the published one next time"
@@ -195,15 +195,14 @@ class HybridKeyManager(
     /** Rewrite an existing file in place (the RSA→subkey migration). Temp + atomic replace. */
     private fun persist(file: File, keyPair: HybridKem.KeyPair, sessionKey: VaultSessionKey) {
         val sealed = sealPrivate(keyPair, sessionKey)
-        file.parentFile?.apply { mkdirs(); let(SecureFiles::ownerOnlyDir) }
+        file.parentFile?.apply { SecureFiles.ownerOnlyDirs(this) }
         // Write via temp + rename so a crash mid-write can't leave a corrupt half-written key file
         // (which would permanently fail decryption of anything sealed to this key). The temp lives in
         // the directory being published into, because the rename has to stay on one filesystem — and
         // that is a directory keystore sync bundles, which is why `DirectoryBundler` filters
         // TEMP_FILE_SUFFIX by pattern in both directions. Renaming the suffix here without changing
         // that filter puts private key bytes on the wire.
-        val tmp = File.createTempFile("${file.name}.", DirectoryBundler.TEMP_FILE_SUFFIX, file.parentFile)
-        SecureFiles.ownerOnly(tmp) // owner-only before any key-bearing byte is written
+        val tmp = SecureFiles.ownerOnlyTempFile("${file.name}.", DirectoryBundler.TEMP_FILE_SUFFIX, file.parentFile)
         try {
             tmp.outputStream().use { out ->
                 out.write(sealed)

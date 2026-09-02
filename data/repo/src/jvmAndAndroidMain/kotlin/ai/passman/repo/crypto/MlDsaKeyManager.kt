@@ -133,7 +133,7 @@ class MlDsaKeyManager(
      */
     private fun persistNew(file: File, keyPair: MlDsa.KeyPair, sessionKey: VaultSessionKey) {
         val sealed = sealSeed(keyPair, sessionKey)
-        file.parentFile?.apply { mkdirs(); let(SecureFiles::ownerOnlyDir) }
+        file.parentFile?.apply { SecureFiles.ownerOnlyDirs(this) }
         check(KeyFilePublishing.publishNew(file, sealed)) {
             "$FILE_NAME appeared while a replacement keypair was being generated; another process won " +
                 "the claim - discarding this keypair and loading the published one next time"
@@ -143,11 +143,10 @@ class MlDsaKeyManager(
     /** Rewrite an existing file in place (the RSA→subkey migration). Temp + atomic replace. */
     private fun persist(file: File, keyPair: MlDsa.KeyPair, sessionKey: VaultSessionKey) {
         val sealed = sealSeed(keyPair, sessionKey)
-        file.parentFile?.apply { mkdirs(); let(SecureFiles::ownerOnlyDir) }
+        file.parentFile?.apply { SecureFiles.ownerOnlyDirs(this) }
         // Temp + rename, temp inside the published directory: see HybridKeyManager.persist for why
         // the suffix is DirectoryBundler.TEMP_FILE_SUFFIX and why the move goes through DurableFiles.
-        val tmp = File.createTempFile("${file.name}.", DirectoryBundler.TEMP_FILE_SUFFIX, file.parentFile)
-        SecureFiles.ownerOnly(tmp)
+        val tmp = SecureFiles.ownerOnlyTempFile("${file.name}.", DirectoryBundler.TEMP_FILE_SUFFIX, file.parentFile)
         try {
             tmp.outputStream().use { out ->
                 out.write(sealed)

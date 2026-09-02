@@ -57,7 +57,7 @@ class KeyringStore(private val platform: Platform) : KeyringRepository {
         require(bytes.isNotEmpty()) { "refusing to write an empty keyring" }
         val file = keyringFile(username)
         val directory = file.parentFile
-        directory?.apply { mkdirs(); let(SecureFiles::ownerOnlyDir) }
+        directory?.apply { SecureFiles.ownerOnlyDirs(this) }
 
         val channel = try {
             FileChannel.open(file.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
@@ -120,7 +120,7 @@ class KeyringStore(private val platform: Platform) : KeyringRepository {
     private fun writeDurably(file: File, bytes: ByteArray) {
         require(bytes.isNotEmpty()) { "refusing to write an empty keyring" }
         val directory = file.parentFile
-        directory?.apply { mkdirs(); let(SecureFiles::ownerOnlyDir) }
+        directory?.apply { SecureFiles.ownerOnlyDirs(this) }
 
         // The temp lives in the account directory because the rename that follows has to stay on one
         // filesystem, and that directory is one this device *bundles* for a paired peer. A power cut
@@ -129,7 +129,7 @@ class KeyringStore(private val platform: Platform) : KeyringRepository {
         // exact basenames and this one carries a random infix — so the bundler filters
         // `DirectoryBundler.TEMP_FILE_SUFFIX` by pattern in both directions instead. Renaming the
         // suffix here without changing that filter puts key material back on the wire.
-        val tmp = File.createTempFile("${file.name}.", DirectoryBundler.TEMP_FILE_SUFFIX, directory)
+        val tmp = SecureFiles.ownerOnlyTempFile("${file.name}.", DirectoryBundler.TEMP_FILE_SUFFIX, directory)
         SecureFiles.ownerOnly(tmp) // owner-only before any key-bearing byte is written
         try {
             tmp.outputStream().use { out ->

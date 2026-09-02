@@ -70,7 +70,7 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
     private val lockState = lockStates.computeIfAbsent(lockFile.absolutePath) { VaultLockState() }
 
     init {
-        File(passwordDbDir).apply { mkdirs(); let(SecureFiles::ownerOnlyDir) }
+        SecureFiles.ownerOnlyDirs(File(passwordDbDir))
     }
 
     private fun fileFor(username: String): File =
@@ -279,8 +279,7 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
      * narrows the fallback to the one case that means "this filesystem cannot promise atomicity".
      */
     private fun publish(target: File, bytes: ByteArray) {
-        val tmp = File.createTempFile("${target.name}.", ".tmp", File(passwordDbDir))
-        SecureFiles.ownerOnly(tmp) // owner-only before any plaintext-adjacent bytes are written
+        val tmp = SecureFiles.ownerOnlyTempFile("${target.name}.", ".tmp", File(passwordDbDir))
         try {
             tmp.outputStream().use { out ->
                 out.write(bytes)

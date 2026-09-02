@@ -3,8 +3,10 @@ package ai.passman.repo.io
 import ai.passman.logging.KLogger
 import java.io.File
 import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 
 /**
  * Owner-only permissions, set in **one** call.
@@ -80,6 +82,44 @@ object SecureFiles {
         } catch (e: IOException) {
             KLogger.w(e) { "could not restrict $dir to its owner; it may be readable by other accounts" }
         }
+    }
+
+    /**
+     * A temp file in [directory] that is owner-only **from creation**.
+     *
+     * `File.createTempFile` opens with mode 0666 and lets the umask narrow it, which on a normal
+     * account means 0644 — so the file exists world-readable until a separate chmod lands, and
+     * every caller here creates it precisely to write key material into. `Files.createTempFile`
+     * takes the permissions as a creation attribute, so there is no interval to lose a race in and
+     * no second call that has to succeed.
+     *
+     * The generated name is prefix + digits + suffix either way, so the `.tmp` filter that keeps
+     * these husks out of a sync bundle is unaffected.
+     */
+    fun ownerOnlyTempFile(prefix: String, suffix: String, directory: File): File = try {
+        Files.createTempFile(directory.toPath(), prefix, suffix, PosixFilePermissions.asFileAttribute(OWNER_FILE))
+            .toFile()
+    } catch (_: UnsupportedOperationException) {
+        // Windows again. The file lands in a directory the app owns, which is the protection there.
+        File.createTempFile(prefix, suffix, directory)
+    }
+
+    /**
+     * Create [dir] and its parents, owner-only from creation.
+     *
+     * `mkdirs()` applies the umask — 0755 on a normal account — and leaves the directory readable
+     * to everyone until [ownerOnlyDir] follows it. Passing the mode as a creation attribute closes
+     * that, and unlike `mkdirs()` this reports why it failed rather than returning false.
+     */
+    fun ownerOnlyDirs(dir: File) {
+        try {
+            Files.createDirectories(dir.toPath(), PosixFilePermissions.asFileAttribute(OWNER_DIR))
+        } catch (_: UnsupportedOperationException) {
+            dir.mkdirs()
+        } catch (_: FileAlreadyExistsException) {
+            // Already there. The mode is then whatever it was, which is ownerOnlyDir's business.
+        }
+        ownerOnlyDir(dir)
     }
 
     /**

@@ -14,6 +14,9 @@ import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.UserIdAction
 import java.io.*
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.*
 import org.bouncycastle.bcpg.ArmoredOutputStream
 import org.bouncycastle.bcpg.HashAlgorithmTags
@@ -25,6 +28,28 @@ import org.bouncycastle.openpgp.operator.bc.BcPGPContentSignerBuilder
 import org.bouncycastle.openpgp.operator.bc.BcPGPDigestCalculatorProvider
 import org.bouncycastle.openpgp.operator.jcajce.JcaPGPContentSignerBuilder
 import org.bouncycastle.openpgp.operator.jcajce.JcePBESecretKeyDecryptorBuilder
+
+
+/**
+ * A temp file owner-only **from creation**, for staging cleartext.
+ *
+ * `File.createTempFile` opens at 0666 and lets the umask narrow it, so on a normal account the file
+ * exists at 0644 until a chmod lands — and what goes into this one is the secret in plaintext, not
+ * a sealed blob. The permissions used to be applied afterwards with `setReadable`/`setWritable`,
+ * which is both a window and a read-modify-write; passing them as a creation attribute leaves
+ * neither. See `SecureFiles` in the repo layer for the measurements behind that.
+ */
+private fun ownerOnlyTempFile(prefix: String, suffix: String): File = try {
+    Files.createTempFile(
+        prefix,
+        suffix,
+        PosixFilePermissions.asFileAttribute(
+            setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+        ),
+    ).toFile()
+} catch (_: UnsupportedOperationException) {
+    File.createTempFile(prefix, suffix) // Windows: no POSIX bits to set.
+}
 
 class PgpClient(
     /**
@@ -67,13 +92,7 @@ class PgpClient(
             // The plaintext secret is briefly staged to a temp file for the OpenPGP
             // literal-data generator. Restrict it to the owner and guarantee deletion so
             // the cleartext never lingers in the system temp dir.
-            val plain = File.createTempFile("plaintext", ".txt").apply {
-                setReadable(false, false)
-                setReadable(true, true)
-                setWritable(false, false)
-                setWritable(true, true)
-                deleteOnExit()
-            }
+            val plain = ownerOnlyTempFile("plaintext", ".txt").apply { deleteOnExit() }
             try {
                 plain.writeText(plainText)
 
