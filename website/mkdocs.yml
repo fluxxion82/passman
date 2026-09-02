@@ -1,0 +1,61 @@
+site_name: Passman
+site_url: https://fluxxion82.github.io/passman/
+site_description: >-
+  A local-only password manager for Android and desktop. No cloud, no account,
+  no telemetry. Two devices you own sync directly over your LAN.
+site_author: Sterling Albury
+repo_url: https://github.com/fluxxion82/passman
+repo_name: fluxxion82/passman
+edit_uri: edit/main/website/pages/
+docs_dir: pages
+site_dir: build
+copyright: >-
+  Passman is free software under the AGPL-3.0. The k2k transfer library is Apache-2.0.
+
+theme:
+  name: material
+  # No Google Fonts: a site about a no-telemetry app should not phone home for typography.
+  font: false
+  palette:
+    scheme: slate
+    primary: custom
+    accent: custom
+  icon:
+    repo: fontawesome/brands/github
+  features:
+    - navigation.footer
+    - navigation.top
+    - content.code.copy
+    - search.highlight
+    - search.suggest
+    - toc.follow
+
+extra_css:
+  - stylesheets/extra.css
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Home: index.md
+  - Install: install.md
+  - Pairing: pairing.md
+  - Syncing: sync.md
+  - Backup & restore: backup.md
+  - Decrypt outside the app: recovery.md
+  - Security model: security.md
+  - PGP & keystore tools: tools.md
+  - Known limits: limits.md
+  - Privacy policy: https://sterlingalbury.com/passman/privacy-policy.html
