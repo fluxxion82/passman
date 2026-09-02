@@ -1,0 +1,63 @@
+/* sterlingalbury.com palette: near-black ground, plasma-green accent. */
+:root,
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #101317;
+  --md-primary-fg-color--light: #1a1f25;
+  --md-primary-fg-color--dark: #0b0e11;
+  --md-primary-bg-color: #ecf1f4;
+  --md-primary-bg-color--light: #b6c0c8;
+  --md-accent-fg-color: #83f6af;
+  --md-accent-fg-color--transparent: rgba(131, 246, 175, 0.12);
+  --md-accent-bg-color: #101317;
+  --md-default-bg-color: #101317;
+  --md-default-fg-color: #ecf1f4;
+  --md-default-fg-color--light: #b6c0c8;
+  --md-default-fg-color--lighter: #7f8a93;
+  --md-default-fg-color--lightest: #2a3139;
+  --md-typeset-a-color: #83f6af;
+  --md-code-bg-color: #171c22;
+  --md-code-fg-color: #ecf1f4;
+  --md-footer-bg-color: #0b0e11;
+  --md-footer-bg-color--dark: #07090b;
+  --md-typeset-table-color: #2a3139;
+}
+
+.md-typeset h1,
+.md-typeset h2 {
+  color: #83f6af;
+}
+
+.md-header,
+.md-tabs {
+  border-bottom: 1px solid #2a3139;
+}
+
+.md-typeset .md-button--primary {
+  background-color: #83f6af;
+  border-color: #83f6af;
+  color: #101317;
+}
+
+.md-typeset .md-button--primary:hover {
+  background-color: #a6f8c5;
+  border-color: #a6f8c5;
+  color: #101317;
+}
+
+/* Keep wide tables and file trees inside the page, never the viewport. */
+.md-typeset__table,
+.md-typeset pre {
+  overflow-x: auto;
+}
+
+/* Plain buttons use the primary colour, which is now the page ground: give them the accent. */
+.md-typeset .md-button:not(.md-button--primary) {
+  border-color: #83f6af;
+  color: #83f6af;
+}
+
+.md-typeset .md-button:not(.md-button--primary):hover {
+  background-color: #83f6af;
+  border-color: #83f6af;
+  color: #101317;
+}
