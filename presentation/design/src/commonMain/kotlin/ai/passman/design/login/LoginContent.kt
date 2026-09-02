@@ -87,8 +87,8 @@ fun LoginContent(
     val usernameMenuExpanded = suggestionsRequested && filteredUsernames.isNotEmpty()
 
     // Desktop only: land keyboard focus on the username field so a returning user can hit Enter
-    // (or Tab → type → Enter) without touching the mouse. Focus triggers onFocusChanged below,
-    // so the account-suggestions menu may open with it — same as click-focus always did.
+    // (or Tab → type → Enter) without touching the mouse. Focus alone no longer opens the
+    // suggestions menu — see onFocusChanged below.
     if (autoFocusFormOnShow) {
         LaunchedEffect(Unit) { usernameFocusRequester.requestFocus() }
     }
@@ -136,7 +136,12 @@ fun LoginContent(
                     .padding(0.dp, 50.dp, 0.dp, 0.dp)
                     .menuAnchor(MenuAnchorType.PrimaryEditable)
                     .focusRequester(usernameFocusRequester)
-                    .onFocusChanged { suggestionsRequested = it.isFocused },
+                    // Closes on blur, but does not open on focus. Focus is not a request to see
+                    // other accounts — it is where typing goes, and on desktop it happens by
+                    // itself the moment the screen appears, so the menu greeted every arrival
+                    // covering the field it belongs to. The two things that *are* requests still
+                    // open it: typing (onValueChange) and the chevron.
+                    .onFocusChanged { if (!it.isFocused) suggestionsRequested = false },
                 value = userName,
                 onValueChange = {
                     suggestionsRequested = true
@@ -147,7 +152,12 @@ fun LoginContent(
                     Text("Username", color = MaterialTheme.colorScheme.onSurface) // stringResource(R.string.username_hint)
                 },
                 trailingIcon = {
-                    if (knownUsernames.size > 1) {
+                    // Shown when there is something to show, rather than when more than one
+                    // account exists. Those differ in the case that now matters: one saved
+                    // account, prefilled, and the user clears the field. The list has an entry to
+                    // offer and, with focus no longer opening the menu, the chevron is the only
+                    // way to ask for it.
+                    if (filteredUsernames.isNotEmpty()) {
                         ExposedDropdownMenuDefaults.TrailingIcon(
                             expanded = usernameMenuExpanded,
                             modifier = Modifier.menuAnchor(MenuAnchorType.SecondaryEditable),
