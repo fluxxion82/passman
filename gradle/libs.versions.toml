@@ -1,9 +1,5 @@
 ########################################################################################
-# Canonical dependency catalog for passmanShared and passmanClient.
-#
-# passmanClient imports this file by path in its settings.gradle.kts, so there is exactly
-# one source of truth for both builds. k2k deliberately keeps its own catalog — see
-# docs/plans/2026-08-02-dependency-cleanup-design.md for why.
+# Canonical dependency catalog for passman
 #
 # Rules:
 #   - Every dependency lives here. No coordinates hardcoded in build.gradle.kts.
@@ -28,10 +24,10 @@ kotlinx-datetime = "0.8.0"
 kotlinx-serialization = "1.11.0"
 
 ## Compose
-compose-multiplatform = "1.11.1"
+compose-multiplatform = "1.12.0"
 # Compose Multiplatform ships three independent version tracks. material3 and
 # material-icons-extended are NOT on the core version; the plugin's own defaults pin them
-# here, and both are current as of 2026-08-02.
+# here
 compose-material3 = "1.9.0"
 # Frozen upstream: JetBrains stopped updating material-icons-extended after 1.7.3 and
 # points at Material Symbols (vector resources) instead. Pinned explicitly so the
@@ -48,9 +44,9 @@ accompanistPermissions = "0.37.3"
 ## AndroidX
 androidxActivityCompose = "1.13.0"
 androidxAnnotation = "1.10.0"
-androidxAppcompat = "1.7.1"
+androidxAppcompat = "1.8.0"
 androidxBiometric = "1.1.0"
-androidxCamera = "1.6.0"
+androidxCamera = "1.6.2"
 androidxCoreKtx = "1.19.0"
 androidxLifecycleViewmodel = "2.11.0"
 googleMaterial = "1.14.0"
@@ -72,7 +68,7 @@ bouncy = "1.85"
 bouncyProv = { strictly = "1.85.2" }
 web3jCrypto = "4.11.3"
 # QR decode/encode for TOTP seed import. Plain JVM artifact, JVM/Android only.
-zxing = "3.5.3"
+zxing = "3.5.4"
 
 ## Local storage
 credentialStorage = "1.0.3"
