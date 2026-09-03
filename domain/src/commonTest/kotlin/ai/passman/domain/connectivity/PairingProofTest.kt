@@ -18,7 +18,7 @@ class PairingProofTest {
     }
 
     @Test
-    fun `the proof codec is url-safe and unpadded, because the wire format is frozen`() {
+    fun `the proof codec is url-safe and unpadded because the wire format is frozen`() {
         // Bytes chosen so the standard alphabet would spell '+' and '/', and so the length would
         // otherwise be padded: a codec change on either end of the ceremony shows up here rather
         // than as proofs that silently never verify.

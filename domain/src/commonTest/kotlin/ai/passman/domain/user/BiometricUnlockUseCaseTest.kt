@@ -25,7 +25,7 @@ import kotlinx.coroutines.test.runTest
 class BiometricUnlockUseCaseTest {
 
     @Test
-    fun `the login screen asks about the name in the field, not the last signed-in account`() = runTest {
+    fun `the login screen asks about the name in the field rather than the last signed-in account`() = runTest {
         val repository = FakeBiometricUnlockRepository(enrolled = setOf("ada"))
         val useCase = GetBiometricUnlockState(repository, FakeLoggedInUserPreferences("mia"))
 

@@ -100,7 +100,7 @@ class RecordSyncOutcomeTest {
 
     /** Obligation 4 (use-case slice; the flow-level slice lives in `SyncOutcomeRecordingTest`). */
     @Test
-    fun `a repository failure is logged and swallowed, never thrown`() = runTest {
+    fun `a repository failure is logged and swallowed rather than thrown`() = runTest {
         val log = RecordOutcomeTestSyncLog(throwOnAppend = IllegalStateException("disk full"))
         val recordSyncOutcome = RecordSyncOutcome(log, fixedClock)
 

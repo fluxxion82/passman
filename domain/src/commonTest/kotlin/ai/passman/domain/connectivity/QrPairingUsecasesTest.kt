@@ -39,7 +39,7 @@ class GeneratePairingQrPayloadTest {
     private val fixture = QrPairingFixture()
 
     @Test
-    fun `the code carries this device's address, its pairing port and its identity digest`() = runTest {
+    fun `the code carries this device's address and its pairing port and identity digest`() = runTest {
         val payload = assertIs<Outcome.Success<PairingQrPayload>>(fixture.generatePairingQrPayload(null)).value
 
         assertEquals(LOCAL_HOST, payload.host)

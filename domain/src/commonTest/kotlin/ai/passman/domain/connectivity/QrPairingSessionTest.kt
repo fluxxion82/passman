@@ -189,7 +189,7 @@ class QrPairingSessionTest {
     }
 
     @Test
-    fun `the armed pairing holds the re-encoded bundle, never the bytes that arrived on the wire`() = runTest {
+    fun `the armed pairing holds the re-encoded bundle rather than the bytes that arrived on the wire`() = runTest {
         collectEvents()
         session.register(NONCE, OWNER)
         // Same bundle, differently shaped JSON. Storing the wire bytes would leave whatever parses
