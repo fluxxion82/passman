@@ -1,0 +1,39 @@
+version: 2
+
+updates:
+  # Every version lives in gradle/libs.versions.toml, so all of these land in one file. Grouped so
+  # a family arrives as one reviewable PR; bcprov's `strictly` pin is deliberate skew, not drift.
+  - package-ecosystem: gradle
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      kotlin-and-compose:
+        patterns:
+          - "org.jetbrains.kotlin:*"
+          - "org.jetbrains.compose*"
+          - "androidx.compose*"
+      bouncycastle:
+        patterns:
+          - "org.bouncycastle:*"
+      androidx:
+        patterns:
+          - "androidx.*"
+        exclude-patterns:
+          - "androidx.compose*"
+    ignore:
+      # Kotlin and AGP move together with the convention plugins in build-logic/; that is a
+      # deliberate, tested upgrade, never a drive-by PR.
+      - dependency-name: "org.jetbrains.kotlin:*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "com.android.tools.build:gradle"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
