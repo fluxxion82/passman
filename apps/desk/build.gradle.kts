@@ -39,9 +39,12 @@ sourceSets["main"].resources.srcDir(generateVersionProperties.map { versionPrope
 //   passmanAppleTeamId           (or env PASSMAN_APPLE_TEAM_ID)
 //   passmanNotarizationPassword  (or env PASSMAN_NOTARIZATION_PASSWORD)  // app-specific password
 //   passmanSigningIdentity       (or env PASSMAN_SIGNING_IDENTITY)       // e.g. "Developer ID Application: …"
-//   passmanSigningKeychain       (or env PASSMAN_SIGNING_KEYCHAIN)       // optional, defaults to /Library/Keychains/System.keychain
+//   passmanSigningKeychain       (or env PASSMAN_SIGNING_KEYCHAIN)       // optional; unset = default keychain search list
+//   passmanProvisioningProfile   (or env PASSMAN_PROVISIONING_PROFILE)   // .provisionprofile authorising the entitlements
 //
 // Missing values cause the corresponding block to be skipped, so unsigned local builds still work.
+// New since 1.0.5: passmanSigningKeychain reads PASSMAN_SIGNING_KEYCHAIN again, so a stale one left
+// in the environment now takes effect.
 val appleId               = providers.gradleProperty("passmanAppleId")
     .orElse(providers.environmentVariable("PASSMAN_APPLE_ID"))
 val appleTeamId           = providers.gradleProperty("passmanAppleTeamId")
@@ -51,12 +54,16 @@ val notarizationPassword  = providers.gradleProperty("passmanNotarizationPasswor
 val signingIdentity       = providers.gradleProperty("passmanSigningIdentity")
     .orElse(providers.environmentVariable("PASSMAN_SIGNING_IDENTITY"))
 val signingKeychain       = providers.gradleProperty("passmanSigningKeychain")
+    .orElse(providers.environmentVariable("PASSMAN_SIGNING_KEYCHAIN"))
+
 // Path to a `.provisionprofile` authorising this app's restricted entitlements. Not committed: the
 // repo is public and a profile carries the team's identity and certificates. Xcode keeps the ones
 // it manages in ~/Library/Developer/Xcode/UserData/Provisioning Profiles/.
+//
+// Deliberately has no default. A present-but-wrong path stages garbage as embedded.provisionprofile
+// and makes the "not set" warning below unreachable; absent is the only honest value.
 val provisioningProfile   = providers.gradleProperty("passmanProvisioningProfile")
-    .orElse(providers.environmentVariable("PASSMAN_SIGNING_KEYCHAIN"))
-    .orElse("/Library/Keychains/System.keychain")
+    .orElse(providers.environmentVariable("PASSMAN_PROVISIONING_PROFILE"))
 
 val signingIdentityValue       = signingIdentity.orNull?.takeIf { it.isNotBlank() }
 val appleIdValue               = appleId.orNull?.takeIf { it.isNotBlank() }
@@ -186,6 +193,9 @@ dependencies {
 
 tasks.test {
     useJUnit()
+    // SigningConfigurationTest asserts on this file, which is not otherwise an input here — without
+    // this, reintroducing the bug it pins changes nothing the cache can see and the result is reused.
+    inputs.file("build.gradle.kts").withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 // A packaged distribution must never carry the debug variant: it would point real users at the
