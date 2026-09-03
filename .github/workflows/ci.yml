@@ -41,6 +41,36 @@ jobs:
       - name: Android app
         run: ./gradlew :apps:droid:assembleDebug --no-daemon
 
+      # The only R8 and resource-shrink run in CI; assembleDebug exercises neither. Needs no
+      # secrets — absent passmanRelease* properties leave the bundle unsigned with a warning.
+      - name: Android release bundle
+        run: ./gradlew :apps:droid:bundleRelease --no-daemon
+
+      # Deleting a BouncyCastle keep still builds green: the app dies at runtime instead. seeds.txt
+      # is the only build-time evidence the reflectively-resolved classes survived R8.
+      - name: BouncyCastle keeps survived R8
+        run: |
+          seeds=apps/droid/build/outputs/mapping/release/seeds.txt
+          test -f "$seeds" || { echo "::error::$seeds missing — R8 did not run"; exit 1; }
+          for class in org.bouncycastle.jce.provider.BouncyCastleProvider \
+                       org.bouncycastle.jcajce.provider.keystore.pkcs12.PKCS12KeyStoreSpi \
+                       org.bouncycastle.jcajce.provider.symmetric.AES; do
+            grep -qxF "$class" "$seeds" || {
+              echo "::error::R8 stripped $class — restore its keep in apps/droid/proguard-rules.pro"
+              exit 1
+            }
+          done
+
+      # if-no-files-found: R8 writes missing_rules.txt only when rules are missing.
+      - name: Upload R8 diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r8-release-diagnostics
+          path: apps/droid/build/outputs/mapping/release/
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Desktop app
         run: ./gradlew :apps:desk:build --no-daemon
 
