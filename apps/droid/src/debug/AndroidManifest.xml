@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Opens the process to `adb shell` profilers. Debug-only: in a release build it is a handle
+         on a process holding an unlocked vault. -->
+    <application>
+        <profileable android:shell="true" />
+    </application>
+</manifest>
