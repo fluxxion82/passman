@@ -134,9 +134,3 @@ kotlin {
         }
     }
 }
-
-// All @Test methods in this module's Android unit-test sources are currently commented out,
-// so the test task would otherwise fail with "no tests discovered". Restore once any test is uncommented.
-tasks.withType<Test>().configureEach {
-    failOnNoDiscoveredTests = false
-}
