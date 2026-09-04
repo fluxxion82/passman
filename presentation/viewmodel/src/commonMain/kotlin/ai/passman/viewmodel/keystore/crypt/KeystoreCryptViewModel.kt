@@ -215,7 +215,6 @@ open class KeystoreCryptViewModel(
 
         return when (val decrypted = decrypt(request)) {
             is Outcome.Success -> {
-                KLogger.i { "decrypted: ${decrypted.value}" }
                 decrypted.value
             }
             is Outcome.Error -> {
@@ -249,9 +248,6 @@ open class KeystoreCryptViewModel(
 
         return when (val signed = sign(request)) {
             is Outcome.Success -> {
-                KLogger.i { "signed: ${signed.value}" }
-                // outputData.emit(signed.value)
-
                 signed.value
             }
             is Outcome.Error -> {

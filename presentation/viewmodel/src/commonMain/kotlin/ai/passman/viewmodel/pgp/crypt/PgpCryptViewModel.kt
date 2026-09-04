@@ -75,7 +75,6 @@ open class PgpCryptViewModel(
         }
         when (val encrypted = encryptPgp(request)) {
             is Outcome.Success -> {
-                KLogger.i { "encrypted: ${encrypted.value}" }
                 outputText.value = encrypted.value
             }
             is Outcome.Error -> {
@@ -94,7 +93,6 @@ open class PgpCryptViewModel(
 
         when (val decrypted = decryptPgp(request)) {
             is Outcome.Success -> {
-                KLogger.i { "decrypted: ${decrypted.value}" }
                 outputText.emit(decrypted.value)
             }
             is Outcome.Error -> {
@@ -114,7 +112,6 @@ open class PgpCryptViewModel(
         }
         when (val signed = clearSign(request)) {
             is Outcome.Success -> {
-                KLogger.i { "decrypted: ${signed.value}" }
                 outputText.emit(signed.value)
             }
             is Outcome.Error -> {

@@ -1147,9 +1147,7 @@ class JvmKeyStoreClient(
         password: CharArray
     ): Key? {
         val keyStore = loadKeyStore(keyStoreInfo)
-        return keyStore?.getKey(keyAlias, password)?.also {
-            KLogger.i { "existing key, $keyAlias, key: ${it.encoded}" }
-        }
+        return keyStore?.getKey(keyAlias, password)
     }
 
     private fun getKeystorePublicKey(
