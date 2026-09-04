@@ -127,6 +127,7 @@ fun PassDetailsScreen(
         onUsernameCopyClicked = presenter::onUsernameCopyClicked,
         onPasswordCopyClicked = presenter::onPasswordCopyClicked,
         onEditClicked = presenter::onEditClicked,
+        onCancelClicked = presenter::onCancelEdit,
         onDeleteClicked = { showDeleteConfirm = true },
     )
 }

@@ -24,6 +24,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.runtime.Composable
@@ -86,6 +87,7 @@ fun PassDetailsContent(
     onUsernameCopyClicked: () -> Unit,
     onPasswordCopyClicked: () -> Unit,
     onEditClicked: () -> Unit,
+    onCancelClicked: () -> Unit,
     onDeleteClicked: () -> Unit,
 ) {
     val digitColor = MaterialTheme.colorScheme.primary
@@ -113,10 +115,14 @@ fun PassDetailsContent(
             modifier = Modifier
                 .fillMaxWidth()
         ) {
-            IconButton(onClick = {
-                onEditClicked()
-            }) {
-                Icon(imageVector = Icons.Filled.Edit, "edit password")
+            IconButton(
+                enabled = !isSaving,
+                onClick = { if (editMode) onCancelClicked() else onEditClicked() },
+            ) {
+                Icon(
+                    imageVector = if (editMode) Icons.Filled.Close else Icons.Filled.Edit,
+                    contentDescription = if (editMode) "cancel editing" else "edit password",
+                )
             }
 
             IconButton(onClick = onDeleteClicked) {

@@ -53,6 +53,11 @@ open class PasswordViewModel(
         }
     }
 
+    /** Putting the stored password back is not a click: the next regenerate starts from it again. */
+    protected fun resetGeneratedLength() {
+        clickCount.store(0)
+    }
+
     fun onPasswordChanged(pass: String) {
         viewModelScope.launch { password.emit(pass) }
     }

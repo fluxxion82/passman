@@ -20,8 +20,10 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
@@ -318,6 +320,78 @@ class PassDetailsViewModelTest {
         vm.onSaveClick()
 
         coVerify(exactly = 2) { updatePassword.invoke(any()) }
+    }
+
+    /** Written against every flow edit mode can touch: an eighth field must fail here, not leak. */
+    @Test
+    fun `cancel restores every field from the loaded entry`() = runTest {
+        coEvery { getPassword.invoke("uuid-harbour") } returns stored.copy(
+            notes = "berth 4",
+            totpSeed = rfcSeed,
+            customFields = listOf(CustomField(label = "pin", value = "1234")),
+        )
+
+        val vm = newVm()
+        runCurrent()
+        vm.onEditClicked()
+        assertTrue(vm.editMode.value)
+
+        vm.onEntryNameChanged("draft")
+        vm.onUserNameChanged("draft")
+        vm.onReGenPass()
+        vm.onPasswordChanged("draft")
+        vm.onWebsiteChanged("draft")
+        vm.onNotesChanged("draft")
+        vm.onTotpSeedChanged("draft")
+        vm.onAddCustomField()
+        runCurrent()
+
+        vm.onCancelEdit()
+
+        assertEquals("harbour", vm.entryName.value)
+        assertEquals("dana", vm.userName.value)
+        assertEquals("pw-harbour", vm.password.value)
+        assertEquals("https://harbour.example", vm.website.value)
+        assertEquals("berth 4", vm.notes.value)
+        assertEquals(rfcSeed, vm.totpSeed.value)
+        assertEquals(listOf(CustomField(label = "pin", value = "1234")), vm.customFields.value)
+        assertFalse(vm.editMode.value)
+    }
+
+    @Test
+    fun `cancel is refused while a save is in flight`() = runTest {
+        coEvery { updatePassword.invoke(any()) } coAnswers {
+            kotlinx.coroutines.delay(5_000)
+            false
+        }
+
+        val vm = newVm()
+        runCurrent()
+        vm.onEditClicked()
+        vm.onEntryNameChanged("draft")
+        vm.onSaveClick()
+        runCurrent()
+
+        vm.onCancelEdit()
+
+        assertEquals("draft", vm.entryName.value, "a revert here is the edit the failure says is still there")
+        assertTrue(vm.editMode.value)
+    }
+
+    @Test
+    fun `cancel restarts the regenerate length from the stored password`() = runTest {
+        val vm = newVm()
+        runCurrent()
+        vm.onEditClicked()
+        vm.onReGenPass()
+        runCurrent()
+        vm.onCancelEdit()
+
+        vm.onEditClicked()
+        vm.onReGenPass()
+        runCurrent()
+
+        assertEquals("pw-harbour".length, vm.password.value.length)
     }
 
     @Test

@@ -87,7 +87,7 @@ open class PassDetailsViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(), null)
 
-    var editMode = MutableStateFlow(false)
+    val editMode = MutableStateFlow(false)
 
     /** A double-tapped save would send Back twice and pop an extra screen off the stack. */
     val isSaving = MutableStateFlow(false)
@@ -281,7 +281,25 @@ open class PassDetailsViewModel(
     }
 
     fun onEditClicked() {
-        editMode.value = !editMode.value
+        editMode.value = true
+    }
+
+    // Every flow edit mode can touch, including `password` on the superclass, which `onReGenPass`
+    // also writes. Leaving one out would show a draft as if it were the saved value.
+    fun onCancelEdit() {
+        // A revert under an in-flight write is the edit its failure message says is still here.
+        if (isSaving.value) return
+        passwordEntry?.let { entry ->
+            entryName.value = entry.entryName
+            userName.value = entry.username
+            password.value = entry.password
+            website.value = entry.website
+            notes.value = entry.notes
+            totpSeed.value = entry.totpSeed
+            customFields.value = entry.customFields
+            resetGeneratedLength()
+        }
+        editMode.value = false
     }
 
     fun onDeleteClicked() {
