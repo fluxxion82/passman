@@ -61,7 +61,7 @@ fun PgpToolsScreen(navController: NavController, snackbarHostState: SnackbarHost
         keyName = pgpKey?.publicKey?.keyId?.let { longToHex(it).takeLast(8) }.orEmpty(),
         keyAlias = pgpKey?.publicKey?.fileName.orEmpty(),
         keyFingerprint = pgpKey?.publicKey?.fingerprint.orEmpty(),
-        userIds = pgpKey?.publicKey?.userIds?.map { it.copy(comment = "").toString() }.orEmpty(),
+        userIds = pgpKey?.publicKey?.userIds?.map { it.wireForm() }.orEmpty(),
         password = keyPassword,
         selectedUserId = userId,
         filePath = selectedFilePath,

@@ -8,31 +8,41 @@ data class UserId(
     val email: String,
     val comment: String = "",
     val isRevoked: Boolean,
+    // The uid as the ring spells it, empty for one being created; certifications match by exact string.
+    val raw: String = "",
 ) {
-    override fun toString(): String {
-        val namePart = name
-        val emailPart = if (email.isNotEmpty()) " <${email}>" else ""
-        val commentPart = if (comment.isNotEmpty()) " (${comment})" else ""
-        return "$namePart$emailPart$commentPart"
+    fun wireForm(): String = raw.ifEmpty { toString() }
+
+    val displayName: String get() = if (comment.isEmpty()) name else "$name ($comment)"
+
+    override fun toString(): String = buildString {
+        append(name)
+        if (comment.isNotEmpty()) {
+            if (isNotEmpty()) append(' ')
+            append("($comment)")
+        }
+        if (email.isNotEmpty()) {
+            if (isNotEmpty()) append(' ')
+            append("<$email>")
+        }
     }
 
     companion object {
-        fun processUserId(userId: String, isRevoked: Boolean): UserId {
-            val nameEmailComment = Regex("""(.*) <(.*)> \((.*)\)""")
-            val nameEmail = Regex("""(.*) <(.*)>""")
-            val allMatchResult = nameEmailComment.matchEntire(userId)
-            val nameEmailMatchResult = nameEmail.matchEntire(userId)
+        private val CONVENTIONAL = Regex("""\s*(.*?)\s*\((.*)\)\s*<(.*)>\s*""")
+        private val TRAILING_COMMENT = Regex("""\s*(.*?)\s*<(.*)>\s*\((.*)\)\s*""")
+        private val NAME_EMAIL = Regex("""\s*(.*?)\s*<(.*)>\s*""")
 
-            return if (allMatchResult != null) {
-                val (name, email, comment) = allMatchResult.destructured
-                UserId(name = name, email = email, isRevoked = isRevoked)
-            } else if(nameEmailMatchResult != null) {
-                val (name, email) = nameEmailMatchResult.destructured
-                UserId(name = name, email = email, isRevoked = isRevoked)
-            } else {
-                UserId(name = userId, email = "", isRevoked = isRevoked)
+        fun processUserId(userId: String, isRevoked: Boolean): UserId {
+            CONVENTIONAL.matchEntire(userId)?.destructured?.let { (name, comment, email) ->
+                return UserId(name, email, comment, isRevoked, raw = userId)
             }
+            TRAILING_COMMENT.matchEntire(userId)?.destructured?.let { (name, email, comment) ->
+                return UserId(name, email, comment, isRevoked, raw = userId)
+            }
+            NAME_EMAIL.matchEntire(userId)?.destructured?.let { (name, email) ->
+                return UserId(name, email, isRevoked = isRevoked, raw = userId)
+            }
+            return UserId(name = userId, email = "", isRevoked = isRevoked, raw = userId)
         }
     }
 }
-

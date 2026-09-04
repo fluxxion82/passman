@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -225,8 +226,7 @@ fun UserIds(
         HorizontalDivider()
 
         LazyColumn {
-            items(key.userIds) {
-                val index = key.userIds.indexOf(it)
+            itemsIndexed(key.userIds) { index, userId ->
                 val isSelected = selectedRow.value == index
                 Row(
                     modifier = Modifier
@@ -236,14 +236,14 @@ fun UserIds(
                         )
                 ) {
                     Text(
-                        text = it.name,
+                        text = userId.displayName,
                         modifier = Modifier.weight(1f).padding(8.dp),
-                        style = TextStyle(textDecoration = if (it.isRevoked) TextDecoration.LineThrough else TextDecoration.None)
+                        style = TextStyle(textDecoration = if (userId.isRevoked) TextDecoration.LineThrough else TextDecoration.None)
                     )
                     Text(
-                        text = it.email,
+                        text = userId.email,
                         modifier = Modifier.weight(1f).padding(8.dp),
-                        style = TextStyle(textDecoration = if (it.isRevoked) TextDecoration.LineThrough else TextDecoration.None)
+                        style = TextStyle(textDecoration = if (userId.isRevoked) TextDecoration.LineThrough else TextDecoration.None)
                     )
                 }
             }

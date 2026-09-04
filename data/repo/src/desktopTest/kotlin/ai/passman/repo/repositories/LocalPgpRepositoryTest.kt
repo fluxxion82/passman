@@ -426,6 +426,49 @@ class LocalPgpRepositoryTest {
         assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(outcome).cause)
     }
 
+    private fun commentedKeyPair() = runBlocking {
+        secretRingFile.delete()
+        publicRingFile.delete()
+        val generator = PgpKeys.createPgpKeyRingGenerator(
+            userId = COMMENTED_USER_ID,
+            algorithm = EDDSA,
+            length = 256,
+            expirationInSeconds = 0,
+            password = "test-password",
+        )
+        PgpKeys.saveSecretKeyRingToFile(generator.generateSecretKeyRing(), secretRingFile.absolutePath)
+        PgpKeys.savePublicKeyRingToFile(generator.generatePublicKeyRing(), publicRingFile.absolutePath)
+        repository.getKeys().single()
+    }
+
+    private fun ringUserIds(): List<String> =
+        PgpKeys.getPublicKeyRing(publicRingFile.readBytes()).publicKey.userIDs.asSequence().toList()
+
+    @Test
+    fun modifyUserId_removesAUidCarryingAComment() = runBlocking<Unit> {
+        val pair = commentedKeyPair()
+        check(ringUserIds() == listOf(COMMENTED_USER_ID))
+
+        val outcome = repository.modifyUserId(
+            pair, "test-password", pair.publicKey.userIds.single(), UserIdAction.REMOVE
+        )
+
+        assertIs<Outcome.Success<Unit>>(outcome)
+        assertTrue(ringUserIds().isEmpty())
+    }
+
+    @Test
+    fun modifyUserId_revokingAUidWithACommentDoesNotAddASecondOne() = runBlocking<Unit> {
+        val pair = commentedKeyPair()
+
+        val outcome = repository.modifyUserId(
+            pair, "test-password", pair.publicKey.userIds.single(), UserIdAction.REVOKE
+        )
+
+        assertIs<Outcome.Success<Unit>>(outcome)
+        assertEquals(listOf(COMMENTED_USER_ID), ringUserIds())
+    }
+
     // The four mutating paths test the passphrase at PgpKeys.getSecretKeyRing, before any write.
     @Test
     fun changeKeyPassword_refusesAWrongOldPassphrase() = runBlocking<Unit> {
@@ -1022,6 +1065,7 @@ class LocalPgpRepositoryTest {
         const val PROBE_ATTEMPTS = 8
 
         const val UNKNOWN_ALGORITHM_ID = 35
+        const val COMMENTED_USER_ID = "Test User <test@example.com> (work)"
     }
 
 }

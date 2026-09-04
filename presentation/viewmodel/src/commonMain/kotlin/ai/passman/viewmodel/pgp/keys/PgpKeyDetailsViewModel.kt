@@ -84,12 +84,12 @@ open class PgpKeyDetailsViewModel(
 
     fun onRevokeUserId(userIdIndex: Int) = viewModelScope.launch {
         val userId = pgpKey.value!!.publicKey.userIds[userIdIndex]
-        navigation.send(RevokeUserId(keyId, userId.toString(), UserIdAction.REVOKE))
+        navigation.send(RevokeUserId(keyId, userId.wireForm(), UserIdAction.REVOKE))
     }
 
     fun onRemoveUserId(userIdIndex: Int) = viewModelScope.launch {
         val userId = pgpKey.value!!.publicKey.userIds[userIdIndex]
-        navigation.send(RemoveUserId(keyId, userId.toString(), UserIdAction.REMOVE))
+        navigation.send(RemoveUserId(keyId, userId.wireForm(), UserIdAction.REMOVE))
     }
 
     fun onChangeExpirationDate() = viewModelScope.launch { navigation.send(ChangeExpiryKey(keyId)) }

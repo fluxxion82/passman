@@ -544,7 +544,7 @@ internal class LocalPgpRepository(
             val user = userPreferences.getUser() as AppUser.LoggedIn
             // Parses the live rings and encodes new ones over them - read and write both inside.
             inKeyDirectory(user.userName) {
-                pgpClient.modifyUserId(keyPair = keyPair, userId.toString(), password, userIdAction)
+                pgpClient.modifyUserId(keyPair = keyPair, userId.wireForm(), password, userIdAction)
             }
             Outcome.Success(Unit)
         }.getOrElse {

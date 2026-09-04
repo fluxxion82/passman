@@ -69,7 +69,7 @@ open class PgpCryptViewModel(
             )
             // subKeys.emit(key)
             currentUserId.emit(
-                key.publicKey.userIds.first().copy(comment = "").toString()
+                key.publicKey.userIds.first().wireForm()
             )
         }
     }
