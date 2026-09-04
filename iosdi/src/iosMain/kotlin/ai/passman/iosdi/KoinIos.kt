@@ -18,8 +18,8 @@ import org.koin.core.module.Module
  * The `extra` parameter lets the iOS app contribute platform-specific bindings (logger
  * adapter, notification handler, etc.) without modifying shared code.
  *
- * NOTE: Repository bindings for `PgpRepository`, `KeystoreRepository`, `UserRepository`,
- * `PasswordRepository`, etc. are NOT loaded here. Those iOS-side stubs (or real
+ * NOTE: Repository bindings for `PgpRepository`, `KeystoreRepository`, `SessionKeyCache`,
+ * `UserRepository`, `PasswordRepository`, etc. are NOT loaded here. Those iOS-side stubs (or real
  * implementations once ObjectivePGP cinterop lands for PGP, Apple Keychain Services for
  * Keystore, etc.) belong in a future `iosModule` parameter passed through `extra`.
  */

@@ -1,10 +1,12 @@
 package ai.passman.domain.user.lock
 
 import ai.passman.domain.base.CoroutineScopeFacade
-import ai.passman.domain.crypto.model.EncryptedData
 import ai.passman.domain.base.model.Outcome
-import ai.passman.domain.crypto.repository.CryptoPreferences
+import ai.passman.domain.crypto.RecordingCryptoPreferences
+import ai.passman.domain.crypto.RecordingSessionKeyCache
 import ai.passman.domain.initialization.models.UserState
+import ai.passman.domain.keystore.ClearCryptoKeys
+import ai.passman.domain.keystore.FakeKeystoreRepository
 import ai.passman.domain.user.GetAppUser
 import ai.passman.domain.user.LogoutUser
 import ai.passman.domain.user.models.AppUser
@@ -60,6 +62,19 @@ class IdleSessionLockTest {
         assertEquals(1, world.repository.logouts, "expected exactly one logout")
         assertEquals(1, world.locks.size, "expected exactly one lock event")
         assertTrue(world.cryptoPreferences.keysCleared, "a lock is a full logout - session keys go too")
+    }
+
+    /** The idle lock is the second trigger for the same teardown, and it must reach as far. */
+    @Test
+    fun `an idle lock drops the key caches a logout drops`() = runTest {
+        val world = world()
+
+        world.start(this)
+        advanceTimeBy(TIMEOUT + 1.seconds)
+        runCurrent()
+
+        assertEquals(1, world.keystore.keyStoreClears, "the unlocked keystore outlived the lock")
+        assertEquals(1, world.keyCache.clears, "the post-quantum private keys outlived the lock")
     }
 
     @Test
@@ -291,6 +306,8 @@ class IdleSessionLockTest {
         val preferences = FakeUserPreferences(initialUser)
         val repository = RecordingUserRepository()
         val cryptoPreferences = RecordingCryptoPreferences()
+        val keystore = FakeKeystoreRepository()
+        val keyCache = RecordingSessionKeyCache()
         val activityClock = UserActivityClock(clock)
         val lockPersistence = InMemorySessionLockPersistence()
         val locks = mutableListOf<Unit>()
@@ -303,7 +320,7 @@ class IdleSessionLockTest {
                 getAppUser = GetAppUser(userPreferences = preferences, userEvents = userEvents),
                 logoutUser = LogoutUser(
                     userPreferences = preferences,
-                    cryptoPreferences = cryptoPreferences,
+                    clearCryptoKeys = ClearCryptoKeys(keystore, cryptoPreferences, keyCache),
                     userRepository = repository,
                     userEvents = userEvents,
                 ),
@@ -381,21 +398,6 @@ class IdleSessionLockTest {
 
         private fun unused(name: String): Nothing =
             throw UnsupportedOperationException("the idle lock must never call UserRepository.$name")
-    }
-
-    private class RecordingCryptoPreferences : CryptoPreferences {
-        var keysCleared = false
-            private set
-
-        override fun clearKeys() {
-            keysCleared = true
-        }
-
-        override fun getEncryptedKey(): String? = null
-        override fun setEncryptedKey(key: String?) = Unit
-        override suspend fun getEncryptedData(): EncryptedData? = null
-        override suspend fun setEncryptedData(cipherData: EncryptedData) = Unit
-        override fun clearEncryptedData() = Unit
     }
 
     private companion object {

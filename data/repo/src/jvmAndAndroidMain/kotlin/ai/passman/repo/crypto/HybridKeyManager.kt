@@ -86,6 +86,13 @@ class HybridKeyManager(
         }
     }
 
+    /** Drops the cached keypair. Nulls only: `getKeyPair` hands `cached` out by reference, and
+     * zeroing here would corrupt a sync still decrypting with it. */
+    suspend fun clearCache() = loadMutex.withLock {
+        cached = null
+        cachedUser = null
+    }
+
     /** Wire form of the current user's hybrid public key (`x25519 | mlkemLen | mlkem`). */
     suspend fun getPublicKeySerialized(): ByteArray? =
         getKeyPair()?.let { EnvelopeCodec.serializePublicKey(it.publicKey) }

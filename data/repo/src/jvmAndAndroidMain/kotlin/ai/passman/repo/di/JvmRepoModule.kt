@@ -4,12 +4,14 @@ import ai.passman.keystore.JvmKeyStoreClient
 import ai.passman.keystore.KeystoreClient
 import ai.passman.pgp.service.PgpClient
 import ai.passman.domain.connectivity.service.PeerProbe
+import ai.passman.domain.crypto.repository.SessionKeyCache
 import ai.passman.platform.transfer.ArtifactSyncClient
 import ai.passman.platform.transfer.TlsPeerProbe
 import ai.passman.platform.transfer.JvmKeystoreTransferService
 import ai.passman.platform.transfer.JvmPgpTransferService
 import ai.passman.platform.transfer.KeystoreTransferService
 import ai.passman.platform.transfer.PgpTransferService
+import ai.passman.repo.crypto.PqSessionKeyCache
 import ai.passman.repo.repositories.LocalKeystoreRepository
 import ai.passman.domain.settings.repository.PreservedCopyRepository
 import ai.passman.repo.repositories.LocalPreservedCopyRepository
@@ -40,6 +42,8 @@ val jvmRepoModule = module {
             trustedDevices = get(),
         )
     }
+
+    single<SessionKeyCache> { PqSessionKeyCache(hybridKeyManager = get(), mlDsaKeyManager = get()) }
 
     // Registered here rather than per platform module: all three transfer services (password included,
     // and that one is bound in data:local:platform) resolve this single instance.

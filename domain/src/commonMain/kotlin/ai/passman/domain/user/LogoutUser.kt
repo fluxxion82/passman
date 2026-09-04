@@ -1,7 +1,7 @@
 package ai.passman.domain.user
 
 import ai.passman.domain.base.Usecase
-import ai.passman.domain.crypto.repository.CryptoPreferences
+import ai.passman.domain.keystore.ClearCryptoKeys
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.UserEvent
 import ai.passman.domain.user.persistences.UserEventPersistence
@@ -10,7 +10,7 @@ import ai.passman.domain.user.repository.UserRepository
 
 class LogoutUser(
     private val userPreferences: UserPreferences,
-    private val cryptoPreferences: CryptoPreferences,
+    private val clearCryptoKeys: ClearCryptoKeys,
     private val userRepository: UserRepository,
     private val userEvents: UserEventPersistence,
 ) : Usecase<Boolean, Unit> {
@@ -25,8 +25,7 @@ class LogoutUser(
 
         // Full logout
         if (param) {
-            // we might want two different clear options for full and partial clearing
-            cryptoPreferences.clearKeys()
+            clearCryptoKeys(Unit)
         }
     }
 }

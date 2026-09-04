@@ -60,6 +60,11 @@ class MlDsaKeyManager(
         }
     }
 
+    suspend fun clearCache() = loadMutex.withLock {
+        cached = null
+        cachedUser = null
+    }
+
     /** Wire form of the current user's ML-DSA-65 public key. */
     suspend fun getPublicKeySerialized(): ByteArray? = getKeyPair()?.publicKey?.copyOf()
 

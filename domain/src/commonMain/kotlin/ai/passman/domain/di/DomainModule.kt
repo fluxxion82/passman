@@ -160,7 +160,7 @@ val domainModule = module {
     single { GetKeystore(keystoreRepository = get(), keystoreEventPersistence = get()) }
     single { GetKeystoreAliases(keystoreRepository = get()) }
     single { AddKeyStoreEntry(keystoreRepository = get(), keystoreEventPersistence = get()) }
-    single { ClearCryptoKeys(keystoreRepository = get(), cryptoPreferences = get()) }
+    single { ClearCryptoKeys(keystoreRepository = get(), cryptoPreferences = get(), sessionKeyCache = get()) }
     single { CreateKeyStore(keystoreRepository = get(), keystoreEventPersistence = get()) }
     single { AddKeystoreKey(keystoreRepository = get(), keystoreEventPersistence = get()) }
     single { DeleteKeystore(keystoreRepository = get(), keystoreEventPersistence = get()) }
@@ -330,7 +330,14 @@ val domainModule = module {
             importDeveloperKey = get(),
         )
     }
-    single { LogoutUser(userPreferences = get(), cryptoPreferences = get(), userRepository = get(), userEvents = get()) }
+    single {
+        LogoutUser(
+            userPreferences = get(),
+            userRepository = get(),
+            userEvents = get(),
+            clearCryptoKeys = get(),
+        )
+    }
     single {
         SignUpUser(
             repository = get(),

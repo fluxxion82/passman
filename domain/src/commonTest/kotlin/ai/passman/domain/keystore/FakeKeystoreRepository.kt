@@ -24,6 +24,8 @@ class FakeKeystoreRepository(
 
     val createRequests = mutableListOf<CreateKeyStore.CreateRequest>()
     val deleteCalls = mutableListOf<Triple<String, String, String>>()
+    var keyStoreClears = 0
+        private set
 
     override suspend fun createKeyStore(request: CreateKeyStore.CreateRequest): Outcome<KeyStoreInfo> {
         createRequests += request
@@ -117,7 +119,9 @@ class FakeKeystoreRepository(
     override suspend fun transferKeystores(device: TrustedDevice): Outcome<Unit> = unsupported("transferKeystores")
     override suspend fun pushKeystores(device: TrustedDevice): Outcome<Unit> = push(device)
     override suspend fun pullKeystores(device: TrustedDevice): Outcome<Unit> = pull(device)
-    override fun clearKeyStore(): Unit = unsupported("clearKeyStore")
+    override fun clearKeyStore() {
+        keyStoreClears++
+    }
 
     companion object {
         private fun unsupported(name: String): Nothing =
