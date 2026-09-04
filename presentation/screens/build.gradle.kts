@@ -1,6 +1,7 @@
 plugins {
     id("passman.kmp.android")
     id("passman.compose")
+    id("passman.test")
     alias(libs.plugins.kotlin.serialization)
 }
 
@@ -44,6 +45,11 @@ kotlin {
         getByName("commonTest") {
             dependencies {
                 implementation(libs.kotlinx.coroutines.test)
+            }
+        }
+        getByName("desktopTest") {
+            dependencies {
+                implementation(libs.compose.ui.test)
             }
         }
         getByName("desktopMain") {

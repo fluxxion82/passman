@@ -203,6 +203,7 @@ fun NavGraphBuilder.onboardGraph(
 fun NavGraphBuilder.passwordGraph(
     navController: NavController,
     snackbarHostState: SnackbarHostState,
+    showMessage: (String) -> Unit,
     showDrawer: MutableState<Boolean>,
     showBack: MutableState<Boolean>,
     topBarActions: MutableState<@Composable RowScope.() -> Unit>,
@@ -232,6 +233,7 @@ fun NavGraphBuilder.passwordGraph(
             navController = navController,
             presenter = presenter,
             snackbarHostState = snackbarHostState,
+            showMessage = showMessage,
         )
     }
 }

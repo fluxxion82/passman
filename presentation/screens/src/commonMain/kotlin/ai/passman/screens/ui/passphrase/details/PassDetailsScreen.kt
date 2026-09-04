@@ -20,6 +20,7 @@ fun PassDetailsScreen(
     navController: NavController,
     presenter: PassDetailsViewModel,
     snackbarHostState: SnackbarHostState,
+    showMessage: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
 
@@ -32,9 +33,8 @@ fun PassDetailsScreen(
                     snackbarHostState.showSnackbar("Copied!")
                 }
 
-                is ShowMessage -> launch {
-                    snackbarHostState.showSnackbar(event.message)
-                }
+                // Not this screen's scope: the Back behind it pops the effect a snackbar would run in.
+                is ShowMessage -> showMessage(event.message)
             }
         }
     }

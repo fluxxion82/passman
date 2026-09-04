@@ -79,6 +79,10 @@ fun HomeScreen(
         }
     }
 
+    // Scoped to HomeScreen, so it outlives every destination in the NavHost below.
+    val showMessage: (String) -> Unit =
+        remember { { message: String -> scope.launch { snackbarHostState.showSnackbar(message) } } }
+
     val updateTitleText = remember {
         val updateTitle: (String, Boolean) -> Unit = { title, action ->
             showDrawer.value= true
@@ -168,6 +172,7 @@ fun HomeScreen(
             passwordGraph(
                 navController = navController,
                 snackbarHostState = snackbarHostState,
+                showMessage = showMessage,
                 showDrawer = showDrawer,
                 showBack = showBack,
                 topBarActions = topBarActions,

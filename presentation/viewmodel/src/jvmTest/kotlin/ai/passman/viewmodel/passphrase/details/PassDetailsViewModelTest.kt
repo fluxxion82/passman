@@ -322,6 +322,30 @@ class PassDetailsViewModelTest {
         coVerify(exactly = 2) { updatePassword.invoke(any()) }
     }
 
+    @Test
+    fun `an entry that cannot be loaded reports why and closes the screen`() = runTest {
+        coEvery { getPassword.invoke("uuid-harbour") } returns null
+
+        val vm = newVm()
+        runCurrent()
+
+        assertIs<ShowMessage>(vm.navigation.tryReceive().getOrNull())
+        runCurrent()
+        assertEquals(Back, vm.navigation.tryReceive().getOrNull())
+    }
+
+    @Test
+    fun `deleting an entry that never loaded does not reach the vault`() = runTest {
+        coEvery { getPassword.invoke("uuid-harbour") } returns null
+
+        val vm = newVm()
+        runCurrent()
+        vm.onDeleteClicked()
+        runCurrent()
+
+        coVerify(exactly = 0) { deletePassword.invoke(any()) }
+    }
+
     /** Written against every flow edit mode can touch: an eighth field must fail here, not leak. */
     @Test
     fun `cancel restores every field from the loaded entry`() = runTest {

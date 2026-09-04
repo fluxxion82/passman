@@ -113,10 +113,9 @@ open class PassDetailsViewModel(
                 lastEditedAt.emit(entry.dateCreated)
                 activity.emit(entry.activity)
             } else {
-                // we have problems
-                KLogger.d {
-                    "no pass found"
-                }
+                KLogger.e { "no entry for $passwordUuid - leaving the screen" }
+                navigation.send(ShowMessage("That entry could not be opened"))
+                navigation.send(Back)
             }
         }
     }
@@ -306,6 +305,7 @@ open class PassDetailsViewModel(
         KLogger.d {
             "delete clicked"
         }
+        if (passwordEntry == null) return
         viewModelScope.launch {
             if (deletePassword(passwordUuid)) {
                 navigation.send(Back)
