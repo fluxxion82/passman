@@ -9,4 +9,6 @@ sealed class KeystoreFailure {
     data object CreateKeystore : Failure.FeatureFailure()
     data object KeyGenerationFailure : Failure.FeatureFailure()
     data object ChangePasswordFailure : Failure.FeatureFailure()
+    data object EncryptFailure : Failure.FeatureFailure()
+    data object DecryptFailure : Failure.FeatureFailure()
 }

@@ -765,6 +765,16 @@ class LocalPgpRepositoryTest {
     }
 
     @Test
+    fun encryptPgpFile_reportsAMissingSourceInsteadOfThrowing() = runBlocking<Unit> {
+        val result = repository.encryptPgpFile(
+            File(localDir, "no-such-file.txt").absolutePath,
+            publicRingFile.absolutePath,
+        )
+
+        assertIs<Outcome.Error>(result)
+    }
+
+    @Test
     fun deletePgpKey_leavesTempStagingFilesAlone() = runBlocking {
         val temp = File(pgpUserDir, "aaa_staged.9${DirectoryBundler.TEMP_FILE_SUFFIX}")
         PgpKeys.savePublicKeyRingToFile(publicRing, temp.absolutePath)

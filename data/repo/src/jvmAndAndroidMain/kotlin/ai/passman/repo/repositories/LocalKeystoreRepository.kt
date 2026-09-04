@@ -21,6 +21,7 @@ import ai.passman.cache.di.passmanSessionScope
 import ai.passman.cache.di.closeKeystoreCacheScope
 import ai.passman.logging.KLogger
 import ai.passman.domain.base.CoroutinesContextFacade
+import ai.passman.domain.base.catchingCancellable
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.base.model.isSuccessful
 import ai.passman.domain.crypto.model.EncryptedData
@@ -495,16 +496,20 @@ class LocalKeystoreRepository(
         filePath: String,
     ): Outcome<EncryptedData> =
         withContext(coroutinesContextFacade.io) {
-            keystoreCacheScope(keystoreSession) { scope ->
-                val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
-                when (val key = encryptionKey(keyCacheManager, keystorePath, keystoreName, keyAlias, keyPassword)) {
-                    is Outcome.Success -> {
-                        val newFile = createNewFileWithAppendedName(filePath, "encrypted")
-                        keyStoreClient.encryptFile(filePath, newFile.absolutePath, key.value, cipherSalt.encodeToByteArray())
+            catchingCancellable {
+                keystoreCacheScope(keystoreSession) { scope ->
+                    val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
+                    when (val key = encryptionKey(keyCacheManager, keystorePath, keystoreName, keyAlias, keyPassword)) {
+                        is Outcome.Success -> {
+                            val newFile = createNewFileWithAppendedName(filePath, "encrypted")
+                            keyStoreClient.encryptFile(filePath, newFile.absolutePath, key.value, cipherSalt.encodeToByteArray())
+                        }
+                        is Outcome.Error -> key
                     }
-                    is Outcome.Error -> key
                 }
-            }
+            }.onFailure {
+                KLogger.e(it) { "failed to encrypt file" }
+            }.getOrNull() ?: Outcome.Error("failed to encrypt file", KeystoreFailure.EncryptFailure)
         }
 
     override suspend fun decryptText(
@@ -534,16 +539,20 @@ class LocalKeystoreRepository(
         filePath: String
     ): Outcome<String> =
         withContext(coroutinesContextFacade.io) {
-            keystoreCacheScope(keystoreSession) { scope ->
-                val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
-                when (val r = unwrapPrivateKey(keyCacheManager, keyAlias, keyPassword)) {
-                    is Outcome.Success -> {
-                        val newFile = createNewFileWithAppendedName(filePath, "decrypted")
-                        keyStoreClient.decryptFile(r.value, cipherFilePath = filePath, newFile.absolutePath, cipherSalt, keyPassword)
+            catchingCancellable {
+                keystoreCacheScope(keystoreSession) { scope ->
+                    val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
+                    when (val r = unwrapPrivateKey(keyCacheManager, keyAlias, keyPassword)) {
+                        is Outcome.Success -> {
+                            val newFile = createNewFileWithAppendedName(filePath, "decrypted")
+                            keyStoreClient.decryptFile(r.value, cipherFilePath = filePath, newFile.absolutePath, cipherSalt, keyPassword)
+                        }
+                        is Outcome.Error -> r
                     }
-                    is Outcome.Error -> r
                 }
-            }
+            }.onFailure {
+                KLogger.e(it) { "failed to decrypt file" }
+            }.getOrNull() ?: Outcome.Error("failed to decrypt file", KeystoreFailure.DecryptFailure)
         }
 
     override suspend fun signText(

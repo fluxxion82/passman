@@ -386,6 +386,30 @@ class LocalKeystoreRepositoryTest {
     }
 
     @Test
+    fun encryptFile_reportsAMissingSourceInsteadOfThrowing() = runBlocking<Unit> {
+        loadAliases()
+
+        val result = repository.encryptFile(
+            keystoreDir.absolutePath, keystoreName, rsaAlias, rsaPassword, "salt",
+            File(localDir, "no-such-file.txt").absolutePath,
+        )
+
+        assertIs<Outcome.Error>(result)
+    }
+
+    @Test
+    fun decryptFile_reportsAMissingSourceInsteadOfThrowing() = runBlocking<Unit> {
+        loadAliases()
+
+        val result = repository.decryptFile(
+            keystoreDir.absolutePath, keystoreName, rsaAlias, rsaPassword, "salt",
+            File(localDir, "no-such-file.txt").absolutePath,
+        )
+
+        assertIs<Outcome.Error>(result)
+    }
+
+    @Test
     fun aesAlias_isListedAndRequiresCorrectPasswordForEncryptAndDecrypt() = runBlocking {
         val aliases = loadAliases()
         assertEquals(KeystoreKeyAlgorithm.AES, aliases.single { it.keyAlias == aesAlias }.keyAlgorithm)

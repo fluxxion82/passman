@@ -29,6 +29,7 @@ import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY_HANDLE
 import ai.passman.repo.model.AlgorithmDetails
 import ai.passman.logging.KLogger
 import ai.passman.domain.base.CoroutinesContextFacade
+import ai.passman.domain.base.catchingCancellable
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.base.model.isSuccessful
 import ai.passman.domain.pgp.exception.PgpFailure
@@ -371,8 +372,12 @@ internal class LocalPgpRepository(
 
     override suspend fun encryptPgpFile(filePath: String, publicKeyPath: String): Outcome<String> =
         withContext(coroutinesContextFacade.io) {
-            val newFile = createNewFileWithAppendedName(filePath, "encrypted")
-            pgpClient.encryptPgpFile(filePath, newFile.absolutePath, publicKeyPath)
+            catchingCancellable {
+                val newFile = createNewFileWithAppendedName(filePath, "encrypted")
+                pgpClient.encryptPgpFile(filePath, newFile.absolutePath, publicKeyPath)
+            }.onFailure {
+                KLogger.e(it) { "failed to encrypt file" }
+            }.getOrNull() ?: Outcome.Error("failed to encrypt file", PgpFailure.EncryptFailure)
         }
 
     override suspend fun decryptPgpMessage(encryptedText: String, secretKeyPath: String, keyPassword: String): Outcome<String> =
