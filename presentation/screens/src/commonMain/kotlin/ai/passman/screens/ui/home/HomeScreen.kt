@@ -7,6 +7,7 @@ import ai.passman.screens.ui.*
 import ai.passman.screens.ui.passphrase.add.AddPassEntryScreen
 import ai.passman.viewmodel.home.HomeViewModel
 import ai.passman.viewvo.home.HomeNavigation
+import ai.passman.viewvo.home.HomeSection
 import ai.passman.viewmodel.passphrase.add.AddPassEntryViewModel
 import ai.passman.domain.settings.model.ThemeMode
 import androidx.compose.foundation.layout.RowScope
@@ -16,6 +17,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.*
 import androidx.navigation.NavController
 import androidx.navigation.NavDestination.Companion.hasRoute
+import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
@@ -24,13 +26,13 @@ import kotlinx.coroutines.launch
 import org.koin.compose.viewmodel.koinViewModel
 import org.koin.core.annotation.KoinExperimentalAPI
 
-val menuList = listOf(
-    MenuItem("Password Management"),
-    MenuItem("PGP Tools"),
-    MenuItem("Keystore"),
-    MenuItem("Settings"),
-    MenuItem("Logout")
-)
+private val passwordMenuItem = MenuItem("Password Management")
+private val pgpMenuItem = MenuItem("PGP Tools")
+private val keystoreMenuItem = MenuItem("Keystore")
+private val settingsMenuItem = MenuItem("Settings")
+private val logoutMenuItem = MenuItem("Logout")
+
+val menuList = listOf(passwordMenuItem, pgpMenuItem, keystoreMenuItem, settingsMenuItem, logoutMenuItem)
 
 @OptIn(KoinExperimentalAPI::class)
 @Composable
@@ -62,7 +64,7 @@ fun HomeScreen(
     }
 
     val screenTitle = remember { mutableStateOf("PassMan") }
-    var currentMenuItem by remember { mutableIntStateOf(0) }
+    var currentSection by remember { mutableStateOf(HomeSection.Passwords) }
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val snackbarHostState = remember { SnackbarHostState() }
     val showDrawer = remember { mutableStateOf(true) }
@@ -93,6 +95,14 @@ fun HomeScreen(
         val listener = NavController.OnDestinationChangedListener { _, destination, _ ->
             topBarActions.value = {}
             topBarOverride.value = null
+            // Hierarchy walk so nested destinations resolve to their graph. The listener also fires
+            // for the current destination as it is added, so a recreation restores this too.
+            currentSection = when {
+                destination.hierarchy.any { it.hasRoute(PgpGraph::class) } -> HomeSection.Pgp
+                destination.hierarchy.any { it.hasRoute(KeystoreGraph::class) } -> HomeSection.Keystore
+                destination.hierarchy.any { it.hasRoute(SettingsGraph::class) } -> HomeSection.Settings
+                else -> HomeSection.Passwords
+            }
             when {
                 destination.hasRoute(Settings::class) -> updateTitleText("Settings", false)
                 destination.hasRoute(PasswordHome::class) -> updateTitleText("Passwords", true)
@@ -105,6 +115,13 @@ fun HomeScreen(
         onDispose { navController.removeOnDestinationChangedListener(listener) }
     }
 
+    // Composed unconditionally: the Android actual registers an activity-result launcher, and one
+    // registered only while a branch is taken drops the result the pick was launched for. The
+    // section is latched at the tap for the same reason: staging outlives a section change, and
+    // the one current when the file lands may have no importer to hand it to.
+    val importSection = remember { mutableStateOf(HomeSection.Passwords) }
+    val importHandler = getFileHandler { path -> presenter.importFile(importSection.value, path) }
+
     MainContent(
         title = screenTitle.value,
         menuItems = menuList,
@@ -113,24 +130,24 @@ fun HomeScreen(
         showActionButton = showActionButton.value,
         drawerState = drawerState,
         snackbarHostState = snackbarHostState,
-        fabMenu = if (currentMenuItem == 1 || currentMenuItem == 2) mapOf(
-            "Import" to getFileHandler { path ->
-                presenter.importFile(currentMenuItem, path)
-            }::openFilePicker,
-            "Create" to { presenter.onActionClick(currentMenuItem) },
+        fabMenu = if (currentSection == HomeSection.Pgp || currentSection == HomeSection.Keystore) mapOf(
+            "Import" to {
+                importSection.value = currentSection
+                importHandler.openFilePicker()
+            },
+            "Create" to { presenter.onActionClick(currentSection) },
         ) else mapOf(),
         onMenuItemClick = {
-            currentMenuItem = menuList.indexOf(it)
-            when (currentMenuItem) {
-                0 -> presenter.onPasswordManagement()
-                1 -> presenter.onPgpClick()
-                2 -> presenter.onKeystoreClick()
-                3 -> presenter.onSettingsClick()
-                4 -> presenter.onLogoutClick()
+            when (it) {
+                passwordMenuItem -> presenter.onPasswordManagement()
+                pgpMenuItem -> presenter.onPgpClick()
+                keystoreMenuItem -> presenter.onKeystoreClick()
+                settingsMenuItem -> presenter.onSettingsClick()
+                logoutMenuItem -> presenter.onLogoutClick()
             }
         },
         onActionButtonClick = {
-            presenter.onActionClick(currentMenuItem)
+            presenter.onActionClick(currentSection)
         },
         onLeftButtonClick =  {
             if (showDrawer.value) {

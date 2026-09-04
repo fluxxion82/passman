@@ -7,6 +7,7 @@ import ai.passman.domain.pgp.ImportPgpKey
 import ai.passman.domain.user.LogoutUser
 import ai.passman.viewmodel.base.BaseViewModel
 import ai.passman.viewvo.home.HomeNavigation
+import ai.passman.viewvo.home.HomeSection
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
@@ -39,28 +40,24 @@ class HomeViewModel(
         }
     }
 
-    fun importFile(actionType: Int, selectedFile: String) {
+    fun importFile(section: HomeSection, selectedFile: String) {
         viewModelScope.launch {
-            when (actionType) {
-                1 -> when (val outcome = importPgpKeys(selectedFile)) {
-                    is Outcome.Success -> Unit
-                    is Outcome.Error -> userMessages.send(outcome.message)
-                }
-                2 -> when (val outcome = importKeystore(selectedFile)) {
-                    is Outcome.Success -> Unit
-                    is Outcome.Error -> userMessages.send(outcome.message)
-                }
+            val outcome = when (section) {
+                HomeSection.Pgp -> importPgpKeys(selectedFile)
+                HomeSection.Keystore -> importKeystore(selectedFile)
+                HomeSection.Passwords, HomeSection.Settings -> null
             }
+            if (outcome is Outcome.Error) userMessages.send(outcome.message)
         }
     }
 
-    fun onActionClick(actionType: Int) {
+    fun onActionClick(section: HomeSection) {
         viewModelScope.launch {
-            when (actionType) {
-                0 -> navigation.send(HomeNavigation.AddPass)
-                1 -> navigation.send(HomeNavigation.AddPgpKey)
-                2 -> navigation.send(HomeNavigation.AddKeystore)
-                else -> error("not supported")
+            when (section) {
+                HomeSection.Passwords -> navigation.send(HomeNavigation.AddPass)
+                HomeSection.Pgp -> navigation.send(HomeNavigation.AddPgpKey)
+                HomeSection.Keystore -> navigation.send(HomeNavigation.AddKeystore)
+                HomeSection.Settings -> Unit
             }
         }
     }
