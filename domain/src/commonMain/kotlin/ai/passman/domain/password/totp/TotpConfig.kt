@@ -9,6 +9,11 @@ class TotpConfig(
     val digits: Int = 6,
     val periodSeconds: Int = 30,
 ) {
+    init {
+        // Non-empty base32 can decode to no bytes (`secret=A`), and HmacSha1 zero-extends an empty key.
+        require(secret.isNotEmpty()) { "TOTP secret decoded to no bytes" }
+    }
+
     companion object {
         /**
          * The storage-friendly form of a pasted or scanned seed, or null when it does not parse.
@@ -34,9 +39,7 @@ class TotpConfig(
             val trimmed = input.trim()
             require(trimmed.isNotEmpty()) { "TOTP seed is empty" }
             if (!trimmed.startsWith("otpauth://", ignoreCase = true)) {
-                val secret = Base32.decode(trimmed)
-                require(secret.isNotEmpty()) { "TOTP seed is empty" }
-                return TotpConfig(secret)
+                return TotpConfig(Base32.decode(trimmed))
             }
 
             val afterScheme = trimmed.substring("otpauth://".length)

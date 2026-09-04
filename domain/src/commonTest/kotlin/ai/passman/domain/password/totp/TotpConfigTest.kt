@@ -109,4 +109,29 @@ class TotpConfigTest {
             TotpConfig.parse("otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP&digits=4")
         }
     }
+
+    /**
+     * A one-character secret is non-empty as text and empty as bytes, and the uri branch only ever
+     * checked the text. What it produced was worse than a rejection: HmacSha1 zero-extends an empty
+     * key to its block size, so the entry showed six digits that rotated on schedule and were never
+     * accepted anywhere.
+     */
+    @Test
+    fun `a secret that decodes to no bytes is rejected on both branches`() {
+        assertFailsWith<IllegalArgumentException> { TotpConfig.parse("A") }
+        assertFailsWith<IllegalArgumentException> { TotpConfig.parse("otpauth://totp/Example?secret=A") }
+        assertFailsWith<IllegalArgumentException> { TotpConfig.parse("otpauth://totp/Example?secret=-") }
+    }
+
+    /** And a caller constructing one directly cannot skip the check either. */
+    @Test
+    fun `an empty secret is rejected at construction`() {
+        assertFailsWith<IllegalArgumentException> { TotpConfig(ByteArray(0)) }
+    }
+
+    @Test
+    fun `normalizing a seed that decodes to no bytes yields null`() {
+        assertEquals(null, TotpConfig.normalizeSeed("A"))
+        assertEquals(null, TotpConfig.normalizeSeed("otpauth://totp/Example?secret=A"))
+    }
 }
