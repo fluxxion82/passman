@@ -15,6 +15,7 @@ import ai.passman.domain.settings.model.ThemeMode
 import ai.passman.domain.user.ChangeUserPassword
 import ai.passman.domain.user.GetBiometricUnlockState
 import ai.passman.domain.user.SetBiometricUnlock
+import ai.passman.domain.user.VerifyMasterPassword
 import ai.passman.domain.user.models.BiometricAvailability
 import ai.passman.domain.user.models.BiometricUnlockState
 import ai.passman.domain.base.model.Outcome
@@ -34,6 +35,7 @@ open class SettingsViewModel(
     private val getBiometricUnlockState: GetBiometricUnlockState,
     private val setBiometricUnlock: SetBiometricUnlock,
     private val getAppVersion: GetAppVersion,
+    private val verifyMasterPassword: VerifyMasterPassword,
     private val getPortableVaultAccess: GetPortableVaultAccess? = null,
     private val copyToClipboard: CopyToClipboard? = null,
     private val upgradePortableVaultRecovery: UpgradePortableVaultRecovery? = null,
@@ -89,6 +91,10 @@ open class SettingsViewModel(
     val appVersion = MutableStateFlow("")
     val portableVaultAccess = MutableStateFlow<PortableVaultAccess?>(null)
     val portableVaultDialogVisible = MutableStateFlow(false)
+
+    /** True while the reveal is waiting on the master-password prompt. */
+    val pendingRecoveryReveal = MutableStateFlow(false)
+    val recoveryPasswordError = MutableStateFlow<String?>(null)
 
     /**
      * Enrolment state for the signed-in account.
@@ -307,12 +313,40 @@ open class SettingsViewModel(
         }
     }
 
+    /**
+     * Stages the master-password prompt. Nothing is resolved or revealed here.
+     *
+     * The same gate "Replaced by Sync" puts in front of an export, for strictly more: that hands out
+     * one displaced file, this hands out the phrase that opens the whole vault on any device.
+     */
     fun onPortableVaultAccessClicked() {
-        val access = getPortableVaultAccess ?: run {
+        if (getPortableVaultAccess == null) {
             viewModelScope.launch { userMessages.send("Portable vault recovery is unavailable") }
             return
         }
+        recoveryPasswordError.value = null
+        pendingRecoveryReveal.value = true
+    }
+
+    fun onRecoveryPasswordDismissed() {
+        pendingRecoveryReveal.value = false
+        recoveryPasswordError.value = null
+    }
+
+    /**
+     * Verifies the master password and only then asks for the recovery material, so a wrong password
+     * learns nothing — not even whether this profile has any.
+     */
+    fun onRecoveryPasswordEntered(password: String) {
+        if (!pendingRecoveryReveal.value) return
+        val access = getPortableVaultAccess ?: return
         viewModelScope.launch {
+            if (!verifyMasterPassword(password)) {
+                recoveryPasswordError.value = "That is not your master password."
+                return@launch
+            }
+            pendingRecoveryReveal.value = false
+            recoveryPasswordError.value = null
             when (val outcome = access()) {
                 is Outcome.Success -> {
                     portableVaultAccess.value = outcome.value

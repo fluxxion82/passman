@@ -1,5 +1,6 @@
 package ai.passman.screens.ui.settings
 
+import ai.passman.design.dialog.MasterPasswordDialog
 import ai.passman.design.settings.SettingsContent
 import ai.passman.screens.ui.PreservedCopiesRoute
 import ai.passman.screens.ui.SyncActivityRoute
@@ -62,6 +63,8 @@ fun SettingsScreen(
     val themeMode by presenter.themeMode.collectAsState()
     val portableVaultAccess by presenter.portableVaultAccess.collectAsState()
     val portableVaultDialogVisible by presenter.portableVaultDialogVisible.collectAsState()
+    val pendingRecoveryReveal by presenter.pendingRecoveryReveal.collectAsState()
+    val recoveryPasswordError by presenter.recoveryPasswordError.collectAsState()
     val biometricUnlock by presenter.biometricUnlock.collectAsState()
     val biometricPasswordDialogVisible by presenter.biometricPasswordDialogVisible.collectAsState()
     val biometricPassword by presenter.biometricPassword.collectAsState()
@@ -119,6 +122,17 @@ fun SettingsScreen(
         onPortableVaultRecoveryCopyClicked = presenter::onPortableVaultRecoveryCopyClicked,
         onPortableVaultRecoveryUpgradeClicked = presenter::onPortableVaultRecoveryUpgradeClicked,
     )
+
+    if (pendingRecoveryReveal) {
+        MasterPasswordDialog(
+            title = "Confirm it's you",
+            message = "Enter your master password to show your recovery phrase. Anyone holding it " +
+                "can open this vault on any device, so it is not shown without checking.",
+            error = recoveryPasswordError,
+            onConfirm = presenter::onRecoveryPasswordEntered,
+            onDismiss = presenter::onRecoveryPasswordDismissed,
+        )
+    }
 }
 
 @Preview()

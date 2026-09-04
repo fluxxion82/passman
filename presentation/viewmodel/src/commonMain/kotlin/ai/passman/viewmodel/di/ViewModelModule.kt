@@ -89,6 +89,7 @@ val viewModelModule = module {
             getBiometricUnlockState = get(),
             setBiometricUnlock = get(),
             getAppVersion = get(),
+            verifyMasterPassword = get(),
             getPortableVaultAccess = get(),
             copyToClipboard = get(),
             upgradePortableVaultRecovery = get(),

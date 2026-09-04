@@ -23,6 +23,7 @@ import ai.passman.domain.initialization.models.AppInformation
 import ai.passman.domain.initialization.models.Environment
 import ai.passman.domain.initialization.models.Version
 import ai.passman.domain.user.SetBiometricUnlock
+import ai.passman.domain.user.VerifyMasterPassword
 import ai.passman.domain.user.ValidateSignUpCredentials
 import ai.passman.domain.user.exception.AuthFailure
 import ai.passman.domain.user.models.BiometricAvailability
@@ -91,6 +92,7 @@ class SettingsViewModelTest {
         getBiometricUnlockState = GetBiometricUnlockState(biometrics, RecordingUserPreferences),
         setBiometricUnlock = SetBiometricUnlock(biometrics, RecordingUserPreferences),
         getAppVersion = GetAppVersion(TEST_APP_INFORMATION),
+        verifyMasterPassword = VerifyMasterPassword(userRepository, RecordingUserPreferences),
         getPortableVaultAccess = getPortableVaultAccess,
         copyToClipboard = copyToClipboard,
         upgradePortableVaultRecovery = upgradePortableVaultRecovery,
@@ -299,9 +301,13 @@ class SettingsViewModelTest {
         val copy = mockk<CopyToClipboard>(relaxed = true)
         val access = legacyAccess()
         coEvery { getAccess.invoke() } returns Outcome.Success(access)
-        val vm = newVm(getPortableVaultAccess = getAccess, copyToClipboard = copy)
+        val vm = newVm(
+            userRepository = AcceptingUserRepository,
+            getPortableVaultAccess = getAccess,
+            copyToClipboard = copy,
+        )
 
-        vm.onPortableVaultAccessClicked()
+        vm.revealRecovery()
         runCurrent()
         vm.onPortableVaultRecoveryCopyClicked()
         runCurrent()
@@ -318,9 +324,13 @@ class SettingsViewModelTest {
         val phrase = phraseAccess()
         coEvery { getAccess.invoke() } returns Outcome.Success(legacy)
         coEvery { upgrade.invoke() } returns Outcome.Success(phrase)
-        val vm = newVm(getPortableVaultAccess = getAccess, upgradePortableVaultRecovery = upgrade)
+        val vm = newVm(
+            userRepository = AcceptingUserRepository,
+            getPortableVaultAccess = getAccess,
+            upgradePortableVaultRecovery = upgrade,
+        )
 
-        vm.onPortableVaultAccessClicked()
+        vm.revealRecovery()
         runCurrent()
         vm.onPortableVaultRecoveryUpgradeClicked()
         runCurrent()
@@ -337,15 +347,89 @@ class SettingsViewModelTest {
         val legacy = legacyAccess()
         coEvery { getAccess.invoke() } returns Outcome.Success(legacy)
         coEvery { upgrade.invoke() } returns Outcome.Error("Recovery upgrade failed", TestFailure)
-        val vm = newVm(getPortableVaultAccess = getAccess, upgradePortableVaultRecovery = upgrade)
+        val vm = newVm(
+            userRepository = AcceptingUserRepository,
+            getPortableVaultAccess = getAccess,
+            upgradePortableVaultRecovery = upgrade,
+        )
 
-        vm.onPortableVaultAccessClicked()
+        vm.revealRecovery()
         runCurrent()
         vm.onPortableVaultRecoveryUpgradeClicked()
         runCurrent()
 
         assertEquals(legacy, vm.portableVaultAccess.value)
         assertEquals("Recovery upgrade failed", vm.userMessages.receive())
+    }
+
+    /**
+     * The gate itself. Revealing the recovery phrase hands out material that opens the vault on any
+     * device, and before this it took one tap — while exporting a single displaced file, which is
+     * strictly less, already demanded the master password.
+     */
+    @Test
+    fun `revealing the recovery phrase asks for the master password before reading anything`() = runTest {
+        val getAccess = mockk<GetPortableVaultAccess>()
+        coEvery { getAccess.invoke() } returns Outcome.Success(legacyAccess())
+        val vm = newVm(userRepository = AcceptingUserRepository, getPortableVaultAccess = getAccess)
+
+        vm.onPortableVaultAccessClicked()
+        runCurrent()
+
+        assertTrue(vm.pendingRecoveryReveal.value)
+        assertFalse(vm.portableVaultDialogVisible.value)
+        assertNull(vm.portableVaultAccess.value)
+        coVerify(exactly = 0) { getAccess.invoke() }
+    }
+
+    /** A wrong password keeps the prompt up and still never reaches the use case. */
+    @Test
+    fun `a wrong master password reveals nothing and says so`() = runTest {
+        val getAccess = mockk<GetPortableVaultAccess>()
+        coEvery { getAccess.invoke() } returns Outcome.Success(legacyAccess())
+        val vm = newVm(getPortableVaultAccess = getAccess)
+
+        vm.onPortableVaultAccessClicked()
+        vm.onRecoveryPasswordEntered("not-the-master-password")
+        runCurrent()
+
+        assertEquals("That is not your master password.", vm.recoveryPasswordError.value)
+        assertTrue(vm.pendingRecoveryReveal.value)
+        assertNull(vm.portableVaultAccess.value)
+        coVerify(exactly = 0) { getAccess.invoke() }
+    }
+
+    @Test
+    fun `the right master password closes the prompt and reveals the phrase`() = runTest {
+        val getAccess = mockk<GetPortableVaultAccess>()
+        val access = legacyAccess()
+        coEvery { getAccess.invoke() } returns Outcome.Success(access)
+        val vm = newVm(userRepository = AcceptingUserRepository, getPortableVaultAccess = getAccess)
+
+        vm.revealRecovery()
+        runCurrent()
+
+        assertFalse(vm.pendingRecoveryReveal.value)
+        assertNull(vm.recoveryPasswordError.value)
+        assertEquals(access, vm.portableVaultAccess.value)
+        assertTrue(vm.portableVaultDialogVisible.value)
+    }
+
+    /** Dismissing the prompt is not a way past it. */
+    @Test
+    fun `dismissing the prompt leaves the phrase unread`() = runTest {
+        val getAccess = mockk<GetPortableVaultAccess>()
+        coEvery { getAccess.invoke() } returns Outcome.Success(legacyAccess())
+        val vm = newVm(userRepository = AcceptingUserRepository, getPortableVaultAccess = getAccess)
+
+        vm.onPortableVaultAccessClicked()
+        vm.onRecoveryPasswordDismissed()
+        vm.onRecoveryPasswordEntered(MASTER_PASSWORD)
+        runCurrent()
+
+        assertNull(vm.portableVaultAccess.value)
+        assertFalse(vm.portableVaultDialogVisible.value)
+        coVerify(exactly = 0) { getAccess.invoke() }
     }
 
     // ---------------------------------------------------------- biometric unlock
@@ -495,6 +579,14 @@ private fun SettingsViewModel.typeAcceptablePasswords() {
     onNewPasswordChanged("correct-horse-battery-staple")
 }
 
+/** Takes the reveal through its master-password gate, which every later step is behind. */
+private fun SettingsViewModel.revealRecovery() {
+    onPortableVaultAccessClicked()
+    onRecoveryPasswordEntered(MASTER_PASSWORD)
+}
+
+private const val MASTER_PASSWORD = "old-master-password"
+
 private fun legacyAccess() = PortableVaultAccess(
     profileDirectory = "/tmp/profile",
     pkcs12Path = "/tmp/profile/legacy.recovery.p12",
@@ -625,6 +717,11 @@ private object UnusedUserRepository : UserRepository {
 
     private fun unsupported(): Nothing =
         throw UnsupportedOperationException("these tests only exercise the clipboard setting")
+}
+
+/** [UnusedUserRepository] with the one answer the recovery gate needs: the master password is right. */
+private object AcceptingUserRepository : UserRepository by UnusedUserRepository {
+    override suspend fun verifyMasterPassword(username: String, password: String) = password == MASTER_PASSWORD
 }
 
 /**
