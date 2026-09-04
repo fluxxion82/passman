@@ -227,6 +227,87 @@ class ClipboardExpiryTest {
         assertNull(clipboard.text)
     }
 
+    /** The pending clear dies with the process, so the quit path does it — same ownership rule. */
+    @Test
+    fun `flushing on the way out clears a clip that is still ours`() = runTest {
+        val clipboard = FakeClipboard()
+        val expiring = newClipboard(clipboard)
+        expiring.copy("hunter2")
+
+        expiring.flush()
+
+        assertNull(clipboard.text, "the secret survived the quit")
+        assertEquals(1, clipboard.clears)
+        assertNull(expiring.pendingClip())
+        assertNull(expiring.pendingClear())
+    }
+
+    /** Same rule as the timer: somebody else's clip is theirs, quit or no quit. */
+    @Test
+    fun `flushing leaves a clip somebody else wrote alone`() = runTest {
+        val clipboard = FakeClipboard()
+        val expiring = newClipboard(clipboard)
+        expiring.copy("hunter2")
+        clipboard.writtenByAnotherApp("their shipping address")
+
+        expiring.flush()
+
+        assertEquals("their shipping address", clipboard.text)
+        assertEquals(0, clipboard.clears)
+    }
+
+    /**
+     * The window the flush could not see into. `copy` writes the clip and then *suspends* on the
+     * stored setting, so a quit landing in between found nothing pending, returned, and left the
+     * password on the pasteboard — the exact outcome the flush exists to prevent.
+     */
+    @Test
+    fun `a quit at any point during a copy leaves nothing of it on the clipboard`() = runTest {
+        val clipboard = FakeClipboard()
+        val preferences = GatedPreferences(ClipboardExpiry(enabled = true, duration = expiry))
+        val gate = CompletableDeferred<Unit>()
+        preferences.gateRead(index = 0, gate = gate)
+        val expiring = newClipboard(clipboard, preferences)
+
+        backgroundScope.launch { expiring.copy("hunter2") }
+        runCurrent()
+
+        expiring.flush()
+        assertNull(clipboard.text, "a quit while the copy was still reading the setting left the password behind")
+
+        // ...and the copy finishing after the quit is still a clip the next flush can take back.
+        gate.complete(Unit)
+        runCurrent()
+
+        expiring.flush()
+        assertNull(clipboard.text)
+    }
+
+    @Test
+    fun `flushing with nothing pending clears nothing`() = runTest {
+        val clipboard = FakeClipboard()
+        val expiring = newClipboard(clipboard)
+
+        expiring.flush()
+
+        assertEquals(0, clipboard.clears)
+    }
+
+    /** A flush cancels the timer, so a later deadline cannot fire against a newer clip. */
+    @Test
+    fun `a flushed clear does not fire again at its deadline`() = runTest {
+        val clipboard = FakeClipboard()
+        val expiring = newClipboard(clipboard)
+        expiring.copy("hunter2")
+
+        expiring.flush()
+        clipboard.writtenByAnotherApp("their shipping address")
+        elapse(expiry)
+
+        assertEquals("their shipping address", clipboard.text)
+        assertEquals(1, clipboard.clears)
+    }
+
     /**
      * The previous design kept a `CharArray` copy of the password to compare against at the
      * deadline, and had to wipe it on every path out. Ownership needs no copy: there is nothing to

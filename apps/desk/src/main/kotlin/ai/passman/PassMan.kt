@@ -6,6 +6,7 @@ import ai.passman.di.loggingModule
 import ai.passman.design.PassmanTheme
 import ai.passman.domain.di.domainModule
 import ai.passman.platform.di.platformModule
+import ai.passman.platform.service.ExpiringClipboard
 import ai.passman.repo.Platform
 import ai.passman.repo.di.jvmRepoModule
 import ai.passman.repo.di.sharedRepoModule
@@ -65,6 +66,9 @@ fun main() {
         return
     }
 
+    // The backstop for a quit that never reaches the close handler - Cmd-Q, a SIGTERM, the dock.
+    Runtime.getRuntime().addShutdownHook(Thread { app.flushClipboard() })
+
     application { PassManApplication(app) }
 }
 
@@ -85,7 +89,10 @@ private fun ApplicationScope.PassManApplication(app: App) {
     // dependency on `App`; it is one object for the life of the process.
     val recordUserActivity: RecordUserActivity = remember { app.recordUserActivity }
     Window(
-        onCloseRequest = ::exitApplication,
+        onCloseRequest = {
+            app.flushClipboard()
+            exitApplication()
+        },
         title = "Passman",
         state = WindowState(size = DpSize(800.dp, 800.dp)),
         // Returns false: this observes the key, it never handles it. Anything that consumed here
@@ -122,7 +129,13 @@ class App: KoinComponent {
     /** The profile's data directory, which is what an instance claims. */
     val localPath: String get() = platform.getLocalPath()
 
+    /** Wrapped: a failure on the close path or in the shutdown hook would hang or dirty the quit. */
+    fun flushClipboard() {
+        runCatching { expiringClipboard.flush() }
+    }
+
     private val platform: Platform by inject()
+    private val expiringClipboard: ExpiringClipboard by inject()
     init {
         startKoin {
             modules(

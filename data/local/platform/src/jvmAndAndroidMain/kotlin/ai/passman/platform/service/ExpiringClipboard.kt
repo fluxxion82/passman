@@ -52,6 +52,9 @@ class ExpiringClipboard(
 ) {
     /** Serialises copy against the pending clear, so a clear can never straddle a new copy. */
     private val lock = Mutex()
+
+    /** Volatile: [flush] reads this and [pendingClip] from a thread holding neither. */
+    @Volatile
     private var pendingClear: Job? = null
 
     /**
@@ -59,15 +62,16 @@ class ExpiringClipboard(
      * ownership handle and nothing else, so there is no second place the password lives and
      * nothing here to wipe.
      */
+    @Volatile
     private var pendingClip: ClipToken? = null
 
     suspend fun copy(text: String) = lock.withLock {
         cancelPending()
-        val token = clipboard.write(text)
-        // The setting is read *inside* the critical section on purpose. Awaiting it before taking
-        // the lock lets two rapid copies resume in the opposite order to the one they were made
-        // in, and the older copy then wins both the clipboard and the timer.
+        // Read inside the lock, so two rapid copies cannot resume in the opposite order to the one
+        // they were made in; and read *before* the write, so nothing suspends between putting the
+        // secret on the clipboard and publishing the token [flush] has to find it by.
         val expiry = preferences.getExpiry()
+        val token = clipboard.write(text)
         if (expiry.enabled) {
             pendingClip = token
             pendingClear = scope.launch {
@@ -77,6 +81,16 @@ class ExpiringClipboard(
                 clearIfStillOurs(token)
             }
         }
+    }
+
+    /**
+     * Clears a still-pending clip on the way out. Not suspending and not behind [lock]: blocking a
+     * shutdown hook on the dying app scope's mutex would hang the quit instead of clearing anything.
+     */
+    fun flush() {
+        val token = pendingClip ?: return
+        cancelPending()
+        if (token.stillOurs()) clipboard.clear()
     }
 
     /**
