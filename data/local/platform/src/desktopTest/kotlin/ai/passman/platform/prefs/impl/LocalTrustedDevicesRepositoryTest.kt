@@ -589,6 +589,43 @@ class LocalTrustedDevicesRepositoryTest {
         )
     }
 
+    /**
+     * One line in one private helper is what makes this work, and no mutator mentions it.
+     */
+    @Test
+    fun `observeAll re-emits on add, update and remove`() = runBlocking {
+        val factory = NamedStores()
+        val preferences = SwitchableUser("ster")
+        val devices = repository(factory, preferences)
+
+        val emissions = Channel<List<TrustedDevice>>(Channel.UNLIMITED)
+        val collector = launch(Dispatchers.Unconfined) { devices.observeAll().collect { emissions.send(it) } }
+        assertEquals(emptyList(), withTimeout(TIMEOUT_MS) { emissions.receive() }, "starts on what is stored")
+
+        devices.add(laptop, PairingOwner.current(preferences))
+        assertEquals(
+            listOf(laptop),
+            withTimeout(TIMEOUT_MS) { emissions.receive() },
+            "a device paired mid-session must reach a live collector",
+        )
+
+        devices.updateHost(laptop.name, "192.0.2.20")
+        assertEquals(
+            listOf(laptop.copy(lastHost = "192.0.2.20")),
+            withTimeout(TIMEOUT_MS) { emissions.receive() },
+            "and so must an edit to one",
+        )
+
+        devices.remove(laptop.name)
+        assertEquals(
+            emptyList(),
+            withTimeout(TIMEOUT_MS) { emissions.receive() },
+            "an unpaired device must leave it, or a revoked pin stays live",
+        )
+
+        collector.cancel()
+    }
+
     private fun repository(
         factory: NamedStores,
         preferences: UserPreferences,
