@@ -70,7 +70,7 @@ class SyncTlsProviderTest {
         val server = assertNotNull(provider.serverTls())
         val client = assertNotNull(provider.clientTls("192.0.2.44"))
 
-        assertEquals(setOf("aabbccdd"), server.allowedClientPins)
+        assertEquals(setOf("aabbccdd"), server.allowedClientPins())
         assertEquals(setOf("aabbccdd"), client.serverPins)
         assertTrue(provider.authorize(SyncOps.PASSWORDS, "aabbccdd"))
         assertEquals(0, devices.reverificationCalls)
