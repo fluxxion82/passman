@@ -9,6 +9,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -367,6 +368,45 @@ class ArtifactDirectoryLockTest {
             endedOnItsOwn,
             "a contender queued on the monitor must time out on its own budget, not wait for the holder",
         )
+    }
+
+    /** Busy would send a caller that retries back around a sync somebody cancelled. */
+    @Test
+    fun interruptingTheMonitorWaitRestoresTheFlagAndThrowsRaw() {
+        val holderHasIt = CountDownLatch(1)
+        val holderMayRelease = CountDownLatch(1)
+        val holder = thread {
+            ArtifactDirectoryLock.withLock(artifactDir) {
+                holderHasIt.countDown()
+                holderMayRelease.await(2, TimeUnit.MINUTES)
+            }
+        }
+        assertTrue(holderHasIt.await(30, TimeUnit.SECONDS), "the holder must get the lock first")
+
+        val failure = AtomicReference<Throwable>()
+        val flagAtCatch = AtomicBoolean(false)
+        val contender = thread {
+            try {
+                ArtifactDirectoryLock.withLock(artifactDir) { }
+            } catch (thrown: Throwable) {
+                failure.set(thrown)
+                flagAtCatch.set(Thread.currentThread().isInterrupted)
+            }
+        }
+
+        Thread.sleep(100)
+        contender.interrupt()
+        contender.join(TimeUnit.SECONDS.toMillis(30))
+
+        holderMayRelease.countDown()
+        holder.join(TimeUnit.SECONDS.toMillis(60))
+
+        assertEquals(
+            InterruptedException::class,
+            failure.get()?.let { it::class },
+            "an interrupt on the monitor must surface raw, not as Busy",
+        )
+        assertTrue(flagAtCatch.get(), "the interrupt flag must be restored before unwinding")
     }
 
     /**

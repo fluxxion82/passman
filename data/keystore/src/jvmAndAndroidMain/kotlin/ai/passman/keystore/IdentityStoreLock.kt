@@ -101,7 +101,16 @@ internal object IdentityStoreLock {
         // Bounded here too. The in-JVM holder is running a critical section that is itself bounded, so
         // this cannot legitimately be exceeded; making it a timed wait means no path through this
         // object can hang a login even if that assumption stops holding.
-        if (!state.monitor.tryLock(IDENTITY_STORE_LOCK_BUDGET_MS, TimeUnit.MILLISECONDS)) {
+        val acquired = try {
+            state.monitor.tryLock(IDENTITY_STORE_LOCK_BUDGET_MS, TimeUnit.MILLISECONDS)
+        } catch (interrupt: InterruptedException) {
+            // tryLock clears the flag on its way out. Rethrown raw and not as Busy: an interrupt is
+            // the caller being cancelled, not this lock being contended, and the two want opposite
+            // responses from whoever catches them.
+            Thread.currentThread().interrupt()
+            throw interrupt
+        }
+        if (!acquired) {
             throw IdentityStoreBusyException(
                 "identity store: ${lockFile.name} was still held by this process after " +
                     "~$IDENTITY_STORE_LOCK_BUDGET_MS ms; another commit or recovery is in progress",
@@ -136,6 +145,17 @@ internal object IdentityStoreLock {
             return
         }
         state.channel = channel
+        // The channel is ours to close from here, including on the interrupt Thread.sleep can throw.
+        try {
+            acquireFileLock(state, channel, lockFile)
+        } catch (failure: Throwable) {
+            release(state)
+            if (failure is InterruptedException) Thread.currentThread().interrupt()
+            throw failure
+        }
+    }
+
+    private fun acquireFileLock(state: State, channel: FileChannel, lockFile: File) {
         var attempt = 0
         while (true) {
             val lock = try {
@@ -166,7 +186,6 @@ internal object IdentityStoreLock {
             }
             Thread.sleep(IDENTITY_STORE_LOCK_RETRY_DELAY_MS)
         }
-        release(state)
         throw IdentityStoreBusyException(
             "identity store: ${lockFile.name} was still held after ~$IDENTITY_STORE_LOCK_BUDGET_MS ms; " +
                 "another commit or recovery is in progress",

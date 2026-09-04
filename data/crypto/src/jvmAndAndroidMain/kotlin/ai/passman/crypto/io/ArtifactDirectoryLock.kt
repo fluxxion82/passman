@@ -150,7 +150,16 @@ object ArtifactDirectoryLock {
         // what the constant, the KDoc and both exception messages promise - and a bound nobody can
         // state is not a bound. Whatever the monitor consumes comes out of what the file lock gets.
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMs)
-        if (!state.monitor.tryLock(remainingMillis(deadline), TimeUnit.MILLISECONDS)) {
+        val acquired = try {
+            state.monitor.tryLock(remainingMillis(deadline), TimeUnit.MILLISECONDS)
+        } catch (interrupt: InterruptedException) {
+            // Same treatment as the sleep in acquire(): the flag tryLock cleared goes back and the
+            // interrupt is rethrown raw. Busy means "contended, try later"; this one means the caller
+            // was cancelled, and nothing should retry it.
+            Thread.currentThread().interrupt()
+            throw interrupt
+        }
+        if (!acquired) {
             throw ArtifactDirectoryBusyException(
                 "artifact directory: ${artifactDirectory.name} was still held by this process after " +
                     "~$budgetMs ms; another sync or key write is in progress",
