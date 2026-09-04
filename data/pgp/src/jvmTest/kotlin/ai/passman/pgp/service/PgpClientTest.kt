@@ -222,4 +222,57 @@ class PgpClientTest : BaseTest() {
             is Outcome.Error -> assertTrue(false, "Failed to clear sign")
         }
     }
+
+    @Test
+    fun `a file round trips through encrypt and decrypt`() = runTest {
+        val keys = generateKeyRingFiles("File Round Trip <file@example.com>", "file-password")
+        val directory = Files.createTempDirectory("pgp_file_round_trip").toFile()
+        val source = File(directory, "notes.txt").apply { writeText("line one\nline two\n") }
+        val encrypted = File(directory, "notes.pgp")
+        val decrypted = File(directory, "notes_out.txt")
+
+        assertTrue(pgpService.encryptPgpFile(source.absolutePath, encrypted.absolutePath, keys.publicPath) is Outcome.Success)
+        val outcome = pgpService.decryptPgpFile(encrypted.absolutePath, decrypted.absolutePath, keys.secretPath, "file-password")
+
+        assertTrue(outcome is Outcome.Success, "decrypt failed: $outcome")
+        assertEquals(source.readText(), decrypted.readText())
+        directory.deleteRecursively()
+    }
+
+    @Test
+    fun `a tampered file leaves no plaintext at the output path`() = runTest {
+        // The literal packet streams out before the MDC over it can be checked, so a decrypt that
+        // fails integrity has already written attacker-influenced bytes somewhere. Not here.
+        val marker = "TOP-SECRET-MARKER"
+        val keys = generateKeyRingFiles("Tamper Test <tamper@example.com>", "tamper-password")
+        val directory = Files.createTempDirectory("pgp_tamper_test").toFile()
+        val source = File(directory, "secret.txt").apply { writeText(("$marker\n").repeat(400)) }
+        val encrypted = File(directory, "secret.pgp")
+        val decrypted = File(directory, "secret_out.txt")
+
+        assertTrue(pgpService.encryptPgpFile(source.absolutePath, encrypted.absolutePath, keys.publicPath) is Outcome.Success)
+        encrypted.writeText(tamperWithArmoredBody(encrypted.readText()))
+
+        val outcome = pgpService.decryptPgpFile(encrypted.absolutePath, decrypted.absolutePath, keys.secretPath, "tamper-password")
+
+        assertTrue(outcome is Outcome.Error, "a tampered message must not decrypt: $outcome")
+        assertTrue(!decrypted.exists(), "unauthenticated plaintext was published to the output path")
+        assertEquals(
+            emptyList(),
+            directory.listFiles().orEmpty().map { it.name }.filter { it.endsWith(".tmp") },
+            "the staged plaintext must be deleted on failure",
+        )
+        directory.deleteRecursively()
+    }
+
+    // The LAST body line, not the middle: on a body this short a middle flip lands in the PKESK,
+    // where the decrypt fails before it streams anything and the publish is never exercised.
+    private fun tamperWithArmoredBody(armored: String): String {
+        val lines = armored.lines().toMutableList()
+        val target = lines.indices.last { lines[it].length > 40 && !lines[it].startsWith("-----") }
+        val line = lines[target]
+        val at = line.length / 2
+        lines[target] = line.substring(0, at) + (if (line[at] == 'A') 'B' else 'A') + line.substring(at + 1)
+        return lines.joinToString("\n")
+    }
 }

@@ -172,19 +172,21 @@ class PgpClient(
         )
     }
 
+    // OpenPGP streams the literal packet out before the MDC over it can be checked, so nothing
+    // PgpHelper.decryptFile writes may reach newFilePath until that call has returned.
     fun decryptPgpFile(encryptedFilePath: String, newFilePath: String, secretKeyPath: String, keyPassword: String): Outcome<String> {
         return runCatching {
-            val encryptedFile = File(encryptedFilePath)
-            val fileInputStream = FileInputStream(encryptedFile)
-
-            val decryptedFile = File(newFilePath) // createNewFileWithAppendedName(encryptedFilePath, "decrypted")
-            val decryptedStream = FileOutputStream(decryptedFile)
             val secretKey = PgpKeys.loadSecretKeyRing(secretKeyPath)
-            PgpHelper.decryptFile(fileInputStream, decryptedStream, secretKey, keyPassword)
+            val decryptedFile = File(newFilePath)
+            durable.write(decryptedFile) { out ->
+                FileInputStream(File(encryptedFilePath)).use { input ->
+                    PgpHelper.decryptFile(input, out, secretKey, keyPassword)
+                }
+            }
 
             Outcome.Success(decryptedFile.absolutePath)
         }.onFailure {
-            KLogger.e(it) { "failed to decrypt message, ${it.message}" }
+            KLogger.e(it) { "failed to decrypt file" }
         }.getOrDefault(
             Outcome.Error("failed to decrypt message", PgpFailure.DecryptFailure)
         )
@@ -218,7 +220,7 @@ class PgpClient(
                 keyPassword.toCharArray(),
                 "SHA512",
             )
-            val signedFile = File(newFilePath) // createNewFileWithAppendedName(plainFilePath, "signed")
+            val signedFile = File(newFilePath)
             signedFile.writeBytes(signed)
             Outcome.Success(signedFile.absolutePath)
         }.onFailure {
@@ -335,7 +337,6 @@ class PgpClient(
 
             val plainFile = File(plainFilePath)
 
-            // val encryptedFile = createNewFileWithAppendedName(plainFilePath, "encrypted_signed")
             val encryptedFile = File(newFilePath)
             // In memory, like the clear-sign path: the document being encrypted is not this
             // method's to rewrite.
