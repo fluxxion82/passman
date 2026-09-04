@@ -2,6 +2,7 @@ package ai.passman.screens.ui.settings
 
 import ai.passman.design.core.button.PassmanPrimaryButton
 import ai.passman.design.core.button.PassmanSecondaryButton
+import ai.passman.design.dialog.ConfirmDeleteDialog
 import ai.passman.design.pass.QrCameraScannerDialog
 import ai.passman.design.pass.QrCodeImage
 import ai.passman.design.pass.cameraQrScanningSupported
@@ -94,6 +95,20 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
         )
     }
 
+    var deviceToRemove by remember { mutableStateOf<String?>(null) }
+    deviceToRemove?.let { name ->
+        ConfirmDeleteDialog(
+            title = "Remove device?",
+            message = "Remove \"$name\"? Pairing it again means running the whole ceremony from scratch.",
+            confirmLabel = "Remove",
+            onConfirm = {
+                deviceToRemove = null
+                presenter.onRemoveDevice(name)
+            },
+            onDismiss = { deviceToRemove = null },
+        )
+    }
+
     val scroll = rememberScrollState()
     Column(
         modifier = Modifier
@@ -137,7 +152,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
                 items(devices, key = { it.name }) { device ->
                     TrustedDeviceRow(
                         device = device,
-                        onRemove = { presenter.onRemoveDevice(device.name) },
+                        onRemove = { deviceToRemove = device.name },
                         onToggleOp = { op, enabled -> presenter.onToggleDeviceOp(device, op, enabled) },
                         onUpgrade = { presenter.onUpgradePairingClick(device) },
                     )
