@@ -22,7 +22,7 @@ import ai.passman.pgp.utils.inspectKeyRingSupport
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.platform.transfer.PgpTransferService
 import ai.passman.repo.Platform
-import ai.passman.repo.createNewFileWithAppendedName
+import ai.passman.repo.withOutputFile
 import ai.passman.repo.datamapper.toPgpKey
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY_HANDLE
@@ -70,6 +70,9 @@ internal class LocalPgpRepository(
     private val durable: DurableWriter = DurableFiles,
 ) : PgpRepository {
     private val pgpDir = "${platform.getLocalPath()}${File.separator}pgp${File.separator}"
+
+    private fun <T : Any> outputFor(sourcePath: String, appendName: String, block: (File) -> Outcome<T>): Outcome<T> =
+        withOutputFile(sourcePath, File(platform.cryptOutputPath(sourcePath)), appendName, block)
 
     /**
      * Run [block] holding `pgp/<userName>/`'s artifact-directory lock.
@@ -373,8 +376,9 @@ internal class LocalPgpRepository(
     override suspend fun encryptPgpFile(filePath: String, publicKeyPath: String): Outcome<String> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
-                val newFile = createNewFileWithAppendedName(filePath, "encrypted")
-                pgpClient.encryptPgpFile(filePath, newFile.absolutePath, publicKeyPath)
+                outputFor(filePath, "encrypted") { newFile ->
+                    pgpClient.encryptPgpFile(filePath, newFile.absolutePath, publicKeyPath)
+                }
             }.onFailure {
                 KLogger.e(it) { "failed to encrypt file" }
             }.getOrNull() ?: Outcome.Error("failed to encrypt file", PgpFailure.EncryptFailure)
@@ -401,8 +405,9 @@ internal class LocalPgpRepository(
     ): Outcome<String> =
         withContext(coroutinesContextFacade.io) {
             runCatching {
-                val newFile = createNewFileWithAppendedName(encryptedFilePath, "decrypted")
-                pgpClient.decryptPgpFile(encryptedFilePath, newFile.absolutePath, secretKeyPath, keyPassword)
+                outputFor(encryptedFilePath, "decrypted") { newFile ->
+                    pgpClient.decryptPgpFile(encryptedFilePath, newFile.absolutePath, secretKeyPath, keyPassword)
+                }
             }.onFailure {
                 if (it.message?.contains("checksum") == true) {
                     Outcome.Error("wrong password", PgpFailure.WrongPassword)
@@ -433,8 +438,9 @@ internal class LocalPgpRepository(
     ): Outcome<String> =
         withContext(coroutinesContextFacade.io) {
             runCatching {
-                val newFile = createNewFileWithAppendedName(plainFilePath, "signed")
-                pgpClient.clearSignFile(plainFilePath, newFile.absolutePath, privateKeyPath, keyPassword)
+                outputFor(plainFilePath, "signed") { newFile ->
+                    pgpClient.clearSignFile(plainFilePath, newFile.absolutePath, privateKeyPath, keyPassword)
+                }
             }.onFailure {
                 KLogger.e(it) { "failed to decrypt message, ${it.message}" }
                 if (it.message?.contains("checksum") == true) {
@@ -507,14 +513,15 @@ internal class LocalPgpRepository(
         keyPassword: String
     ): Outcome<String> = withContext(coroutinesContextFacade.io) {
         runCatching {
-            val newFile = createNewFileWithAppendedName(plainFilePath, "encrypted_signed")
-            pgpClient.signAndEncryptFile(
-                plainFilePath = plainFilePath,
-                newFilePath = newFile.absolutePath,
-                publicKeyPath = publicKeyPath,
-                privateKeyPath = privateKeyPath,
-                keyPassword = keyPassword,
-            )
+            outputFor(plainFilePath, "encrypted_signed") { newFile ->
+                pgpClient.signAndEncryptFile(
+                    plainFilePath = plainFilePath,
+                    newFilePath = newFile.absolutePath,
+                    publicKeyPath = publicKeyPath,
+                    privateKeyPath = privateKeyPath,
+                    keyPassword = keyPassword,
+                )
+            }
         }.onFailure {
             KLogger.e(it) { "failed to decrypt message, ${it.message}" }
             if (it.message?.contains("checksum") == true) {
@@ -550,8 +557,9 @@ internal class LocalPgpRepository(
         publicKeyPath: String
     ): Outcome<String> = withContext(coroutinesContextFacade.io) {
         runCatching {
-            val newFile = createNewFileWithAppendedName(encryptedFilePath, "decrypted_verified")
-            pgpClient.verifyAndDecryptFile(encryptedFilePath, newFile, privateKeyPath, keyPassword, publicKeyPath)
+            outputFor(encryptedFilePath, "decrypted_verified") { newFile ->
+                pgpClient.verifyAndDecryptFile(encryptedFilePath, newFile, privateKeyPath, keyPassword, publicKeyPath)
+            }
         }.onFailure {
             KLogger.e(it) { "failed to decrypt and verify, ${it.message}" }
             if (it.message?.contains("checksum") == true) {

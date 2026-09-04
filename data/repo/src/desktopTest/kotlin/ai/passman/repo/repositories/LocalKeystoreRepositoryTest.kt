@@ -386,6 +386,20 @@ class LocalKeystoreRepositoryTest {
     }
 
     @Test
+    fun encryptFile_writesWhereThePlatformSaysNotBesideTheSource() = runBlocking<Unit> {
+        loadAliases()
+        val sourceDir = File(localDir, "elsewhere").apply { mkdirs() }
+        val source = File(sourceDir, "notes.txt").apply { writeText("secret") }
+
+        val outcome = repository.encryptFile(
+            keystoreDir.absolutePath, keystoreName, rsaAlias, rsaPassword, "salt", source.absolutePath,
+        )
+
+        val produced = File(assertIs<Outcome.Success<ai.passman.domain.crypto.model.EncryptedData>>(outcome).value.ciphertextOrPath)
+        assertEquals(File(localDir, "crypt").canonicalFile, produced.canonicalFile.parentFile)
+    }
+
+    @Test
     fun encryptFile_reportsAMissingSourceInsteadOfThrowing() = runBlocking<Unit> {
         loadAliases()
 

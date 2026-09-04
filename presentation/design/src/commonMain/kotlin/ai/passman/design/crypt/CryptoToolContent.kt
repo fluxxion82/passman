@@ -26,6 +26,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Badge
 import ai.passman.design.core.button.PassmanPrimaryButton
@@ -93,6 +94,8 @@ fun CryptoToolContent(
     onExecuteAction: () -> Unit,
     onCopyClicked: (String) -> Unit,
     modifier: Modifier = Modifier,
+    /** Offers the produced file to the platform save sheet. Null when the output was text. */
+    onSaveOutput: (() -> Unit)? = null,
     /**
      * Opens the saved-password picker for the password field below. Null on hosts that have no
      * vault to pick from, in which case the affordance is simply absent — typing stays the only
@@ -321,6 +324,14 @@ fun CryptoToolContent(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(text = "Output", style = MaterialTheme.typography.labelLarge)
                         Spacer(modifier = Modifier.weight(1f))
+                        onSaveOutput?.let { save ->
+                            IconButton(onClick = save) {
+                                Icon(
+                                    imageVector = Icons.Filled.SaveAlt,
+                                    contentDescription = "Save output file",
+                                )
+                            }
+                        }
                         IconButton(onClick = { onCopyClicked(outputData) }) {
                             Icon(
                                 imageVector = Icons.Filled.ContentCopy,

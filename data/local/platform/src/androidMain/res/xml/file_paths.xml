@@ -2,7 +2,7 @@
 <!--
   The roots a content:// URI may be minted for. Deliberately NOT the whole of filesDir.
 
-  Everything this app shares is a keystore or a PGP key: the four producers are the keystore
+  Almost everything this app shares is a keystore or a PGP key: the producers are the keystore
   share (KeystoreDetailsViewModel), the public-key share and the guarded private-key export
   (PgpKeyDetailsViewModel), and the export of a version an inbound sync displaced
   (PreservedCopiesViewModel). Nothing else calls shareFile.
@@ -21,8 +21,12 @@
 
   Files picked by the user are staged into cacheDir by AndroidFileHandler and are already
   outside these roots, so the import path does not depend on any of this.
+
+  crypt/ is the fifth producer, and a third root rather than a subdirectory of the two above:
+  DirectoryBundler zips those whole, so a plaintext under either would sync to every device.
 -->
 <paths>
     <files-path name="keystore" path="keystore/" />
     <files-path name="pgp" path="pgp/" />
+    <files-path name="crypt" path="crypt/" />
 </paths>

@@ -162,6 +162,7 @@ val viewModelModule = module {
             sign = get(),
             verifySignatureKeystore = get(),
             copyToClipboard = get(),
+            shareFile = get(),
         )
     }
     viewModel {
@@ -188,6 +189,7 @@ val viewModelModule = module {
             decryptAndVerifyPgp = get(),
             verifyClearSignature = get(),
             copyToClipboard = get(),
+            shareFile = get(),
         )
     }
     viewModel { params ->

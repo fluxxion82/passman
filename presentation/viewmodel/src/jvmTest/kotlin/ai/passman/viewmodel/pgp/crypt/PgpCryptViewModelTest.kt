@@ -15,6 +15,7 @@ import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.PgpKeyType
 import ai.passman.domain.pgp.model.UserId
 import ai.passman.domain.settings.CopyToClipboard
+import ai.passman.domain.settings.ShareFile
 import ai.passman.viewmodel.password.SecretPickerResult
 import ai.passman.viewmodel.password.applyTo
 import androidx.lifecycle.ViewModelStore
@@ -52,6 +53,7 @@ class PgpCryptViewModelTest {
     private val decryptAndVerifyPgp: DecryptAndVerify = mockk(relaxed = true)
     private val verifyClearSignature: VerifyClearSignature = mockk(relaxed = true)
     private val copyToClipboard: CopyToClipboard = mockk(relaxed = true)
+    private val shareFile: ShareFile = mockk(relaxed = true)
 
     @BeforeTest
     fun setup() {
@@ -76,6 +78,7 @@ class PgpCryptViewModelTest {
         decryptAndVerifyPgp = decryptAndVerifyPgp,
         verifyClearSignature = verifyClearSignature,
         copyToClipboard = copyToClipboard,
+        shareFile = shareFile,
     )
 
     private fun keyPair(withSecretKey: Boolean): PgpKeyPair {

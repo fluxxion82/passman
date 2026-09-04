@@ -11,6 +11,7 @@ import ai.passman.domain.keystore.VerifySignatureKeystore
 import ai.passman.domain.keystore.model.KeystoreKey
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
 import ai.passman.domain.settings.CopyToClipboard
+import ai.passman.domain.settings.ShareFile
 import ai.passman.viewmodel.password.SecretPickerResult
 import ai.passman.viewmodel.password.applyTo
 import androidx.lifecycle.ViewModelStore
@@ -41,6 +42,7 @@ class KeystoreCryptViewModelTest {
     private val sign: SignWithKey = mockk(relaxed = true)
     private val verifySignatureKeystore: VerifySignatureKeystore = mockk(relaxed = true)
     private val copyToClipboard: CopyToClipboard = mockk(relaxed = true)
+    private val shareFile: ShareFile = mockk(relaxed = true)
 
     @BeforeTest
     fun setup() {
@@ -69,6 +71,7 @@ class KeystoreCryptViewModelTest {
         sign = sign,
         verifySignatureKeystore = verifySignatureKeystore,
         copyToClipboard = copyToClipboard,
+        shareFile = shareFile,
     )
 
     @Test

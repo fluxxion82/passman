@@ -13,4 +13,8 @@ class DesktopPlatform(private val profile: DesktopProfile) : Platform() {
 
         return home
     }
+
+    override fun cryptOutputPath(sourcePath: String): String =
+        File(sourcePath).absoluteFile.parent
+            ?: throw IllegalArgumentException("No parent directory found for the file: $sourcePath")
 }

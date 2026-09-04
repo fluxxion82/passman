@@ -16,6 +16,9 @@ enum class ShareFileKind {
      * when it may not be.
      */
     DisplacedVersion,
+
+    /** What a crypt produced. Its wording claims no protection: half of these are plaintext. */
+    CryptOutput,
 }
 
 data class ShareFileRequest(
@@ -37,5 +40,6 @@ data class ShareFileRequest(
             ShareFileKind.EntireKeystore -> "Sharing keystore file $displayName (entire keystore)"
             ShareFileKind.PrivateKey -> "PRIVATE KEY - $displayName"
             ShareFileKind.DisplacedVersion -> "POSSIBLE PRIVATE KEY - $displayName"
+            ShareFileKind.CryptOutput -> "Saving $displayName"
         }
 }

@@ -12,7 +12,7 @@ import ai.passman.cache.CachedKeystoreKey
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.platform.transfer.KeystoreTransferService
 import ai.passman.repo.Platform
-import ai.passman.repo.createNewFileWithAppendedName
+import ai.passman.repo.withOutputFile
 import ai.passman.repo.di.KEYSTORE_CACHE
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY_HANDLE
@@ -57,6 +57,9 @@ class LocalKeystoreRepository(
     private var keystoreSession: String = ""
 
     private val keystoreDir = "${platform.getLocalPath()}${File.separator}keystore${File.separator}"
+
+    private fun <T : Any> outputFor(sourcePath: String, appendName: String, block: (File) -> Outcome<T>): Outcome<T> =
+        withOutputFile(sourcePath, File(platform.cryptOutputPath(sourcePath)), appendName, block)
 
     /**
      * Run [block] holding `keystore/<userName>/`'s artifact-directory lock.
@@ -501,8 +504,9 @@ class LocalKeystoreRepository(
                     val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
                     when (val key = encryptionKey(keyCacheManager, keystorePath, keystoreName, keyAlias, keyPassword)) {
                         is Outcome.Success -> {
-                            val newFile = createNewFileWithAppendedName(filePath, "encrypted")
-                            keyStoreClient.encryptFile(filePath, newFile.absolutePath, key.value, cipherSalt.encodeToByteArray())
+                            outputFor(filePath, "encrypted") { newFile ->
+                                keyStoreClient.encryptFile(filePath, newFile.absolutePath, key.value, cipherSalt.encodeToByteArray())
+                            }
                         }
                         is Outcome.Error -> key
                     }
@@ -544,8 +548,9 @@ class LocalKeystoreRepository(
                     val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
                     when (val r = unwrapPrivateKey(keyCacheManager, keyAlias, keyPassword)) {
                         is Outcome.Success -> {
-                            val newFile = createNewFileWithAppendedName(filePath, "decrypted")
-                            keyStoreClient.decryptFile(r.value, cipherFilePath = filePath, newFile.absolutePath, cipherSalt, keyPassword)
+                            outputFor(filePath, "decrypted") { newFile ->
+                                keyStoreClient.decryptFile(r.value, cipherFilePath = filePath, newFile.absolutePath, cipherSalt, keyPassword)
+                            }
                         }
                         is Outcome.Error -> r
                     }

@@ -6,6 +6,9 @@ import ai.passman.domain.crypto.model.CryptAction
 import ai.passman.domain.keystore.*
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
 import ai.passman.domain.settings.CopyToClipboard
+import ai.passman.domain.settings.ShareFile
+import ai.passman.domain.settings.model.ShareFileKind
+import ai.passman.domain.settings.model.ShareFileRequest
 import ai.passman.viewmodel.base.BaseViewModel
 import androidx.lifecycle.viewModelScope
 import kotlin.io.encoding.Base64
@@ -27,6 +30,7 @@ open class KeystoreCryptViewModel(
     private val sign: SignWithKey,
     private val verifySignatureKeystore: VerifySignatureKeystore,
     private val copyToClipboard: CopyToClipboard,
+    private val shareFile: ShareFile,
 ) : BaseViewModel() {
     val action = MutableStateFlow(initialAction)
     val isFileTarget = MutableStateFlow(initialFileTarget)
@@ -38,6 +42,9 @@ open class KeystoreCryptViewModel(
     val inputText = MutableStateFlow("")
     val inputSignatureData = MutableStateFlow("")
     val outputData = MutableStateFlow("")
+
+    val outputFilePath = MutableStateFlow<String?>(null)
+    val pendingShare = MutableStateFlow<ShareFileRequest?>(null)
 
     val useSalt = MutableStateFlow(false)
     val saltIv = MutableStateFlow("")
@@ -132,6 +139,7 @@ open class KeystoreCryptViewModel(
             isLoading.emit(true)
             isError.emit(false)
             errorMessage.emit(null)
+            outputFilePath.value = null
 
             when (action.value) {
                 CryptAction.ENCRYPT -> doEncrypt()
@@ -291,6 +299,7 @@ open class KeystoreCryptViewModel(
         val encryptedText = encryptData(if (isFileTarget.value) selectedFilePath.value else inputText.value)
         if (encryptedText != null) {
             outputData.emit(encryptedText)
+            rememberOutputFile(encryptedText)
         }
     }
 
@@ -298,6 +307,7 @@ open class KeystoreCryptViewModel(
         val decryptedText = decryptData(if (isFileTarget.value) selectedFilePath.value else inputText.value)
         if (decryptedText != null) {
             outputData.emit(decryptedText)
+            rememberOutputFile(decryptedText)
         }
     }
 
@@ -323,6 +333,7 @@ open class KeystoreCryptViewModel(
         }
         val encryptedText = encryptData(input)
         if (encryptedText != null) {
+            rememberOutputFile(encryptedText)
             val signature = signData(encryptedText)
             if (signature != null) {
                 val output = """
@@ -347,6 +358,7 @@ open class KeystoreCryptViewModel(
 
         val decryptedData = decryptData(decryptData)
         if (decryptedData != null) {
+            rememberOutputFile(decryptedData)
             val isVerified = verifyData(decryptedData, inputSignatureData.value)
             if (isVerified != null) {
                 val output = """
@@ -362,10 +374,38 @@ open class KeystoreCryptViewModel(
         }
     }
 
+    private fun rememberOutputFile(path: String) {
+        outputFilePath.value = if (isFileTarget.value) path else null
+    }
+
+    fun onSaveOutputClick() {
+        val path = outputFilePath.value ?: return
+        pendingShare.value = ShareFileRequest(
+            filePath = path,
+            displayName = path.substringAfterLast('/').substringAfterLast('\\'),
+            kind = ShareFileKind.CryptOutput,
+        )
+    }
+
+    fun onShareConfirmed() {
+        val request = pendingShare.value ?: return
+        pendingShare.value = null
+        viewModelScope.launch {
+            if (!shareFile(request)) {
+                reportError("", "Could not offer ${request.displayName} to save.")
+            }
+        }
+    }
+
+    fun onShareDismissed() {
+        pendingShare.value = null
+    }
+
     private suspend fun clearOutputAndError() {
         inputText.emit("")
         inputSignatureData.emit("")
         outputData.emit("")
+        outputFilePath.value = null
         isError.emit(false)
         errorMessage.emit(null)
     }

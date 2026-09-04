@@ -21,6 +21,7 @@ import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.PgpKeyType
 import ai.passman.domain.pgp.model.UserId
 import ai.passman.domain.settings.CopyToClipboard
+import ai.passman.domain.settings.ShareFile
 import ai.passman.logging.KLogger
 import ai.passman.logging.Logger
 import ai.passman.viewmodel.keystore.crypt.KeystoreCryptViewModel
@@ -63,6 +64,7 @@ class CryptPlaintextIsNeverLoggedTest {
     private val verifyClearSignature: VerifyClearSignature = mockk(relaxed = true)
 
     private val copyToClipboard: CopyToClipboard = mockk(relaxed = true)
+    private val shareFile: ShareFile = mockk(relaxed = true)
 
     @BeforeTest
     fun setup() {
@@ -130,6 +132,7 @@ class CryptPlaintextIsNeverLoggedTest {
         sign = sign,
         verifySignatureKeystore = verifySignatureKeystore,
         copyToClipboard = copyToClipboard,
+        shareFile = shareFile,
     )
 
     private fun pgpVm(action: CryptAction) = PgpCryptViewModel(
@@ -144,6 +147,7 @@ class CryptPlaintextIsNeverLoggedTest {
         decryptAndVerifyPgp = decryptAndVerifyPgp,
         verifyClearSignature = verifyClearSignature,
         copyToClipboard = copyToClipboard,
+        shareFile = shareFile,
     )
 
     private fun pgpKeyPair(): PgpKeyPair {

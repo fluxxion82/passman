@@ -1,6 +1,7 @@
 package ai.passman.screens.ui.keystore.crypt
 
 import ai.passman.design.crypt.CryptoToolContent
+import ai.passman.design.dialog.ConfirmShareDialog
 import ai.passman.design.crypt.model.ToolSet
 import ai.passman.screens.ui.password.rememberSavedPasswordPicker
 import ai.passman.viewmodel.keystore.crypt.KeystoreCryptViewModel
@@ -32,12 +33,23 @@ fun KeystoreCryptScreen(navController: NavController, snackbarHostState: Snackba
     val isLoading by presenter.isLoading.collectAsState()
     val isError by presenter.isError.collectAsState()
     val errorMessage by presenter.errorMessage.collectAsState()
+    val outputFilePath by presenter.outputFilePath.collectAsState()
+    val pendingShare by presenter.pendingShare.collectAsState()
 
     // A picked password arrives through the same setter the keyboard uses, so the view model never
     // learns where it came from and nothing records that this alias was opened with that entry.
     val openSavedPasswordPicker = rememberSavedPasswordPicker {
         presenter.onPasswordChanged(it)
         focusManager.clearFocus()
+    }
+
+    pendingShare?.let { request ->
+        ConfirmShareDialog(
+            fileName = request.fileName,
+            kind = request.kind,
+            onConfirm = presenter::onShareConfirmed,
+            onDismiss = presenter::onShareDismissed,
+        )
     }
 
     CryptoToolContent(
@@ -78,5 +90,6 @@ fun KeystoreCryptScreen(navController: NavController, snackbarHostState: Snackba
             }
             presenter.onCopyClicked(it)
         },
+        onSaveOutput = outputFilePath?.let { { presenter.onSaveOutputClick() } },
     )
 }

@@ -765,6 +765,35 @@ class LocalPgpRepositoryTest {
     }
 
     @Test
+    fun encryptPgpFile_writesWhereThePlatformSaysNotBesideTheSource() = runBlocking {
+        val sourceDir = File(localDir, "elsewhere").apply { mkdirs() }
+        val source = File(sourceDir, "notes.txt").apply { writeText("secret") }
+
+        val outcome = repository.encryptPgpFile(source.absolutePath, publicRingFile.absolutePath)
+
+        val produced = File(assertIs<Outcome.Success<String>>(outcome).value)
+        assertEquals(File(localDir, "crypt").canonicalFile, produced.canonicalFile.parentFile)
+        assertFalse(File(sourceDir, "notes_encrypted.txt").exists(), "the source directory is not the output directory")
+    }
+
+    @Test
+    fun decryptPgpFile_leavesNoEmptyOutputWhenTheKeyIsWrong() = runBlocking<Unit> {
+        val source = File(localDir, "notes.txt").apply { writeText("secret") }
+        val encrypted = assertIs<Outcome.Success<String>>(
+            repository.encryptPgpFile(source.absolutePath, publicRingFile.absolutePath)
+        ).value
+
+        val outcome = repository.decryptPgpFile(encrypted, secretRingFile.absolutePath, "not-the-password")
+
+        assertIs<Outcome.Error>(outcome)
+        assertEquals(
+            emptyList(),
+            File(localDir, "crypt").listFiles().orEmpty().map { it.name }.filter { it.contains("decrypted") },
+            "a failed decrypt left a placeholder that reads as a result",
+        )
+    }
+
+    @Test
     fun encryptPgpFile_reportsAMissingSourceInsteadOfThrowing() = runBlocking<Unit> {
         val result = repository.encryptPgpFile(
             File(localDir, "no-such-file.txt").absolutePath,

@@ -7,6 +7,8 @@ import ai.passman.design.core.clearStagedPicks
 import ai.passman.domain.base.CoroutineScopeFacade
 import ai.passman.domain.di.domainModule
 import ai.passman.android.platform.di.platformModule
+import ai.passman.repo.Platform
+import ai.passman.repo.clearCryptOutputs
 import ai.passman.repo.di.jvmRepoModule
 import ai.passman.repo.di.sharedRepoModule
 import ai.passman.repo.di.toolsModule
@@ -27,6 +29,7 @@ class PassManApplication : Application() {
     private val initializeApp: InitializeApplication by inject()
     private val userEvents: UserEventPersistence by inject()
     private val scopeFacade: CoroutineScopeFacade by inject()
+    private val platform: Platform by inject()
 
     override fun onCreate() {
         super.onCreate()
@@ -47,12 +50,11 @@ class PassManApplication : Application() {
         }
     }
 
-    /**
-     * Plaintext that must not outlive the session: a picked file staged in cacheDir. Swept at
-     * process start for what a killed process left, and on logout, which the idle lock also reaches.
-     */
+    // Logout, which the idle lock also reaches, is a hook on purpose: decrypted plaintext does not
+    // survive the lock, and Save is how a user keeps a copy deliberately.
     private fun sweepPlaintext() {
         clearStagedPicks(this)
+        clearCryptOutputs(platform)
     }
 
     private fun registerKoin() {

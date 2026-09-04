@@ -54,6 +54,12 @@ fun ConfirmShareDialog(
                 "private key material and only export it to a destination you trust."
             confirmLabel = "Export"
         }
+        ShareFileKind.CryptOutput -> {
+            title = "Save this file?"
+            message = "\"$fileName\" is what the operation produced. A decrypted or signed result " +
+                "is readable by whatever you send it to, so only save it somewhere you trust."
+            confirmLabel = "Save"
+        }
     }
     AlertDialog(
         onDismissRequest = onDismiss,

@@ -6,6 +6,9 @@ import ai.passman.domain.crypto.model.CryptAction
 import ai.passman.domain.pgp.*
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.settings.CopyToClipboard
+import ai.passman.domain.settings.ShareFile
+import ai.passman.domain.settings.model.ShareFileKind
+import ai.passman.domain.settings.model.ShareFileRequest
 import ai.passman.viewmodel.base.BaseViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +26,7 @@ open class PgpCryptViewModel(
     private val decryptAndVerifyPgp: DecryptAndVerify,
     private val verifyClearSignature: VerifyClearSignature,
     private val copyToClipboard: CopyToClipboard,
+    private val shareFile: ShareFile,
 ) : BaseViewModel() {
     val action = MutableStateFlow(initialAction)
     val isFileTarget = MutableStateFlow(initialFileTarget)
@@ -34,6 +38,9 @@ open class PgpCryptViewModel(
     val subKeys = MutableStateFlow(listOf<String>())
     val inputText = MutableStateFlow("")
     val outputText = MutableStateFlow("")
+
+    val outputFilePath = MutableStateFlow<String?>(null)
+    val pendingShare = MutableStateFlow<ShareFileRequest?>(null)
 
     val optionSelected = MutableStateFlow(-1)
 
@@ -76,6 +83,7 @@ open class PgpCryptViewModel(
         when (val encrypted = encryptPgp(request)) {
             is Outcome.Success -> {
                 outputText.value = encrypted.value
+                rememberOutputFile(encrypted.value)
             }
             is Outcome.Error -> {
                 KLogger.i { "error encrypting:${encrypted.message}" }
@@ -94,6 +102,7 @@ open class PgpCryptViewModel(
         when (val decrypted = decryptPgp(request)) {
             is Outcome.Success -> {
                 outputText.emit(decrypted.value)
+                rememberOutputFile(decrypted.value)
             }
             is Outcome.Error -> {
                 KLogger.i {
@@ -113,6 +122,7 @@ open class PgpCryptViewModel(
         when (val signed = clearSign(request)) {
             is Outcome.Success -> {
                 outputText.emit(signed.value)
+                rememberOutputFile(signed.value)
             }
             is Outcome.Error -> {
                 KLogger.i {
@@ -147,7 +157,10 @@ open class PgpCryptViewModel(
             is Outcome.Error -> {
                 reportError(outcome.message, "Decryption and signature verification failed.")
             }
-            is Outcome.Success -> outputText.emit(outcome.value)
+            is Outcome.Success -> {
+                outputText.emit(outcome.value)
+                rememberOutputFile(outcome.value)
+            }
         }
     }
 
@@ -161,7 +174,10 @@ open class PgpCryptViewModel(
             is Outcome.Error -> {
                 reportError(outcome.message, "Encryption and signing failed.")
             }
-            is Outcome.Success -> outputText.emit(outcome.value)
+            is Outcome.Success -> {
+                outputText.emit(outcome.value)
+                rememberOutputFile(outcome.value)
+            }
         }
     }
 
@@ -213,6 +229,7 @@ open class PgpCryptViewModel(
             isLoading.emit(true)
             isError.emit(false)
             errorMessage.emit(null)
+            outputFilePath.value = null
 
             when (action.value) {
                 CryptAction.ENCRYPT -> doEncrypt()
@@ -233,9 +250,37 @@ open class PgpCryptViewModel(
         }
     }
 
+    private fun rememberOutputFile(path: String) {
+        outputFilePath.value = if (isFileTarget.value) path else null
+    }
+
+    fun onSaveOutputClick() {
+        val path = outputFilePath.value ?: return
+        pendingShare.value = ShareFileRequest(
+            filePath = path,
+            displayName = path.substringAfterLast('/').substringAfterLast('\\'),
+            kind = ShareFileKind.CryptOutput,
+        )
+    }
+
+    fun onShareConfirmed() {
+        val request = pendingShare.value ?: return
+        pendingShare.value = null
+        viewModelScope.launch {
+            if (!shareFile(request)) {
+                reportError("", "Could not offer ${request.displayName} to save.")
+            }
+        }
+    }
+
+    fun onShareDismissed() {
+        pendingShare.value = null
+    }
+
     private suspend fun clearOutputAndError() {
         inputText.emit("")
         outputText.emit("")
+        outputFilePath.value = null
         isError.emit(false)
         errorMessage.emit(null)
     }
