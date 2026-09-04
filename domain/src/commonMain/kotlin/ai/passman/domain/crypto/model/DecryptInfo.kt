@@ -9,9 +9,7 @@ data class DecryptInfo(
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
-        if (this::class != other!!::class) return false
-
-        other as DecryptInfo
+        if (other !is DecryptInfo) return false
 
         if (keyStore != other.keyStore) return false
         if (keyAlias != other.keyAlias) return false

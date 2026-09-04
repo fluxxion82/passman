@@ -1,5 +1,6 @@
 package ai.passman.domain.password.model
 
+import ai.passman.domain.base.REDACTED
 import kotlinx.serialization.Serializable
 
 /**
@@ -85,4 +86,10 @@ data class PasswordEntry(
      * written or trimmed.
      */
     val activity: List<EntryActivity> = emptyList(),
-)
+) {
+    override fun toString() =
+        "PasswordEntry(id=$id, entryName=$entryName, username=$username, password=$REDACTED, " +
+            "website=$website, notes=$REDACTED, dateCreated=$dateCreated, uuid=$uuid, " +
+            "totpSeed=$REDACTED, customFields=$customFields, createdAt=$createdAt, " +
+            "activity=$activity)"
+}

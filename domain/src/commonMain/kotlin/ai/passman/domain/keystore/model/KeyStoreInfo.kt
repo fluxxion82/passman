@@ -1,5 +1,6 @@
 package ai.passman.domain.keystore.model
 
+import ai.passman.domain.base.REDACTED
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -12,9 +13,7 @@ data class KeyStoreInfo(
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
-        if (this::class != other!!::class) return false
-
-        other as KeyStoreInfo
+        if (other !is KeyStoreInfo) return false
 
         if (path != other.path) return false
         if (name != other.name) return false
@@ -30,6 +29,9 @@ data class KeyStoreInfo(
 
         return result
     }
+
+    override fun toString() =
+        "KeyStoreInfo(path=$path, name=$name, keystorePassword=$REDACTED, keyList=$keyList, type=$type)"
 }
 
 @Serializable

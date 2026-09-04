@@ -1,5 +1,7 @@
 package ai.passman.domain.settings.model
 
+import ai.passman.domain.base.REDACTED
+
 /**
  * The offline-recovery material a signed-in user explicitly requested from Settings.
  *
@@ -13,7 +15,12 @@ data class PortableVaultAccess(
     val vaultPath: String,
     val recoveryPassword: String,
     val recoveryFormat: PortableVaultRecoveryFormat,
-)
+) {
+    override fun toString() =
+        "PortableVaultAccess(profileDirectory=$profileDirectory, pkcs12Path=$pkcs12Path, " +
+            "certificatePath=$certificatePath, vaultPath=$vaultPath, recoveryPassword=$REDACTED, " +
+            "recoveryFormat=$recoveryFormat)"
+}
 
 enum class PortableVaultRecoveryFormat {
     /** The Base64URL recovery password used by the initial portable-vault release. */
