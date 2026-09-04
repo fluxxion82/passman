@@ -143,7 +143,10 @@ open class AddPassEntryViewModel(
             )
             // On success the flag stays up: PasswordEvent.Created is about to navigate away, and
             // freeing the button first would reopen the duplicate-entry window.
-            if (!saved) isSaving.value = false
+            if (!saved) {
+                isSaving.value = false
+                navigation.send(InvalidEntry("Couldn't save that entry — try again"))
+            }
         }
     }
 }

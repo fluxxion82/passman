@@ -11,6 +11,7 @@ import ai.passman.domain.password.model.PasswordEntry
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.viewvo.passphrase.Back
 import ai.passman.viewvo.passphrase.Copied
+import ai.passman.viewvo.passphrase.ShowMessage
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
@@ -19,6 +20,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -89,12 +91,13 @@ class PassDetailsViewModelTest {
     }
 
     @Test
-    fun `a failed save stays on the screen`() = runTest {
+    fun `a failed save reports the reason and stays on the screen`() = runTest {
         coEvery { updatePassword.invoke(any()) } returns false
 
         val vm = newVm()
         vm.onSaveClick()
 
+        assertIs<ShowMessage>(vm.navigation.tryReceive().getOrNull(), "a silent failure reads as a stuck button")
         assertNull(vm.navigation.tryReceive().getOrNull(), "closing the screen would report a save that never landed")
     }
 
@@ -109,12 +112,13 @@ class PassDetailsViewModelTest {
     }
 
     @Test
-    fun `a failed delete stays on the screen`() = runTest {
+    fun `a failed delete reports the reason and stays on the screen`() = runTest {
         coEvery { deletePassword.invoke("uuid-harbour") } returns false
 
         val vm = newVm()
         vm.onDeleteClicked()
 
+        assertIs<ShowMessage>(vm.navigation.tryReceive().getOrNull(), "the confirm dialog is already gone by now")
         assertNull(vm.navigation.tryReceive().getOrNull(), "closing the screen would report a delete that never landed")
     }
 
@@ -324,6 +328,7 @@ class PassDetailsViewModelTest {
         vm.onSaveClick()
 
         coVerify(exactly = 0) { updatePassword.invoke(any()) }
-        assertNull(vm.navigation.tryReceive().getOrNull()?.takeIf { it == Back }, "the screen must not close")
+        assertIs<ShowMessage>(vm.navigation.tryReceive().getOrNull())
+        assertNull(vm.navigation.tryReceive().getOrNull(), "the screen must not close")
     }
 }

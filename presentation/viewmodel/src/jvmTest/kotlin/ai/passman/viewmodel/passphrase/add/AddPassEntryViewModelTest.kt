@@ -90,6 +90,20 @@ class AddPassEntryViewModelTest {
     }
 
     @Test
+    fun `a refused add reports the reason`() = runTest {
+        coEvery { addPassword.invoke(any()) } returns false
+
+        val vm = newVm()
+        vm.onEntryNameChanged("gmail")
+        runCurrent()
+
+        vm.onSaveClick()
+        runCurrent()
+
+        assertEquals(InvalidEntry("Couldn't save that entry — try again"), vm.navigation.receive())
+    }
+
+    @Test
     fun `an unparseable totp seed blocks the save`() = runTest {
         val vm = newVm()
         vm.onEntryNameChanged("gmail")

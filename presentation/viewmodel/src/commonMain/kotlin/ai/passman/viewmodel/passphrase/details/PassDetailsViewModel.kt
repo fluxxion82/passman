@@ -216,6 +216,7 @@ open class PassDetailsViewModel(
             if (seed.isNotEmpty() && generateTotpCode(seed) == null) {
                 KLogger.e { "rejecting save: unparseable totp seed" }
                 isSaving.value = false
+                navigation.send(ShowMessage("The TOTP seed is not a valid base32 secret or otpauth link"))
                 return@launch
             }
             // copy() rather than a fresh PasswordEntry: the identity has to come along untouched,
@@ -246,6 +247,7 @@ open class PassDetailsViewModel(
             } else {
                 isSaving.value = false
                 KLogger.e { "save failed for $passwordUuid - staying on the screen" }
+                navigation.send(ShowMessage("Couldn't save that change — your edits are still here, try again"))
             }
         }
     }
@@ -291,6 +293,7 @@ open class PassDetailsViewModel(
                 navigation.send(Back)
             } else {
                 KLogger.e { "delete failed for $passwordUuid - staying on the screen" }
+                navigation.send(ShowMessage("Couldn't delete that entry — it is still in your vault"))
             }
         }
     }
