@@ -1,5 +1,6 @@
 package ai.passman.pgp.utils
 
+import ai.passman.pgp.unlocking
 import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.pgp.utils.TextUtils.processLine
 import ai.passman.pgp.utils.TextUtils.readInputLine
@@ -128,7 +129,7 @@ object PgpHelper {
         }
 
         val cryptFactory = JcePBESecretKeyDecryptorBuilder().setProvider(BOUNCY_PROVIDER).build(pass)
-        val pgpPrivKey = pgpSecKey.extractPrivateKey(cryptFactory)
+        val pgpPrivKey = unlocking { pgpSecKey.extractPrivateKey(cryptFactory) }
 
         val sGen = PGPSignatureGenerator(
             JcaPGPContentSignerBuilder(pgpSecKey.publicKey.algorithm, digest).setProvider(BOUNCY_PROVIDER),
@@ -251,9 +252,11 @@ object PgpHelper {
         }
 
         val theOut = if (armor) ArmoredOutputStream(out) else out
-        val pgpPrivKey = secretKey.extractPrivateKey(
-            JcePBESecretKeyDecryptorBuilder().setProvider(BOUNCY_PROVIDER).build(secretPwd.toCharArray())
-        )
+        val pgpPrivKey = unlocking {
+            secretKey.extractPrivateKey(
+                JcePBESecretKeyDecryptorBuilder().setProvider(BOUNCY_PROVIDER).build(secretPwd.toCharArray())
+            )
+        }
         val sGen = PGPSignatureGenerator(
             JcaPGPContentSignerBuilder(secretKey.publicKey.algorithm, digest)
                 .setProvider(BOUNCY_PROVIDER),
@@ -359,9 +362,11 @@ object PgpHelper {
             val encryptedOut = encryptedDataGenerator.open(theOut, ByteArray(4096))
             val compressedDataGenerator = PGPCompressedDataGenerator(CompressionAlgorithmTags.ZIP)
             val compressedOut = compressedDataGenerator.open(encryptedOut, ByteArray(4096))
-            val privateKey = secretKey.extractPrivateKey(
-                JcePBESecretKeyDecryptorBuilder().setProvider(BOUNCY_PROVIDER).build(secretPwd.toCharArray())
-            )
+            val privateKey = unlocking {
+                secretKey.extractPrivateKey(
+                    JcePBESecretKeyDecryptorBuilder().setProvider(BOUNCY_PROVIDER).build(secretPwd.toCharArray())
+                )
+            }
             val signatureGenerator = PGPSignatureGenerator(
                 JcaPGPContentSignerBuilder(secretKey.publicKey.algorithm, HashAlgorithmTags.SHA512)
                     .setProvider(BOUNCY_PROVIDER),
@@ -482,8 +487,9 @@ object PgpHelper {
         armor: Boolean
     ): ByteArray {
         val pgpSecKey: PGPSecretKey = PgpKeys.readSecretKey(secretKeyPath)
-        val pgpPrivKey: PGPPrivateKey =
+        val pgpPrivKey: PGPPrivateKey = unlocking {
             pgpSecKey.extractPrivateKey(JcePBESecretKeyDecryptorBuilder().setProvider(BOUNCY_PROVIDER).build(pass))
+        }
         val sGen = PGPSignatureGenerator(
             JcaPGPContentSignerBuilder(pgpSecKey.publicKey.algorithm, HashAlgorithmTags.SHA256).setProvider(BOUNCY_PROVIDER),
             pgpSecKey.publicKey,
@@ -540,9 +546,11 @@ object PgpHelper {
             JcaPGPContentSignerBuilder(secretKey.publicKey.algorithm, PGPUtil.SHA256).setProvider(BOUNCY_PROVIDER),
             secretKey.publicKey,
         )
-        val pgpPrivKey = secretKey.extractPrivateKey(
-            JcePBESecretKeyDecryptorBuilder().setProvider(BOUNCY_PROVIDER).build(password)
-        )
+        val pgpPrivKey = unlocking {
+            secretKey.extractPrivateKey(
+                JcePBESecretKeyDecryptorBuilder().setProvider(BOUNCY_PROVIDER).build(password)
+            )
+        }
         sGen.init(PGPSignature.BINARY_DOCUMENT, pgpPrivKey)
         for (i in data.indices) {
             sGen.update(data[i])

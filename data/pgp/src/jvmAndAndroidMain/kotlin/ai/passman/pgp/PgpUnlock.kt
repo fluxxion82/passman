@@ -1,0 +1,38 @@
+package ai.passman.pgp
+
+import ai.passman.domain.base.model.Outcome
+import ai.passman.domain.exception.Failure
+import ai.passman.domain.pgp.exception.PgpFailure
+import java.security.NoSuchAlgorithmException
+import java.security.ProviderException
+import org.bouncycastle.openpgp.PGPException
+
+/** Raised by [unlocking] alone. Limit: a damaged ring, or one declaring an algorithm OpenPGP does not define, reads the same. */
+class WrongPassphraseException(cause: PGPException) : PGPException(cause.message, cause)
+
+internal inline fun <T> unlocking(block: () -> T): T =
+    try {
+        block()
+    } catch (e: WrongPassphraseException) {
+        throw e
+    } catch (e: PGPException) {
+        if (e.missingAlgorithmSupport()) throw e
+        throw WrongPassphraseException(e)
+    }
+
+internal fun Throwable.missingAlgorithmSupport(): Boolean =
+    causes().any { it is NoSuchAlgorithmException || it is ProviderException }
+
+const val UNLOCK_FAILED_MESSAGE = "the passphrase did not unlock this key"
+
+fun Throwable.toPgpOutcome(message: String, fallback: Failure): Outcome.Error =
+    if (causes().any { it is WrongPassphraseException }) {
+        Outcome.Error(UNLOCK_FAILED_MESSAGE, PgpFailure.WrongPassword)
+    } else {
+        Outcome.Error(message, fallback)
+    }
+
+private fun Throwable.causes(): Sequence<Throwable> =
+    generateSequence(this) { t -> t.cause?.takeIf { it !== t } }.take(CAUSE_DEPTH)
+
+private const val CAUSE_DEPTH = 8

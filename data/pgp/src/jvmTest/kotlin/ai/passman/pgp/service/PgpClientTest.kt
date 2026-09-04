@@ -1,15 +1,32 @@
 package ai.passman.pgp.service
 
 import ai.passman.pgp.BaseTest
+import ai.passman.pgp.WrongPassphraseException
+import ai.passman.pgp.toPgpOutcome
+import ai.passman.pgp.unlocking
 import ai.passman.pgp.utils.PgpKeys
 import ai.passman.keys.model.EDDSA
 import ai.passman.domain.base.model.Outcome
+import ai.passman.domain.pgp.exception.PgpFailure
+import ai.passman.domain.pgp.model.PgpKey
+import ai.passman.domain.pgp.model.PgpKeyPair
+import ai.passman.domain.pgp.model.PgpKeyType
 import java.io.File
 import java.nio.file.Files
+import java.security.NoSuchAlgorithmException
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
+import org.bouncycastle.openpgp.PGPException
+import org.bouncycastle.openpgp.PGPSecretKey
+import org.bouncycastle.openpgp.PGPSecretKeyRing
+import org.bouncycastle.openpgp.operator.bc.BcPBESecretKeyDecryptorBuilder
+import org.bouncycastle.openpgp.operator.bc.BcPGPDigestCalculatorProvider
 import org.junit.Test
 
 class PgpClientTest : BaseTest() {
@@ -274,5 +291,127 @@ class PgpClientTest : BaseTest() {
         val at = line.length / 2
         lines[target] = line.substring(0, at) + (if (line[at] == 'A') 'B' else 'A') + line.substring(at + 1)
         return lines.joinToString("\n")
+    }
+
+    @Test
+    fun `decrypting with the wrong passphrase reports WrongPassword`() = runTest {
+        val keys = generateKeyRingFiles("Unlock Test <unlock@example.com>", "right-password")
+        val encrypted = assertIs<Outcome.Success<String>>(pgpService.encryptPgpMessage("secret", keys.publicPath))
+
+        val outcome = pgpService.decryptPgpMessage(encrypted.value, keys.secretPath, "wrong-password")
+
+        assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(outcome).cause)
+    }
+
+    @Test
+    fun `clear signing with the wrong passphrase reports WrongPassword`() = runTest {
+        val keys = generateKeyRingFiles("Sign Test <sign@example.com>", "right-password")
+
+        val outcome = pgpService.clearSign("a document", keys.secretPath, "wrong-password")
+
+        assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(outcome).cause)
+    }
+
+    @Test
+    fun `signing and encrypting with the wrong passphrase reports WrongPassword`() = runTest {
+        val keys = generateKeyRingFiles("SignEnc Test <se@example.com>", "right-password")
+
+        val outcome = pgpService.signAndEncrypt("a document", keys.publicPath, keys.secretPath, "nope")
+
+        assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(outcome).cause)
+    }
+
+    // Why #116's filed fix was refused: it would tell the holder of a tampered message they mistyped.
+    @Test
+    fun `a tampered message is not reported as a wrong passphrase`() = runTest {
+        val keys = generateKeyRingFiles("Tamper Test <tamper@example.com>", "right-password")
+        val encrypted = assertIs<Outcome.Success<String>>(
+            pgpService.encryptPgpMessage("a message worth protecting", keys.publicPath)
+        ).value
+        val body = encrypted.lines().first { it.length > 40 && !it.startsWith("-----") }
+        val tampered = encrypted.replace(body, body.take(20) + "AAAA" + body.drop(24))
+
+        val outcome = pgpService.decryptPgpMessage(tampered, keys.secretPath, "right-password")
+
+        val cause = assertIs<Outcome.Error>(outcome).cause
+        assertNotEquals(PgpFailure.WrongPassword, cause)
+        assertEquals(PgpFailure.DecryptFailure, cause)
+    }
+
+    // Characterisation, not endorsement: both reach extractPrivateKey as one "checksum mismatch".
+    @Test
+    fun `a damaged secret ring is indistinguishable from a wrong passphrase`() = runTest {
+        val keys = generateKeyRingFiles("Damaged Test <damaged@example.com>", "right-password")
+        val good = PgpKeys.loadSecretKeyRing(keys.secretPath).encoded
+
+        val damaged = assertFailsWith<WrongPassphraseException> {
+            PgpKeys.getSecretKeyRing(damagedRing(good, "right-password"), "right-password")
+        }
+        val mistyped = assertFailsWith<WrongPassphraseException> {
+            PgpKeys.getSecretKeyRing(good, "wrong-password")
+        }
+
+        assertEquals(mistyped.message, damaged.message)
+    }
+
+    /** The first single-byte flip that still parses but no longer unlocks under [password]. */
+    private fun damagedRing(good: ByteArray, password: String): ByteArray {
+        for (i in good.indices) {
+            val candidate = good.copyOf()
+            candidate[i] = (candidate[i].toInt() xor 0xFF).toByte()
+            val unlocked = runCatching { PgpKeys.getSecretKeyRing(candidate, password) }
+            if (unlocked.exceptionOrNull() is WrongPassphraseException) return candidate
+        }
+        error("no single-byte flip damaged the ring's secret material")
+    }
+
+    @Test
+    fun `a subkey under another passphrase fails the password change as a wrong passphrase`() {
+        val keys = generateKeyRingFiles("Subkey Test <subkey@example.com>", "right-password")
+        val ring = PgpKeys.loadSecretKeyRing(keys.secretPath)
+        val mixed = ring.secretKeys.asSequence().map { key ->
+            if (key.isMasterKey) key else PGPSecretKey.copyWithNewPassword(
+                key,
+                BcPBESecretKeyDecryptorBuilder(BcPGPDigestCalculatorProvider())
+                    .build("right-password".toCharArray()),
+                PgpKeys.createSecretKeyEncryptor("subkey-password".toCharArray()),
+            )
+        }.toList()
+        PgpKeys.saveSecretKeyRingToFile(PGPSecretKeyRing(mixed), keys.secretPath)
+
+        assertFailsWith<WrongPassphraseException> {
+            pgpService.changePassword(keyPairAt(keys.secretPath), "right-password", "new-password")
+        }
+    }
+
+    @Test
+    fun `an algorithm this build cannot load is not reported as a wrong passphrase`() {
+        val stripped = PGPException("Exception decrypting key", NoSuchAlgorithmException("no such provider"))
+
+        val thrown = assertFailsWith<PGPException> { unlocking { throw stripped } }
+
+        assertFalse(thrown is WrongPassphraseException)
+        val outcome = thrown.toPgpOutcome("failed to decrypt message", PgpFailure.DecryptFailure)
+        assertEquals(PgpFailure.DecryptFailure, outcome.cause)
+    }
+
+    private fun keyPairAt(secretPath: String): PgpKeyPair {
+        val key = PgpKey(
+            fileName = File(secretPath).name,
+            path = secretPath,
+            type = PgpKeyType.Secret,
+            keyId = 0,
+            creationTime = 0,
+            expirationTime = null,
+            isRevoked = false,
+            algorithm = "EDDSA",
+            bitStrength = 256,
+            userIds = emptyList(),
+            fingerprint = "",
+            isMaster = true,
+            isSigningKey = true,
+            isEncryptionKey = false,
+        )
+        return PgpKeyPair(publicKey = key, secretKey = key)
     }
 }

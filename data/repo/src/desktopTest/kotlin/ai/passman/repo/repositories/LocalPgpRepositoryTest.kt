@@ -17,6 +17,8 @@ import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.model.PgpKeyType
+import ai.passman.domain.pgp.model.SubKeyAction
+import ai.passman.domain.pgp.model.UserIdAction
 import ai.passman.domain.pgp.repository.PgpPreferences
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
@@ -420,6 +422,45 @@ class LocalPgpRepositoryTest {
         val keyId = repository.getKeys().single().publicKey.keyId
 
         val outcome = repository.getSecretKeyPath(keyId, "not-the-password")
+
+        assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(outcome).cause)
+    }
+
+    // The four mutating paths test the passphrase at PgpKeys.getSecretKeyRing, before any write.
+    @Test
+    fun changeKeyPassword_refusesAWrongOldPassphrase() = runBlocking<Unit> {
+        val pair = repository.getKeys().single()
+
+        val outcome = repository.changeKeyPassword(pair, "not-the-password", "new-password")
+
+        assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(outcome).cause)
+    }
+
+    @Test
+    fun addSubKey_refusesAWrongPassphrase() = runBlocking<Unit> {
+        val pair = repository.getKeys().single()
+
+        val outcome = repository.addSubKey(pair, "not-the-password", PgpKeyAlgorithm.RSA_SIGN, 2048, 0)
+
+        assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(outcome).cause)
+    }
+
+    @Test
+    fun modifyUserId_refusesAWrongPassphrase() = runBlocking<Unit> {
+        val pair = repository.getKeys().single()
+        val userId = pair.publicKey.userIds.single()
+
+        val outcome = repository.modifyUserId(pair, "not-the-password", userId, UserIdAction.REVOKE)
+
+        assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(outcome).cause)
+    }
+
+    @Test
+    fun modifySubKey_refusesAWrongPassphrase() = runBlocking<Unit> {
+        val pair = repository.getKeys().single()
+        val subKeyId = pair.publicKey.subKeys.first().keyId.toString()
+
+        val outcome = repository.modifySubKey(pair, "not-the-password", subKeyId, SubKeyAction.REVOKE)
 
         assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(outcome).cause)
     }

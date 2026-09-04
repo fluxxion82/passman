@@ -1,5 +1,6 @@
 package ai.passman.pgp.utils
 
+import ai.passman.pgp.unlocking
 import ai.passman.crypto.io.DurableFiles
 import ai.passman.crypto.io.DurableWriter
 import ai.passman.crypto.jca.BouncyCastleRegistry
@@ -114,7 +115,7 @@ object PgpKeys {
         }
         // Test if we got the right password
         val decryptor = BcPBESecretKeyDecryptorBuilder(BcPGPDigestCalculatorProvider()).build(password.toCharArray())
-        secretKeyRing.secretKey.extractPrivateKey(decryptor)
+        unlocking { secretKeyRing.secretKey.extractPrivateKey(decryptor) }
         return secretKeyRing
     }
 
@@ -228,16 +229,20 @@ object PgpKeys {
     }
 
     fun getPrivateKey(secretKey: PGPSecretKey, password: String): PGPPrivateKey =
-        secretKey.extractPrivateKey(
-            BcPBESecretKeyDecryptorBuilder(BcPGPDigestCalculatorProvider())
-                .build(password.toCharArray())
-        )
+        unlocking {
+            secretKey.extractPrivateKey(
+                BcPBESecretKeyDecryptorBuilder(BcPGPDigestCalculatorProvider())
+                    .build(password.toCharArray())
+            )
+        }
 
     fun findSecretKey(secretKeyRing: PGPSecretKeyRing, keyID: Long, passphrase: String): PGPPrivateKey? {
         val secretKey = secretKeyRing.getSecretKey(keyID)
-        return secretKey?.extractPrivateKey(
-            JcePBESecretKeyDecryptorBuilder().setProvider(BOUNCY_PROVIDER).build(passphrase.toCharArray())
-        )
+        return unlocking {
+            secretKey?.extractPrivateKey(
+                JcePBESecretKeyDecryptorBuilder().setProvider(BOUNCY_PROVIDER).build(passphrase.toCharArray())
+            )
+        }
     }
 
     fun findSecretKey(secretKeyStream: InputStream, keyID: Long, pass: CharArray): PGPPrivateKey? {
@@ -250,7 +255,7 @@ object PgpKeys {
                     .setProvider(BOUNCY_PROVIDER)
                     .build()
             ).setProvider(BOUNCY_PROVIDER).build(pass)
-        return pgpSecKey.extractPrivateKey(keyDecryptor)
+        return unlocking { pgpSecKey.extractPrivateKey(keyDecryptor) }
     }
 
     fun getSecretSignKeyFromCollection(input: InputStream?): PGPSecretKey? {

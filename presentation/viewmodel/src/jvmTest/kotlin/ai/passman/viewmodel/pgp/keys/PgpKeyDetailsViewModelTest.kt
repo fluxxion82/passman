@@ -144,14 +144,14 @@ class PgpKeyDetailsViewModelTest {
     @Test
     fun `a wrong export passphrase surfaces a message and stages nothing`() = runTest {
         coEvery { exportPgpPrivateKey.invoke(any()) } returns
-            Outcome.Error("wrong passphrase", PgpFailure.WrongPassword)
+            Outcome.Error("the passphrase did not unlock this key", PgpFailure.WrongPassword)
         val vm = newVm()
 
         vm.onExportPrivateKeyClick()
         vm.onExportPassphraseEntered("wrong")
 
         val message = assertNotNull(vm.userMessages.tryReceive().getOrNull())
-        assertTrue(message.contains("Wrong passphrase"), "got: $message")
+        assertTrue(message.contains("did not unlock this key"), "got: $message")
         assertNull(vm.pendingShare.value)
         coVerify(exactly = 0) { shareFile.invoke(any()) }
     }
