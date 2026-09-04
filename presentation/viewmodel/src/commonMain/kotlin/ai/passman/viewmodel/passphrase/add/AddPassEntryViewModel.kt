@@ -124,6 +124,12 @@ open class AddPassEntryViewModel(
         if (isSaving.value) return
         isSaving.value = true
         viewModelScope.launch {
+            // Only the name: an entry with no password or no username is a legitimate record.
+            if (entryName.value.isBlank()) {
+                isSaving.value = false
+                navigation.send(InvalidEntry("Give this entry a name"))
+                return@launch
+            }
             val seed = totpSeed.value.trim()
             if (seed.isNotEmpty() && generateTotpCode(seed) == null) {
                 isSaving.value = false

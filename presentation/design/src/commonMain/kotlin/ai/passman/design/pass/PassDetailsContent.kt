@@ -124,7 +124,7 @@ fun PassDetailsContent(
             }
         }
 
-        if (fieldOneValue.isNotEmpty()) {
+        if (fieldOneLabel.isNotEmpty()) {
             TextField(
                 modifier = Modifier
                     .height(IntrinsicSize.Min)
@@ -149,7 +149,7 @@ fun PassDetailsContent(
             )
         }
 
-        if (fieldTwoValue.isNotEmpty()) {
+        if (fieldTwoLabel.isNotEmpty()) {
             TextField(
                 enabled = editMode, // i guess this is needed to get the tap gesture for long click
                 modifier = Modifier
@@ -184,7 +184,7 @@ fun PassDetailsContent(
 
         }
 
-        if (fieldThreeValue.isNotEmpty()) {
+        if (fieldThreeLabel.isNotEmpty()) {
             val annotatedInitialText = remember(fieldThreeValue, digitColor, letterColor, symbolColor) {
                 colorizeString(fieldThreeValue, digitColor, letterColor, symbolColor)
             }

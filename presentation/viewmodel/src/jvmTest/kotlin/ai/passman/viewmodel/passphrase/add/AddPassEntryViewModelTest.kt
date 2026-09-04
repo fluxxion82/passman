@@ -90,6 +90,16 @@ class AddPassEntryViewModelTest {
     }
 
     @Test
+    fun `a blank name is rejected`() = runTest {
+        val vm = newVm()
+        vm.onSaveClick()
+        runCurrent()
+
+        assertEquals(InvalidEntry("Give this entry a name"), vm.navigation.receive())
+        coVerify(exactly = 0) { addPassword.invoke(any()) }
+    }
+
+    @Test
     fun `a refused add reports the reason`() = runTest {
         coEvery { addPassword.invoke(any()) } returns false
 
