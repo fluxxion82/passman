@@ -1,5 +1,7 @@
 package ai.passman.platform.prefs
 
+import ai.passman.crypto.io.ArtifactDirectoryLock
+import ai.passman.repo.DesktopPlatform
 import ai.passman.repo.DesktopProfile
 import ai.passman.logging.KLogger
 import com.microsoft.credentialstorage.SecretStore
@@ -7,6 +9,7 @@ import com.microsoft.credentialstorage.StorageProvider
 import com.microsoft.credentialstorage.model.StoredCredential
 import com.russhwolf.settings.PreferencesSettings
 import com.russhwolf.settings.Settings
+import java.io.File
 import java.io.OutputStream
 import java.security.Key
 import java.security.MessageDigest
@@ -26,6 +29,22 @@ import kotlin.random.asKotlinRandom
 
 private const val MASTER_KEY_USER = "passman"
 
+/** Plaintext by design: it must be readable, and skippable, without the master key. */
+internal const val MIGRATION_MARKER = "__passman_migrated_from_flat_node__"
+
+private const val MIGRATION_MARKER_VALUE = "1"
+
+/** Stores that predate the per-store split; `biometric_unlock` and `biometry_state` postdate it. */
+internal val LEGACY_FLAT_STORES = listOf(
+    "user_info",
+    "user_vault",
+    "keystore",
+    "pgp_prefs",
+    "theme_prefs",
+    "clipboard_prefs",
+    "trusted_devices",
+)
+
 class DesktopEncryptionSettingsFactory(
     private val profile: DesktopProfile,
     /**
@@ -43,31 +62,12 @@ class DesktopEncryptionSettingsFactory(
         // so `clear()` on any store (e.g. the vault's clearKeys() at logout) wiped the login
         // credentials and trusted-device list too, locking the user out of their own vault.
         val safeName = name.replace(Regex("[^A-Za-z0-9_.-]"), "_")
-        val node = Preferences.userRoot().node("${profile.encryptedNodeName}/$safeName")
-        migrateLegacyFlatNode(node)
-        return encryptedSettings(masterKey, node)
+        val legacy = Preferences.userRoot().node(profile.encryptedNodeName)
+        migrateLegacyFlatNode(legacy, migrationLockDirectory())
+        return encryptedSettings(masterKey, legacy.node(safeName))
     }
 
-    /**
-     * One-time migration for installs created before per-store nodes existed. If this store's
-     * node is empty but the old shared flat node has data, copy the still-encrypted entries in
-     * verbatim. Key names are deterministically encrypted, so lookups keep working; entries that
-     * belong to other stores are simply never queried. Idempotent: skipped once the node is populated.
-     */
-    private fun migrateLegacyFlatNode(node: Preferences) {
-        runCatching {
-            if (node.keys().isNotEmpty()) return
-            val legacyPath = profile.encryptedNodeName
-            if (!Preferences.userRoot().nodeExists(legacyPath)) return
-            val legacy = Preferences.userRoot().node(legacyPath)
-            val legacyKeys = legacy.keys()
-            if (legacyKeys.isEmpty()) return
-            for (k in legacyKeys) {
-                legacy.get(k, null)?.let { node.put(k, it) }
-            }
-            node.flush()
-        }.onFailure { KLogger.e(it) { "DesktopEncryptionSettingsFactory: legacy prefs migration failed" } }
-    }
+    private fun migrationLockDirectory() = File(DesktopPlatform(profile).getLocalPath(), "prefs")
 
     @OptIn(ExperimentalEncodingApi::class)
     private fun loadOrCreateMasterKey(): Key {
@@ -93,6 +93,36 @@ class DesktopEncryptionSettingsFactory(
             SecretKeySpec(decodedKey, 0, decodedKey.size, "AES")
         }
     }
+}
+
+/** Imports the flat prefs into every allowlisted store, once ever, under a lock two instances share. */
+internal fun migrateLegacyFlatNode(legacy: Preferences, lockDirectory: File) {
+    if (runCatching { legacy.get(MIGRATION_MARKER, null) }.getOrNull() != null) return
+    runCatching {
+        ArtifactDirectoryLock.withLock(lockDirectory) {
+            legacy.sync()
+            if (legacy.get(MIGRATION_MARKER, null) != null) return@withLock
+            val legacyKeys = legacy.keys().filterNot { it == MIGRATION_MARKER }
+            if (legacyKeys.isNotEmpty()) {
+                for (store in LEGACY_FLAT_STORES) migrateStore(legacy, legacy.node(store), legacyKeys)
+            }
+            legacy.put(MIGRATION_MARKER, MIGRATION_MARKER_VALUE)
+            legacy.flush()
+        }
+    }.onFailure {
+        if (it is InterruptedException) throw it
+        KLogger.e(it) { "DesktopEncryptionSettingsFactory: legacy prefs migration failed" }
+    }
+}
+
+/** Fills only what this store lacks; its marker, not an empty node, is the completeness test. */
+private fun migrateStore(legacy: Preferences, target: Preferences, legacyKeys: List<String>) {
+    if (target.get(MIGRATION_MARKER, null) != null) return
+    for (key in legacyKeys) {
+        if (target.get(key, null) == null) legacy.get(key, null)?.let { target.put(key, it) }
+    }
+    target.put(MIGRATION_MARKER, MIGRATION_MARKER_VALUE)
+    target.flush()
 }
 
 internal class EncryptedPreferences(
@@ -247,7 +277,11 @@ internal class EncryptedPreferences(
         dropChunks(p0, from = 0, until = chunkCount(delegate.get(encryptWithHashedIV(p0), null)))
         delegate.remove(encryptWithHashedIV(p0))
     }
-    override fun clear() = delegate.clear()
+    override fun clear() {
+        for (name in delegate.keys()) {
+            if (name != MIGRATION_MARKER) delegate.remove(name)
+        }
+    }
     override fun putInt(p0: String?, p1: Int) = put(p0, p1.toString())
     override fun getInt(p0: String?, p1: Int): Int = get(p0, null)?.toInt() ?: p1
     override fun putLong(p0: String?, p1: Long) = put(p0, p1.toString())
@@ -271,8 +305,10 @@ internal class EncryptedPreferences(
      * Tolerating the undecryptable rather than throwing keeps one long key from breaking an
      * enumeration of all the others.
      */
-    override fun keys(): Array<String?> =
-        delegate.keys().map { runCatching { decryptWithIV(it) }.getOrNull() }.toTypedArray()
+    override fun keys(): Array<String?> = delegate.keys()
+        .filterNot { it == MIGRATION_MARKER }
+        .map { runCatching { decryptWithIV(it) }.getOrNull() }
+        .toTypedArray()
     override fun childrenNames(): Array<String> = delegate.childrenNames()
     override fun parent(): Preferences = delegate.parent()
     override fun node(p0: String?): Preferences = delegate.node(p0)
