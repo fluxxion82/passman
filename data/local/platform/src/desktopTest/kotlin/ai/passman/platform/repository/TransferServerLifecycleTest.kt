@@ -8,6 +8,8 @@ import ai.passman.platform.network.IpAddressProvider
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.repo.Platform
 import ai.passman.repo.crypto.HybridKeyManager
+import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY
+import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY
 import ai.passman.repo.crypto.MlDsaKeyManager
 import ai.passman.repo.tls.SyncTlsProvider
 import ai.passman.domain.base.CoroutineScopeFacade
@@ -35,11 +37,15 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
+import java.security.Key
+import java.security.KeyPair
+import java.security.KeyPairGenerator
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
@@ -94,16 +100,16 @@ class TransferServerLifecycleTest {
     @BeforeTest
     fun setUp() {
         root = Files.createTempDirectory("transfer-server-lifecycle").toFile()
-        // The data server's start path asks SyncTlsProvider for server TLS, and that resolves the
-        // session scope through Koin — which throws outright when no Koin application is running,
-        // rather than answering "no session". The scope is declared here and left EMPTY on purpose:
-        // with no identity keys in it, sessionKeyStore() returns null, serverTls() returns null, and
-        // the server binds plaintext. That is exactly right for a raw-socket readiness probe, which
-        // asks only "is the port accepting", and it keeps the fixture from depending on TLS material
-        // none of these assertions are about. (PairingServerLifecycleTest needs none of this: the
-        // pairing listener is plaintext by design and never calls serverTls().)
+        // The identity is what makes serverTls() answer; no device is paired, so nothing is admitted.
         startKoin {
-            modules(module { scope(named("sessionScope")) { } })
+            modules(
+                module {
+                    scope(named("sessionScope")) {
+                        scoped<Key>(named(PRIVATE_DECRYPTION_KEY)) { identity.private }
+                        scoped<Key>(named(PUBLIC_ENCRYPTION_KEY)) { identity.public }
+                    }
+                },
+            )
         }
         repository = newRepository()
     }
@@ -324,8 +330,17 @@ class TransferServerLifecycleTest {
         assertPortFree()
     }
 
-    // #37: a throwing stop used to leave a non-null handle at zero leases, so every later start
-    // took the "already running" branch and never rebound.
+    // #39: with no TLS material the start must fail rather than bind a plaintext data server.
+    @Test
+    fun aServerWithNoTlsMaterialRefusesToBind() = runBlocking {
+        stopKoin()
+        startKoin { modules(module { scope(named("sessionScope")) { } }) } // signed out: no identity
+
+        assertFailsWith<IllegalStateException> { lease() }
+        assertFalse(repository.isTransferServerRunning(), "a refused start leaves no server behind")
+    }
+
+    // #37: a throwing stop used to leave a non-null handle at zero leases, wedging every later start.
     @Test
     fun aStopThatThrowsStillLetsTheNextStartBindAgain() = runBlocking {
         stopFails = true
@@ -473,6 +488,10 @@ class TransferServerLifecycleTest {
     private object NoopKeystoreEvents : KeystoreEventPersistence {
         override fun events(): Flow<KeystoreEvent> = emptyFlow()
         override suspend fun update(event: KeystoreEvent) = Unit
+    }
+
+    private companion object {
+        val identity: KeyPair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
     }
 
     private object LoopbackIp : IpAddressProvider {

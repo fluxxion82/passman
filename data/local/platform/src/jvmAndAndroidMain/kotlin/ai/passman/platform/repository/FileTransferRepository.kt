@@ -187,8 +187,10 @@ class FileTransferRepository internal constructor(
                 coroutineScopeFacade.transferScope =
                     CoroutineScope(coroutinesContextFacade.default + SupervisorJob())
                 runCatching {
+                    // Absent material is a failure, never a plaintext fallback.
                     val serverTls = syncTlsProvider.serverTls()
-                    KLogger.i { "start server (mTLS=${serverTls != null})" }
+                        ?: error("no TLS material for the data server; refusing to serve in the clear")
+                    KLogger.i { "start server (mTLS)" }
                     bindDataServer(serverTls)
                 }.onFailure {
                     embeddedServer = null
@@ -200,7 +202,7 @@ class FileTransferRepository internal constructor(
             }
         }
 
-    private suspend fun bindDataServer(serverTls: K2kServerTls?) {
+    private suspend fun bindDataServer(serverTls: K2kServerTls) {
         stopOrphanedServers()
         embeddedServer = dataServer(serverTls)
         runCatching { embeddedServer?.start() }.getOrElse { failure ->
@@ -259,7 +261,7 @@ class FileTransferRepository internal constructor(
         }
     }
 
-    private fun dataServer(serverTls: K2kServerTls?): DataServerHandle = serverFactory(
+    private fun dataServer(serverTls: K2kServerTls): DataServerHandle = serverFactory(
         startServer(
             port = dataPort,
             tempFilePath = tmpDir,
