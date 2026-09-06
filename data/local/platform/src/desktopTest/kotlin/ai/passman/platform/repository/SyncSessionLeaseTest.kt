@@ -15,6 +15,7 @@ import ai.passman.domain.connectivity.repository.TrustedDevicesRepository
 import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.keystore.model.KeystoreEvent
 import ai.passman.domain.keystore.persistence.KeystoreEventPersistence
+import ai.passman.domain.password.model.PasswordEntry
 import ai.passman.domain.password.model.PasswordEvent
 import ai.passman.domain.password.persistence.PasswordEventPersistence
 import ai.passman.domain.pgp.model.PgpEvent
@@ -29,6 +30,7 @@ import ai.passman.domain.user.repository.UserPreferences
 import ai.passman.platform.crypto.JvmSha256Service
 import ai.passman.platform.network.IpAddressProvider
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
+import ai.passman.platform.storage.PasswordDatabaseStorage
 import ai.passman.platform.transfer.ArtifactSyncClient
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.platform.transfer.SyncArtifact
@@ -64,6 +66,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import org.koin.core.context.startKoin
 import org.koin.core.context.stopKoin
 import org.koin.core.qualifier.named
@@ -222,6 +225,298 @@ class SyncSessionLeaseTest {
         assertFalse(passwords.peerHandshakeComplete.value, "a passwords session must not inherit it")
     }
 
+    // region #125 - the reconcile prompt after an ordinary bilateral sync
+
+    /**
+     * The item itself. Alice's push stages her vault on Bob, Bob's live vault already carries every
+     * row in it, and the completed handshake is what says the staged copy was this session's own.
+     *
+     * The ordinals differ on purpose: `id` is a display ordinal reassigned by every read and merge,
+     * so a predicate that looked at it would answer "not redundant" for every vault ever synced.
+     */
+    @Test
+    fun aStagedVaultTheLiveVaultAlreadyCarriesIsDroppedAfterTheHandshake() = runBlocking {
+        bob.installVault(listOf(entry("shared", id = "1"), entry("bob-only", id = "2")))
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+
+        assertIs<Outcome.Success<Unit>>(
+            alice.push(SyncArtifact.Passwords, entriesJson(listOf(entry("shared", id = "7"))), bob),
+        )
+        assertIs<Outcome.Success<ByteArray>>(alice.pull(SyncArtifact.Passwords, bob))
+        assertTrue(bob.hasStagedVault(), "the push raised a conflict and staged")
+        assertTrue(lease.peerHandshakeComplete.value)
+
+        lease.dropRedundantStagedVault()
+
+        assertFalse(bob.hasStagedVault(), "nothing in it was new, so there is nothing to reconcile")
+        assertFalse(bob.stagedSlot.exists())
+    }
+
+    /** One row the live vault lacks is the whole reason the prompt exists. Never dropped. */
+    @Test
+    fun aStagedVaultCarryingSomethingNewSurvivesTheDrop() = runBlocking {
+        bob.installVault(listOf(entry("shared", id = "1")))
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+
+        val staged = listOf(entry("shared", id = "1"), entry("alice-only", id = "2"))
+        assertIs<Outcome.Success<Unit>>(alice.push(SyncArtifact.Passwords, entriesJson(staged), bob))
+        assertIs<Outcome.Success<ByteArray>>(alice.pull(SyncArtifact.Passwords, bob))
+        val bytes = bob.stagedSlot.readBytes()
+
+        lease.dropRedundantStagedVault()
+
+        assertTrue(bob.hasStagedVault(), "a row only the peer has must still reach the user")
+        assertContentEquals(bytes, bob.stagedSlot.readBytes(), "and untouched, under the same name")
+    }
+
+    /**
+     * The proving test. Alice's push is staged under this lease's epoch; a *different* peer's push
+     * then replaces the slot before the handshake completes. The drop must recognise that the bytes
+     * in the slot are not the ones it was told about and put them back — deleting by name here would
+     * destroy a payload whose sender was already answered 200.
+     */
+    @Test
+    fun aLaterPushInTheSlotIsRestoredRatherThanDropped() = runBlocking {
+        val live = listOf(entry("shared", id = "1"), entry("bob-only", id = "2"))
+        bob.installVault(live)
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+
+        assertIs<Outcome.Success<Unit>>(
+            alice.push(SyncArtifact.Passwords, entriesJson(listOf(entry("shared", id = "1"))), bob),
+        )
+        // Subsumed content from a peer this session never named: only the identity of the bytes
+        // stops it being deleted, which is exactly what this pins.
+        val fromSomebodyElse = bob.sealed(entriesJson(live))
+        bob.stagedSlot.writeBytes(fromSomebodyElse)
+        assertIs<Outcome.Success<ByteArray>>(alice.pull(SyncArtifact.Passwords, bob))
+        assertTrue(lease.peerHandshakeComplete.value)
+
+        lease.dropRedundantStagedVault()
+
+        assertContentEquals(fromSomebodyElse, bob.stagedSlot.readBytes(), "another peer's bytes survive")
+        assertTrue(bob.hasStagedVault(), "and are still reconcilable")
+    }
+
+    /**
+     * An empty staged vault is vacuously subsumed by anything, and Overwrite would take its rows
+     * verbatim — so content alone can never authorise this delete. Attribution is what does, and an
+     * empty file this session's peer did not leave has none.
+     */
+    @Test
+    fun anUnattributedEmptyStagedVaultIsNeverDropped() = runBlocking {
+        bob.installVault(listOf(entry("shared", id = "1")))
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+
+        assertIs<Outcome.Success<Unit>>(
+            alice.push(SyncArtifact.Passwords, entriesJson(listOf(entry("shared", id = "1"))), bob),
+        )
+        val planted = bob.sealed(entriesJson(emptyList()))
+        bob.stagedSlot.writeBytes(planted)
+        assertIs<Outcome.Success<ByteArray>>(alice.pull(SyncArtifact.Passwords, bob))
+
+        lease.dropRedundantStagedVault()
+
+        assertContentEquals(planted, bob.stagedSlot.readBytes(), "an unattributed empty is not ours to delete")
+    }
+
+    /**
+     * The unilateral half, which is the whole reason an *attributed* empty may be dropped at all.
+     * The Transfer screen's own hold is `SyncOps.RECEIVE` and names no peer, so nothing can credit
+     * it and nothing calls the drop for it: a one-way push of an empty vault still reaches the user.
+     */
+    @Test
+    fun theTransferScreensOwnEmptyPushStillReachesTheReconcilePrompt() = runBlocking {
+        bob.installVault(listOf(entry("shared", id = "1")))
+        // Exactly the lease HoldReceiveServer takes.
+        val hold = bob.lease(SyncOps.RECEIVE, peerFingerprint = "")
+
+        assertIs<Outcome.Success<Unit>>(alice.push(SyncArtifact.Passwords, entriesJson(emptyList()), bob))
+        val planted = bob.stagedSlot.readBytes()
+        assertFalse(hold.peerHandshakeComplete.value, "a peerless receive hold is credited by nothing")
+
+        hold.dropRedundantStagedVault()
+
+        assertTrue(bob.hasStagedVault(), "a one-way empty push is exactly the one the user must be asked about")
+        assertContentEquals(planted, bob.stagedSlot.readBytes())
+    }
+
+    /** A fresh device pairs holding nothing: its push is empty, attributed, and pure noise. */
+    @Test
+    fun anEmptyStagedVaultFromThisSessionsOwnPeerIsDropped() = runBlocking {
+        bob.installVault(listOf(entry("shared", id = "1")))
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+
+        assertIs<Outcome.Success<Unit>>(alice.push(SyncArtifact.Passwords, entriesJson(emptyList()), bob))
+        assertIs<Outcome.Success<ByteArray>>(alice.pull(SyncArtifact.Passwords, bob))
+
+        lease.dropRedundantStagedVault()
+
+        assertFalse(bob.hasStagedVault(), "an attributed empty push has nothing for the user to decide")
+    }
+
+    /**
+     * The stat window, which is what decides whose bytes the record describes.
+     *
+     * `processUploadedFile` publishes a push into the shared slot by rename and then suspends — the
+     * user lookup and the live-vault read — before recording what it staged. A *second* peer's push
+     * renaming into that slot during the window was stat'd as if it were this sender's, so a record
+     * carrying Alice's attribution described somebody else's bytes; the completed handshake then
+     * deleted them, after k2k had already answered their sender 200.
+     */
+    @Test
+    fun aSecondPeersPushIsNotRecordedUnderTheFirstSendersAttribution() = runBlocking {
+        val live = listOf(entry("shared", id = "1"), entry("bob-only", id = "2"))
+        bob.installVault(live)
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+
+        // Subsumed by Bob's live vault, so content alone would authorise deleting it: only the
+        // identity of the bytes the record was taken from can save it.
+        val fromSomebodyElse = bob.sealed(entriesJson(live))
+        bob.interceptNextVaultRead { bob.stagedSlot.writeBytes(fromSomebodyElse) }
+
+        // Alice's own push carries a row Bob lacks, so nothing this session staged is redundant.
+        assertIs<Outcome.Success<Unit>>(
+            alice.push(SyncArtifact.Passwords, entriesJson(listOf(entry("alice-only", id = "3"))), bob),
+        )
+        assertIs<Outcome.Success<ByteArray>>(alice.pull(SyncArtifact.Passwords, bob))
+        assertTrue(lease.peerHandshakeComplete.value)
+
+        lease.dropRedundantStagedVault()
+
+        assertContentEquals(
+            fromSomebodyElse,
+            bob.stagedSlot.readBytes(),
+            "the record must describe the bytes its own sender pushed, not whatever took the slot",
+        )
+        assertTrue(bob.hasStagedVault(), "and they are still the user's to reconcile")
+    }
+
+    /**
+     * Codex's re-push case, walked rather than assumed. A second push by the same peer, after its
+     * pull, overwrites the single record and inherits this lease's id — so the drop that follows the
+     * handshake is looking at bytes staged after it completed. Nothing is lost: the record describes
+     * the newest push, and the newest push is kept because the live vault does not carry it.
+     */
+    @Test
+    fun aSecondPushFromTheSamePeerAfterItsPullIsNotDroppedByThatHandshake() = runBlocking {
+        bob.installVault(listOf(entry("shared", id = "1")))
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+
+        assertIs<Outcome.Success<Unit>>(
+            alice.push(SyncArtifact.Passwords, entriesJson(listOf(entry("shared", id = "1"))), bob),
+        )
+        assertIs<Outcome.Success<ByteArray>>(alice.pull(SyncArtifact.Passwords, bob))
+        assertTrue(lease.peerHandshakeComplete.value, "the drop is now armed for this lease")
+
+        val second = listOf(entry("shared", id = "1"), entry("alice-only", id = "2"))
+        assertIs<Outcome.Success<Unit>>(alice.push(SyncArtifact.Passwords, entriesJson(second), bob))
+        val bytes = bob.stagedSlot.readBytes()
+
+        lease.dropRedundantStagedVault()
+
+        assertTrue(bob.hasStagedVault(), "a re-push carrying a new row is not this session's leftover")
+        assertContentEquals(bytes, bob.stagedSlot.readBytes(), "and it is untouched, under the same name")
+    }
+
+    /**
+     * The restore is not allowed to clobber. A push landing *after* the check claimed the slot owns
+     * that name, and it has already been answered 200 — so a copy that turns out not to be redundant
+     * goes back only if the slot is still free, and otherwise stays under its own claimed name,
+     * which [VaultStaging.isStagedVault] still recognises. Both reach the user; neither is lost.
+     */
+    @Test
+    fun aCopyPutBackIntoAnOccupiedSlotDoesNotOverwriteWhatTookIt() = runBlocking {
+        bob.installVault(listOf(entry("shared", id = "1"), entry("bob-only", id = "2")))
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+
+        // Not subsumed, so the check has to put it back.
+        val staged = listOf(entry("shared", id = "1"), entry("alice-only", id = "3"))
+        assertIs<Outcome.Success<Unit>>(alice.push(SyncArtifact.Passwords, entriesJson(staged), bob))
+        assertIs<Outcome.Success<ByteArray>>(alice.pull(SyncArtifact.Passwords, bob))
+        assertTrue(lease.peerHandshakeComplete.value)
+
+        // The live-vault read inside the subsumption check runs with the slot already claimed.
+        val landedDuringTheCheck = bob.sealed(entriesJson(listOf(entry("later", id = "1"))))
+        bob.interceptNextVaultRead { bob.stagedSlot.writeBytes(landedDuringTheCheck) }
+
+        lease.dropRedundantStagedVault()
+
+        assertContentEquals(
+            landedDuringTheCheck,
+            bob.stagedSlot.readBytes(),
+            "the arrival owns the slot; putting the checked copy back over it destroys a 200'd push",
+        )
+        assertTrue(bob.hasStagedVault())
+    }
+
+    /**
+     * A row the live vault already has, edited more recently by the peer. `mergeEntry` takes the
+     * peer's copy, so Merge would change the vault and the prompt has to stay — the uuid being
+     * present locally is not what "already carries it" means.
+     */
+    @Test
+    fun aStagedRowNewerThanTheLiveOneSurvivesTheDrop() = runBlocking {
+        bob.installVault(listOf(entry("shared", id = "1", dateCreated = 1_000L)))
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+
+        val edited = entry("shared", id = "1", dateCreated = 2_000L).copy(password = "p-edited-on-alice")
+        assertIs<Outcome.Success<Unit>>(alice.push(SyncArtifact.Passwords, entriesJson(listOf(edited)), bob))
+        assertIs<Outcome.Success<ByteArray>>(alice.pull(SyncArtifact.Passwords, bob))
+        assertTrue(lease.peerHandshakeComplete.value)
+        val bytes = bob.stagedSlot.readBytes()
+
+        lease.dropRedundantStagedVault()
+
+        assertTrue(bob.hasStagedVault(), "the peer's newer edit is not something the live vault carries")
+        assertContentEquals(bytes, bob.stagedSlot.readBytes())
+    }
+
+    /**
+     * Length alone does not identify a push. The replacement here is the same plaintext resealed —
+     * byte-identical in size, subsumed by the live vault, and a different file. Only the timestamp
+     * separates it from the bytes the record was taken from.
+     */
+    @Test
+    fun aSameLengthReplacementInTheSlotIsRecognisedByItsTimestamp() = runBlocking {
+        bob.installVault(listOf(entry("shared", id = "1"), entry("bob-only", id = "2")))
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+
+        val payload = entriesJson(listOf(entry("shared", id = "1")))
+        assertIs<Outcome.Success<Unit>>(alice.push(SyncArtifact.Passwords, payload, bob))
+
+        val stagedAt = bob.stagedSlot.lastModified()
+        val resealed = bob.sealed(payload)
+        assertEquals(bob.stagedSlot.length(), resealed.size.toLong(), "the replacement must be the same length")
+        bob.stagedSlot.writeBytes(resealed)
+        assertTrue(bob.stagedSlot.setLastModified(stagedAt + MTIME_STEP_MS), "the fixture needs a settable mtime")
+
+        assertIs<Outcome.Success<ByteArray>>(alice.pull(SyncArtifact.Passwords, bob))
+        assertTrue(lease.peerHandshakeComplete.value)
+
+        lease.dropRedundantStagedVault()
+
+        assertContentEquals(resealed, bob.stagedSlot.readBytes(), "a same-length file is still not the same file")
+        assertTrue(bob.hasStagedVault())
+    }
+
+    /** Half a handshake is not attribution: a peer that only pushed may still be mid-session. */
+    @Test
+    fun aPushWithNoPullBehindItLeavesTheStagedVaultAlone() = runBlocking {
+        bob.installVault(listOf(entry("shared", id = "1")))
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+
+        assertIs<Outcome.Success<Unit>>(
+            alice.push(SyncArtifact.Passwords, entriesJson(listOf(entry("shared", id = "9"))), bob),
+        )
+        assertFalse(lease.peerHandshakeComplete.value, "no pull yet")
+
+        lease.dropRedundantStagedVault()
+
+        assertTrue(bob.hasStagedVault(), "attribution needs both halves, not just the push")
+    }
+
+    // endregion
+
     // ------------------------------------------------------------------ fixture
 
     private inner class Peer(private val user: String, rsa: KeyPair, peerRsa: KeyPair) {
@@ -238,7 +533,7 @@ class SyncSessionLeaseTest {
         private val preferences = TestPreferences(user)
         private val crypto = JvmCryptoService()
         private val vaultCipher = PasswordVaultCipher(crypto)
-        private val storage = JvmPasswordDatabaseStorage(platform)
+        private val storage = InterceptingStorage(JvmPasswordDatabaseStorage(platform))
         private val devices = SingleTrustedDevice(
             TrustedDevice(
                 name = "peer of $user",
@@ -304,6 +599,23 @@ class SyncSessionLeaseTest {
         suspend fun pull(artifact: SyncArtifact, from: Peer): Outcome<ByteArray> =
             client.pull(artifact, devices.single(), from.port)
 
+        /** Replaces this device's live vault, the way a login-time write would leave it. */
+        suspend fun installVault(entries: List<PasswordEntry>) {
+            storage.write(user, vaultCipher.encryptVault(entriesJson(entries), sessionKey()))
+        }
+
+        val stagedSlot: File get() = File(root, "database/tmp/${VaultStaging.INBOUND_VAULT}")
+
+        /** Bytes as this device's own staging path would have written them. */
+        suspend fun sealed(plaintext: ByteArray): ByteArray = vaultCipher.encryptVault(plaintext, sessionKey())
+
+        /** Run [block] inside the next live-vault read — the window a push is recorded across. */
+        fun interceptNextVaultRead(block: () -> Unit) {
+            storage.onNextRead = block
+        }
+
+        suspend fun hasStagedVault(): Boolean = repository.hasStagedVault()
+
         fun pgpBundle(): ByteArray = DirectoryBundler.bundle(File(root, "pgp/$user"))
 
         fun keystoreBundle(): ByteArray = DirectoryBundler.bundle(File(root, "keystore/$user"))
@@ -317,6 +629,26 @@ class SyncSessionLeaseTest {
 
         private suspend fun sessionKey(): VaultSessionKey =
             sessionScope().get<VaultSession>(named(VAULT_SESSION_HANDLE)).require()
+    }
+
+    /**
+     * A vault store that runs one hook inside `read`. `processUploadedFile` reads the live vault
+     * between publishing a push into the staging slot and recording what it staged, which is how a
+     * second peer's arrival is made to land inside that window deterministically.
+     */
+    private class InterceptingStorage(
+        private val delegate: PasswordDatabaseStorage,
+    ) : PasswordDatabaseStorage by delegate {
+        @Volatile
+        var onNextRead: (() -> Unit)? = null
+
+        override fun read(username: String): ByteArray {
+            onNextRead?.let {
+                onNextRead = null
+                it()
+            }
+            return delegate.read(username)
+        }
     }
 
     private fun awaitPortFree(port: Int, timeoutMs: Long = 5_000): Boolean {
@@ -407,7 +739,25 @@ class SyncSessionLeaseTest {
         /** A device neither peer has ever seen, so no inbound call can carry its pin. */
         const val STRANGER_FINGERPRINT = "AA:BB:CC:DD"
 
+        /** Enough to separate two writes to one file on any filesystem this runs on. */
+        const val MTIME_STEP_MS = 5_000L
+
         fun vaultOf(user: String): ByteArray = """{"$user":"vault"}""".encodeToByteArray()
+
+        fun entriesJson(entries: List<PasswordEntry>): ByteArray =
+            Json.encodeToString(entries).encodeToByteArray()
+
+        /** [id] is the display ordinal, deliberately variable: it describes a list, not an entry. */
+        fun entry(name: String, id: String, dateCreated: Long = 1_000L) = PasswordEntry(
+            id = id,
+            entryName = name,
+            username = "u",
+            password = "p-$name",
+            website = "w",
+            notes = "n",
+            dateCreated = dateCreated,
+            uuid = "uuid-$name",
+        )
 
         fun rsaFor(scopeId: String): KeyPair = if (scopeId.endsWith(ALICE)) aliceRsa else bobRsa
 

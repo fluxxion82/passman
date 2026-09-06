@@ -13,9 +13,12 @@ import ai.passman.domain.settings.model.ReconcileAction
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.repository.UserPreferences
 import kotlin.time.Clock
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.encodeToString
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * The vault half of the receive side: opening a vault-shaped blob of any generation, and reconciling
@@ -229,6 +232,62 @@ internal class VaultReconciler(
         if (!passwordDatabaseStorage.exists(user.userName)) return false
         return File(tmpDir).listFiles()
             ?.any { it.isFile && VaultStaging.isStagedVault(it.name, user.userName) } == true
+    }
+
+    /**
+     * Drop the staged vault [record] describes, when the live vault already carries all of it.
+     * Authority is [record]'s attribution; content is the second guard and could never be the first.
+     */
+    suspend fun dropStagedVaultIfRedundant(record: StagedPush): Boolean {
+        val user = userPreferences.getUser() as? AppUser.LoggedIn ?: return false
+        if (!passwordDatabaseStorage.exists(user.userName)) return false
+        val staged = File(tmpDir, VaultStaging.INBOUND_VAULT)
+        if (!staged.isFile) return false
+        val claimed = File(tmpDir, "${VaultStaging.CHECKING_PREFIX}${Uuid.random()}")
+        val moved = runCatching {
+            Files.move(staged.toPath(), claimed.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        }.onFailure {
+            if (it is CancellationException) throw it
+            KLogger.d { "staged vault check: nothing to claim" }
+        }.isSuccess
+        if (!moved) return false
+
+        val redundant = runCatching {
+            claimed.length() == record.length && claimed.lastModified() == record.mtime &&
+                subsumedByLiveVault(claimed, user.userName)
+        }.onFailure {
+            if (it is CancellationException) throw it
+            KLogger.e(it) { "staged vault check failed; leaving the staged copy for the user" }
+        }.getOrDefault(false)
+
+        if (!redundant) {
+            restoreClaimed(claimed)
+            return false
+        }
+        return claimed.delete()
+    }
+
+    /** Would the Merge site's own [mergeEntry] change anything? `id` is a display ordinal, excluded. */
+    private suspend fun subsumedByLiveVault(claimed: File, userName: String): Boolean {
+        val staged = entriesOf(claimed.readBytes())
+        if (staged.isEmpty()) return true
+        val live = entriesOf(passwordDatabaseStorage.read(userName)).associateBy { it.uuid }
+        return staged.all { entry ->
+            val local = live[entry.uuid] ?: return@all false
+            mergeEntry(local, entry).copy(id = local.id) == local
+        }
+    }
+
+    private suspend fun entriesOf(sealed: ByteArray): List<PasswordEntry> =
+        entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(openVault(sealed).decodeToString()))
+
+    private fun restoreClaimed(claimed: File) {
+        runCatching {
+            Files.move(claimed.toPath(), File(claimed.parentFile, VaultStaging.INBOUND_VAULT).toPath())
+        }.onFailure {
+            if (it is CancellationException) throw it
+            KLogger.w { "staged vault check: the slot was taken; the copy stays as ${claimed.name}" }
+        }
     }
 
     /**

@@ -46,20 +46,40 @@ internal object VaultStaging {
      */
     const val INCOMING_PREFIX = "inbound-vault.incoming."
 
+    /** A staged vault claimed by the post-sync redundancy check; unique per check, claimed by rename. */
+    const val CHECKING_PREFIX = "inbound-vault.checking."
+
     /** True for a partial upload's temp file — never reconcilable, but the user's Delete clears it. */
     fun isIncoming(fileName: String): Boolean = fileName.startsWith(INCOMING_PREFIX)
 
     /**
      * True for a file the reconcile action should consider.
      *
-     * Three names, for three reasons. [INBOUND_VAULT] is what the receive handler writes.
+     * Four names, for four reasons. [INBOUND_VAULT] is what the receive handler writes.
      * [RECONCILING_VAULT] is a capture that never finished — the process died mid-merge — and it is
      * still the peer's vault, so a later pass must be able to pick it up rather than leave it
-     * stranded. The receiver-hash name is what builds before this fix wrote, which is reconcilable
-     * only when the two devices' usernames happened to match.
+     * stranded; a [CHECKING_PREFIX] name is the same thing for the redundancy check. The
+     * receiver-hash name is what builds before this fix wrote, which is reconcilable only when the
+     * two devices' usernames happened to match.
      */
     fun isStagedVault(fileName: String, userName: String): Boolean =
         fileName == INBOUND_VAULT ||
             fileName == RECONCILING_VAULT ||
+            fileName.startsWith(CHECKING_PREFIX) ||
             fileName == userName.hashCode().toString()
 }
+
+/**
+ * The size and timestamp of one push, taken from the incoming temp file *before* the rename that
+ * publishes it — never off [VaultStaging.INBOUND_VAULT], which any peer's next push may already
+ * have replaced by the time the pushing handler gets round to recording it.
+ */
+internal data class StagedBytes(val length: Long, val mtime: Long)
+
+/** What one peer's push left in the staging slot, and which sessions it could have been for. */
+internal data class StagedPush(
+    val sender: String,
+    val epochIds: Set<Long>,
+    val length: Long,
+    val mtime: Long,
+)

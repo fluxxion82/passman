@@ -634,6 +634,11 @@ class SyncSessionTest {
         assertTrue(job.isCompleted, "a completed handshake must release the hold early")
         assertEquals(10_000L, testScheduler.currentTime, "released well before the 60s deadline")
         assertEquals(1, transfer.leasesReleased)
+        assertEquals(
+            1,
+            transfer.stagedVaultDrops,
+            "#125: a completed handshake is what authorises dropping this peer's staged vault",
+        )
         assertEquals(1, push.calls, "phase B must not re-drive the transfer")
         assertEquals(1, pull.calls, "phase B must not re-drive the transfer")
         assertEquals(
@@ -679,6 +684,11 @@ class SyncSessionTest {
         assertTrue(job.isCompleted)
         assertEquals(60_000L, testScheduler.currentTime, "the hold ends exactly at the deadline")
         assertEquals(1, transfer.leasesReleased)
+        assertEquals(
+            0,
+            transfer.stagedVaultDrops,
+            "#125: a hold that timed out proves nothing about who staged what - never drop on it",
+        )
         assertEquals(1, push.calls, "a timed-out hold must not re-drive the transfer")
         assertEquals(1, pull.calls, "a timed-out hold must not re-drive the transfer")
         assertEquals(
@@ -1280,6 +1290,9 @@ private class FakeTransferRepository(
 
     val peersNamed: List<String?> get() = leases.map { it.peer }
 
+    /** Redundancy-drop calls across every lease this fake has handed out. */
+    val stagedVaultDrops: Int get() = leases.sumOf { it.drops }
+
     override suspend fun startTransferServer(artifact: String, peerFingerprint: String?): SyncSessionLease {
         leasesTaken++
         startFailure?.let { throw it }
@@ -1296,8 +1309,14 @@ private class FakeTransferRepository(
         val handshake = MutableStateFlow(false)
         var released = false
             private set
+        var drops = 0
+            private set
 
         override val peerHandshakeComplete: StateFlow<Boolean> get() = handshake
+
+        override suspend fun dropRedundantStagedVault() {
+            drops++
+        }
 
         // Counts every call, not every first call: a double release must show up, not be absorbed.
         override suspend fun release() {

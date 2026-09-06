@@ -526,6 +526,7 @@ private class RecordingTestTransferRepository : TransferRepository {
         leases += handshake
         return object : SyncSessionLease {
             override val peerHandshakeComplete: StateFlow<Boolean> get() = handshake
+            override suspend fun dropRedundantStagedVault() = Unit
             override suspend fun release() = Unit
         }
     }

@@ -115,6 +115,9 @@ class FileTransferRepository internal constructor(
     private val epochs = LinkedHashMap<Long, HandshakeEpoch>()
     private var nextEpochId = 0L
 
+    // The last push that raised a conflict, i.e. that left a file in the single staging slot.
+    private var stagedPush: StagedPush? = null
+
     private val handshakeLock = Any()
 
     // Engines a failed stop may have left listening; a later start closes them.
@@ -164,6 +167,32 @@ class FileTransferRepository internal constructor(
             epochs.values.filter { it.matches(artifact, pin) && it.credit(pin, isPush) }
         }
         completed.forEach { it.complete.value = true }
+    }
+
+    // [pushed] is stat'd at the source, never off the shared slot: see processUploadedFile.
+    private fun recordStagedPush(senderPin: String?, pushed: StagedBytes) = synchronized(handshakeLock) {
+        val pin = senderPin?.takeIf { it.isNotBlank() }
+        stagedPush = pin?.let {
+            StagedPush(
+                sender = it,
+                epochIds = epochs.filterValues { epoch -> epoch.matches(SyncOps.PASSWORDS, it) }.keys.toSet(),
+                length = pushed.length,
+                mtime = pushed.mtime,
+            )
+        }
+    }
+
+    private suspend fun dropRedundantStagedVault(id: Long) {
+        val record = synchronized(handshakeLock) {
+            val epoch = epochs[id] ?: return@synchronized null
+            if (!epoch.attributed(SyncOps.PASSWORDS)) return@synchronized null
+            stagedPush?.takeIf { it.sender == epoch.pin && id in it.epochIds }
+        } ?: return
+        withContext(coroutinesContextFacade.io) {
+            if (vaultReconciler.dropStagedVaultIfRedundant(record)) {
+                synchronized(handshakeLock) { if (stagedPush == record) stagedPush = null }
+            }
+        }
     }
 
     override suspend fun getIpAddress(): String = ipAddressProvider.getLocalIpAddress()
@@ -418,14 +447,22 @@ class FileTransferRepository internal constructor(
             // payload whose sender was already told 200. A rename cannot be seen half-done.
             val tmpFile = File(tmpDir, VaultStaging.INBOUND_VAULT)
             val incoming = File(tmpDir, "${VaultStaging.INCOMING_PREFIX}${Uuid.random()}")
-            try {
+            val pushed = try {
                 incoming.writeBytes(vaultCipher.encryptVault(plaintext, sessionKey()))
+                // Stat what THIS sender pushed, before the publish rather than after it. The
+                // rename keeps the inode, so these still describe the bytes that land in the
+                // slot — while everything between the move and recordStagedPush below suspends,
+                // and a second peer's push renaming into the shared slot during that window
+                // used to be filed under this sender's attribution. That is what then
+                // authorised deleting it once this sender's handshake completed.
+                val stat = StagedBytes(incoming.length(), incoming.lastModified())
                 Files.move(
                     incoming.toPath(),
                     tmpFile.toPath(),
                     StandardCopyOption.REPLACE_EXISTING,
                     StandardCopyOption.ATOMIC_MOVE,
                 )
+                stat
             } finally {
                 incoming.delete()
             }
@@ -445,9 +482,12 @@ class FileTransferRepository internal constructor(
             val conflict = passwordDatabaseStorage.exists(user.userName) &&
                 passwordDatabaseStorage.read(user.userName).isNotEmpty()
 
-            if (!conflict) {
+            if (conflict) {
+                recordStagedPush(senderPin, pushed)
+            } else {
                 passwordDatabaseStorage.write(user.userName, tmpFile.readBytes())
                 tmpFile.delete()
+                recordStagedPush(senderPin = null, pushed = pushed)
                 KLogger.d { "processUploadedFile, auto-imported into the vault for ${user.userName}" }
             }
 
@@ -601,6 +641,7 @@ class FileTransferRepository internal constructor(
 
     private inner class Lease(val id: Long, epoch: HandshakeEpoch) : SyncSessionLease {
         override val peerHandshakeComplete: StateFlow<Boolean> = epoch.complete
+        override suspend fun dropRedundantStagedVault() = dropRedundantStagedVault(id)
         override suspend fun release() = releaseLease(id)
     }
 
@@ -617,8 +658,14 @@ private class HandshakeEpoch(private val artifact: String, private val peerPin: 
     private val pulledBy = mutableSetOf<String>()
     val complete = MutableStateFlow(false)
 
+    val pin: String? get() = peerPin
+
     fun matches(artifact: String, senderPin: String): Boolean =
         this.artifact == artifact && peerPin != null && peerPin == senderPin
+
+    /** This peer pushed to us AND pulled from us for [artifact], during this lease. */
+    fun attributed(artifact: String): Boolean =
+        this.artifact == artifact && peerPin != null && peerPin in pushedBy && peerPin in pulledBy
 
     fun credit(senderPin: String, isPush: Boolean): Boolean {
         if (isPush) pushedBy += senderPin else pulledBy += senderPin

@@ -617,9 +617,11 @@ internal fun runSyncSession(
         val remainingMs = deadlineMs - clock.now().toEpochMilliseconds()
         val held = lease
         if (remainingMs > 0 && held != null) {
-            withTimeoutOrNull(remainingMs) {
+            val handshaked = withTimeoutOrNull(remainingMs) {
                 held.peerHandshakeComplete.first { it }
             }
+            // Never on a timeout: completing IS the attribution the drop rests on.
+            if (handshaked == true) withContext(NonCancellable) { held.dropRedundantStagedVault() }
         }
     } finally {
         lease?.release()

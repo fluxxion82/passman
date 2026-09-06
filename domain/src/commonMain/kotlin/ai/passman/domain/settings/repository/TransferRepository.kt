@@ -9,6 +9,12 @@ import kotlinx.coroutines.flow.StateFlow
 interface SyncSessionLease {
     val peerHandshakeComplete: StateFlow<Boolean>
 
+    /**
+     * Drop the inbound vault this lease's own peer staged, if the sync that just completed already
+     * carries every row in it. Passwords leases only; anything else is a no-op.
+     */
+    suspend fun dropRedundantStagedVault()
+
     /** Idempotent, and safe to call from an already-cancelled coroutine. */
     suspend fun release()
 }

@@ -245,6 +245,8 @@ private class CountingLease : SyncSessionLease {
 
     override val peerHandshakeComplete: StateFlow<Boolean> = MutableStateFlow(false)
 
+    override suspend fun dropRedundantStagedVault() = Unit
+
     override suspend fun release() {
         releases++
     }
