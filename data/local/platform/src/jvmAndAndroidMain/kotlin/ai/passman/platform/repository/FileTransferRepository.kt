@@ -112,13 +112,12 @@ class FileTransferRepository internal constructor(
     private var embeddedServer: DataServerHandle? = null
     private var pairingServer: EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration>? = null
 
-    // One entry per live lease. This IS the lease count.
     private val epochs = LinkedHashMap<Long, HandshakeEpoch>()
     private var nextEpochId = 0L
 
     private val handshakeLock = Any()
 
-    // Engines a failed stop may have left listening, kept so a later start can close them.
+    // Engines a failed stop may have left listening; a later start closes them.
     private val orphanedServers = mutableListOf<DataServerHandle>()
 
     // Start and stop serialise under this lock, mirroring pairingServerLock below: a start
@@ -229,7 +228,9 @@ class FileTransferRepository internal constructor(
 
     private fun mintEpoch(artifact: String, peerFingerprint: String?): Lease = synchronized(handshakeLock) {
         val id = nextEpochId++
-        val epoch = HandshakeEpoch(artifact, peerFingerprint?.let(TlsIdentity::fingerprintToPin))
+        // Blank is not a pin: normalised to "names no peer" so nothing can credit it by accident.
+        val pin = peerFingerprint?.takeIf { it.isNotBlank() }?.let(TlsIdentity::fingerprintToPin)
+        val epoch = HandshakeEpoch(artifact, pin)
         epochs[id] = epoch
         Lease(id, epoch)
     }

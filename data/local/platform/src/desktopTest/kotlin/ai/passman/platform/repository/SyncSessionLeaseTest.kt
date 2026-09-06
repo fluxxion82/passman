@@ -151,6 +151,21 @@ class SyncSessionLeaseTest {
         assertTrue(onBob.peerHandshakeComplete.value)
     }
 
+    // A lease naming no peer is credited by nothing: an early release is the one failure that
+    // stops a live server, and only SyncOps.RECEIVE - which no route matches - takes one.
+    @Test
+    fun aLeaseWithNoNamedPeerIsNeverCompleted() = runBlocking {
+        val unnamed = bob.lease(SyncOps.PASSWORDS, peerFingerprint = "")
+
+        assertIs<Outcome.Success<Unit>>(alice.push(SyncArtifact.Passwords, VAULT_A, bob))
+        assertIs<Outcome.Success<ByteArray>>(alice.pull(SyncArtifact.Passwords, bob))
+
+        assertFalse(
+            unnamed.peerHandshakeComplete.value,
+            "a paired sender must not complete a lease that named nobody",
+        )
+    }
+
     // Alice is the only peer either device has, so this lease names a pin no traffic can carry.
     @Test
     fun trafficFromAnotherPeerDoesNotCompleteThisLease() = runBlocking {
