@@ -10,6 +10,7 @@ import ai.passman.domain.connectivity.model.PairingSecurity
 import ai.passman.domain.connectivity.model.SyncOps
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.settings.exception.TransferFailure
+import com.k2k.test.client.PeerBusyException
 import com.k2k.test.tls.K2kClientTls
 import java.net.ConnectException
 import java.net.NoRouteToHostException
@@ -255,6 +256,10 @@ class ArtifactSyncClient(
             // peer that is mid-processing the last one. Revisit with evidence, not by guessing.
             is ConnectException, is SocketTimeoutException, is NoRouteToHostException ->
                 Outcome.Error("peer unreachable: ${it.message}", TransferFailure.PeerUnreachable(device.lastHost))
+            // "Busy, nothing written, ask again" is the same instruction as PeerUnreachable, and
+            // that is the only failure runSyncSession retries. The message still says which it was.
+            is PeerBusyException ->
+                Outcome.Error("peer busy: ${it.message}", TransferFailure.PeerUnreachable(device.lastHost))
             else ->
                 Outcome.Error("${artifact.pushFailurePrefix}: ${it.message}", TransferFailure.GeneralTransferFailure)
         }
@@ -331,6 +336,8 @@ class ArtifactSyncClient(
             // retried pull retry, and anything else here is what keeps a retried pull terminal.
             is ConnectException, is SocketTimeoutException, is NoRouteToHostException ->
                 Outcome.Error("peer unreachable: ${it.message}", TransferFailure.PeerUnreachable(device.lastHost))
+            is PeerBusyException ->
+                Outcome.Error("peer busy: ${it.message}", TransferFailure.PeerUnreachable(device.lastHost))
             else ->
                 Outcome.Error("${artifact.pullFailurePrefix}: ${it.message}", TransferFailure.GeneralTransferFailure)
         }

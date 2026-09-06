@@ -3,6 +3,7 @@ package ai.passman.platform.transfer
 import ai.passman.crypto.CryptoKey
 import ai.passman.crypto.EnvelopeCodec
 import ai.passman.crypto.HybridKem
+import ai.passman.crypto.io.ArtifactDirectoryLock
 import ai.passman.crypto.JvmCryptoService
 import ai.passman.crypto.MlDsa
 import ai.passman.crypto.vault.PasswordVaultCipher
@@ -50,6 +51,7 @@ import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.persistences.InMemoryUserEventsPersistence
 import ai.passman.domain.user.repository.UserPreferences
+import com.k2k.test.server.HandlerBusyException
 import com.k2k.test.server.startServer
 import com.k2k.test.tls.K2kServerTls
 import com.russhwolf.settings.MapSettings
@@ -61,6 +63,9 @@ import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlin.coroutines.CoroutineContext
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -77,6 +82,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -476,6 +482,51 @@ class SignedHybridSyncPolicyTest {
         )
         val v4 = EnvelopeCodec.encryptHybrid("bundle".encodeToByteArray(), localHybridPublicKey(), peerMlDsa)
         assertFailsWith<IllegalStateException> { staleRepo.processKeystoreUploaded(v4, "keystore", SENDER_PIN) }
+    }
+
+    /**
+     * #126: a foreground key write holds the artifact directory, and the peer's push and pull both
+     * arrive while it does. Both used to surface as a 500 — "the sync failed", terminal — when the
+     * only true statement is that somebody else is writing and nothing has happened yet.
+     *
+     * Both directions in one lock hold, concurrently, because each waits out the real ~10s budget:
+     * the handlers take the default, and a shortened one would exercise a different path.
+     */
+    @Test
+    fun aBusyArtifactDirectoryRefusesBothDirectionsAsRetryable() = runBlocking<Unit> {
+        val repo = repository(FakeTrustedDevices(legacySenderDevice()))
+        val pgpDir = File(root, "pgp/$USER").apply { mkdirs() }
+        pgpDir.resolve("ring.asc").writeText("local ring")
+        val inbound = EnvelopeCodec.encryptHybrid(DirectoryBundler.bundle(pgpDir), localHybridPublicKey())
+        val before = pgpDir.listFiles()!!.map { it.name }.sorted()
+
+        val holderHasIt = CountDownLatch(1)
+        val holderMayRelease = CountDownLatch(1)
+        val holder = thread {
+            ArtifactDirectoryLock.withLock(pgpDir) {
+                holderHasIt.countDown()
+                holderMayRelease.await(2, TimeUnit.MINUTES)
+            }
+        }
+        assertTrue(holderHasIt.await(30, TimeUnit.SECONDS), "the holder must take the lock first")
+
+        try {
+            val push = async(Dispatchers.IO) {
+                assertFailsWith<HandlerBusyException> { repo.processPgpKeysUploaded(inbound, "pgp", SENDER_PIN) }
+            }
+            val pull = async(Dispatchers.IO) {
+                assertFailsWith<HandlerBusyException> {
+                    repo.providePgpSyncPull(serializedHybrid(peerHybrid), SENDER_PIN)
+                }
+            }
+            push.await()
+            pull.await()
+        } finally {
+            holderMayRelease.countDown()
+            holder.join(TimeUnit.SECONDS.toMillis(60))
+        }
+
+        assertEquals(before, pgpDir.listFiles()!!.map { it.name }.sorted(), "a refusal writes nothing")
     }
 
     // ------------------------------------------------------------------ receive side: sync pulls

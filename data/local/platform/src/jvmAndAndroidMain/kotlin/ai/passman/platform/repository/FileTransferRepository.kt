@@ -1,6 +1,7 @@
 package ai.passman.platform.repository
 
 import ai.passman.crypto.CryptoKey
+import ai.passman.crypto.io.ArtifactDirectoryBusyException
 import ai.passman.crypto.vault.VaultCipher
 import ai.passman.crypto.vault.VaultSession
 import ai.passman.crypto.vault.VaultSessionKey
@@ -40,6 +41,7 @@ import ai.passman.domain.settings.repository.SyncSessionLease
 import ai.passman.domain.settings.repository.TransferRepository
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.repository.UserPreferences
+import com.k2k.test.server.HandlerBusyException
 import com.k2k.test.server.startServer
 import com.k2k.test.server.PairingBundleExchange
 import com.k2k.test.tls.K2kServerTls
@@ -193,6 +195,14 @@ class FileTransferRepository internal constructor(
                 synchronized(handshakeLock) { if (stagedPush == record) stagedPush = null }
             }
         }
+    }
+
+    /** "Busy, ask again" for the one throw that happens before [block] runs; every other stays a 500. */
+    private inline fun <T> refuseIfBusy(what: String, block: () -> T): T = try {
+        block()
+    } catch (busy: ArtifactDirectoryBusyException) {
+        KLogger.i { "$what: the artifact directory is busy; telling the peer to retry" }
+        throw HandlerBusyException(busy.message ?: what)
     }
 
     override suspend fun getIpAddress(): String = ipAddressProvider.getLocalIpAddress()
@@ -427,140 +437,150 @@ class FileTransferRepository internal constructor(
     }
 
     internal suspend fun processUploadedFile(fileBytes: ByteArray, fileName: String, senderPin: String?) {
-        kotlin.runCatching {
-            KLogger.d { "processUploadedFile, $fileName, size: ${fileBytes.size}" }
-            // Resolve WHO sent this before any decrypt or staging, then decrypt under that device's
-            // pairing policy. What is accepted on the wire (legacy v2/v3 vs. strict signed v4) is a
-            // property of the sender's pairing, not of the payload's own claims. The decrypted
-            // payload is then sealed to the *local* at-rest format — suite 5, under this device's
-            // session key. The staged copy under the logical name is what executeReconcileAction
-            // consumes on conflict, and on the no-conflict path below it is copied straight in as
-            // the vault, so it has to be in exactly the format a vault read expects.
-            val plaintext = inboundSyncPolicy.decryptInbound(inboundSyncPolicy.trustedSender(senderPin), fileBytes)
-            // Staged under a name this device chose, not the one the upload carried: the sender
-            // builds `fileName` from its OWN username hash, and the reconcile action looks for this
-            // device's. See VaultStaging.
-            //
-            // Written to a unique temp and renamed into place, never written in place. The reconcile
-            // captures the staged name by renaming it away, and a rename that lands inside a direct
-            // write follows the inode: the reconcile would read a truncated vault and delete a
-            // payload whose sender was already told 200. A rename cannot be seen half-done.
-            val tmpFile = File(tmpDir, VaultStaging.INBOUND_VAULT)
-            val incoming = File(tmpDir, "${VaultStaging.INCOMING_PREFIX}${Uuid.random()}")
-            val pushed = try {
-                incoming.writeBytes(vaultCipher.encryptVault(plaintext, sessionKey()))
-                // Stat what THIS sender pushed, before the publish rather than after it. The
-                // rename keeps the inode, so these still describe the bytes that land in the
-                // slot — while everything between the move and recordStagedPush below suspends,
-                // and a second peer's push renaming into the shared slot during that window
-                // used to be filed under this sender's attribution. That is what then
-                // authorised deleting it once this sender's handshake completed.
-                val stat = StagedBytes(incoming.length(), incoming.lastModified())
-                Files.move(
-                    incoming.toPath(),
-                    tmpFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
-                stat
-            } finally {
-                incoming.delete()
-            }
-            val user = userPreferences.getUser() as AppUser.LoggedIn
+        withContext(coroutinesContextFacade.io) {
+            kotlin.runCatching {
+                KLogger.d { "processUploadedFile, $fileName, size: ${fileBytes.size}" }
+                // Resolve WHO sent this before any decrypt or staging, then decrypt under that device's
+                // pairing policy. What is accepted on the wire (legacy v2/v3 vs. strict signed v4) is a
+                // property of the sender's pairing, not of the payload's own claims. The decrypted
+                // payload is then sealed to the *local* at-rest format — suite 5, under this device's
+                // session key. The staged copy under the logical name is what executeReconcileAction
+                // consumes on conflict, and on the no-conflict path below it is copied straight in as
+                // the vault, so it has to be in exactly the format a vault read expects.
+                val plaintext = inboundSyncPolicy.decryptInbound(inboundSyncPolicy.trustedSender(senderPin), fileBytes)
+                // Staged under a name this device chose, not the one the upload carried: the sender
+                // builds `fileName` from its OWN username hash, and the reconcile action looks for this
+                // device's. See VaultStaging.
+                //
+                // Written to a unique temp and renamed into place, never written in place. The reconcile
+                // captures the staged name by renaming it away, and a rename that lands inside a direct
+                // write follows the inode: the reconcile would read a truncated vault and delete a
+                // payload whose sender was already told 200. A rename cannot be seen half-done.
+                val tmpFile = File(tmpDir, VaultStaging.INBOUND_VAULT)
+                val incoming = File(tmpDir, "${VaultStaging.INCOMING_PREFIX}${Uuid.random()}")
+                val pushed = try {
+                    incoming.writeBytes(vaultCipher.encryptVault(plaintext, sessionKey()))
+                    // Stat what THIS sender pushed, before the publish rather than after it. The
+                    // rename keeps the inode, so these still describe the bytes that land in the
+                    // slot — while everything between the move and recordStagedPush below suspends,
+                    // and a second peer's push renaming into the shared slot during that window
+                    // used to be filed under this sender's attribution. That is what then
+                    // authorised deleting it once this sender's handshake completed.
+                    val stat = StagedBytes(incoming.length(), incoming.lastModified())
+                    Files.move(
+                        incoming.toPath(),
+                        tmpFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                    stat
+                } finally {
+                    incoming.delete()
+                }
+                val user = userPreferences.getUser() as AppUser.LoggedIn
 
-            // Inline, NOT launched. k2k answers the peer 200 the moment this function returns
-            // normally and 500 if it throws, so anything the peer is being told succeeded has to
-            // have happened by then. With the write inside a launched coroutine the peer was told
-            // its vault had landed while the write was still pending — and if it then failed, the
-            // peer had already recorded a successful sync and would not send again.
-            //
-            // Through the storage interface, not a raw copy onto the vault path. The raw copy
-            // bypassed the write monitor, the cross-process lock, the atomic publish, the `.bak`
-            // generation and `SecureFiles.ownerOnly` — it was the one writer that falsified
-            // "every writer goes through this object", on the file whose loss is the worst
-            // outcome the product has.
-            val conflict = passwordDatabaseStorage.exists(user.userName) &&
-                passwordDatabaseStorage.read(user.userName).isNotEmpty()
+                // Inline, NOT launched. k2k answers the peer 200 the moment this function returns
+                // normally and 500 if it throws, so anything the peer is being told succeeded has to
+                // have happened by then. With the write inside a launched coroutine the peer was told
+                // its vault had landed while the write was still pending — and if it then failed, the
+                // peer had already recorded a successful sync and would not send again.
+                //
+                // Through the storage interface, not a raw copy onto the vault path. The raw copy
+                // bypassed the write monitor, the cross-process lock, the atomic publish, the `.bak`
+                // generation and `SecureFiles.ownerOnly` — it was the one writer that falsified
+                // "every writer goes through this object", on the file whose loss is the worst
+                // outcome the product has.
+                val conflict = passwordDatabaseStorage.exists(user.userName) &&
+                    passwordDatabaseStorage.read(user.userName).isNotEmpty()
 
-            if (conflict) {
-                recordStagedPush(senderPin, pushed)
-            } else {
-                passwordDatabaseStorage.write(user.userName, tmpFile.readBytes())
-                tmpFile.delete()
-                recordStagedPush(senderPin = null, pushed = pushed)
-                KLogger.d { "processUploadedFile, auto-imported into the vault for ${user.userName}" }
-            }
+                if (conflict) {
+                    recordStagedPush(senderPin, pushed)
+                } else {
+                    passwordDatabaseStorage.write(user.userName, tmpFile.readBytes())
+                    tmpFile.delete()
+                    recordStagedPush(senderPin = null, pushed = pushed)
+                    KLogger.d { "processUploadedFile, auto-imported into the vault for ${user.userName}" }
+                }
 
-            // Notifications stay launched, and deliberately so: these are MutableSharedFlows with a
-            // small buffer that SUSPEND on overflow, so emitting inline would let a slow collector
-            // on the UI hold the peer's HTTP response open. A dropped notification costs a screen
-            // refresh; a dropped write costs the vault.
-            KLogger.d { "processUploadedFile, transfer event conflict=$conflict" }
-            coroutineScopeFacade.transferScope.launch {
-                if (!conflict) passwordEventPersistence.update(PasswordEvent.Updated)
-                transferEventPersistence.update(TransferEvent.PassFileReceived(conflict = conflict))
-            }
-        }.onFailure {
-            if (it is CancellationException) throw it
-            KLogger.e(it) { "failed to process upload file" }
-        }.getOrThrow()
+                // Notifications stay launched, and deliberately so: these are MutableSharedFlows with a
+                // small buffer that SUSPEND on overflow, so emitting inline would let a slow collector
+                // on the UI hold the peer's HTTP response open. A dropped notification costs a screen
+                // refresh; a dropped write costs the vault.
+                KLogger.d { "processUploadedFile, transfer event conflict=$conflict" }
+                coroutineScopeFacade.transferScope.launch {
+                    if (!conflict) passwordEventPersistence.update(PasswordEvent.Updated)
+                    transferEventPersistence.update(TransferEvent.PassFileReceived(conflict = conflict))
+                }
+            }.onFailure {
+                if (it is CancellationException) throw it
+                KLogger.e(it) { "failed to process upload file" }
+            }.getOrThrow()
+        }
         recordInbound(SyncOps.PASSWORDS, senderPin, isPush = true)
     }
 
     internal suspend fun processPgpKeysUploaded(fileBytes: ByteArray, fileName: String, senderPin: String?) {
-        kotlin.runCatching {
-            KLogger.d { "processPgpKeysUploaded, $fileName, size: ${fileBytes.size}" }
-            val decryptedBundle = inboundSyncPolicy.decryptInbound(inboundSyncPolicy.trustedSender(senderPin), fileBytes)
-            val user = userPreferences.getUser() as AppUser.LoggedIn
-            val destDir = File("${platform.getLocalPath()}/pgp/${user.userName}")
-            DirectoryBundler.unbundle(decryptedBundle, destDir)
+        withContext(coroutinesContextFacade.io) {
+            kotlin.runCatching {
+                KLogger.d { "processPgpKeysUploaded, $fileName, size: ${fileBytes.size}" }
+                val decryptedBundle = inboundSyncPolicy.decryptInbound(inboundSyncPolicy.trustedSender(senderPin), fileBytes)
+                val user = userPreferences.getUser() as AppUser.LoggedIn
+                val destDir = File("${platform.getLocalPath()}/pgp/${user.userName}")
+                refuseIfBusy("pgp keys upload") { DirectoryBundler.unbundle(decryptedBundle, destDir) }
 
-            coroutineScopeFacade.transferScope.launch {
-                pgpEventPersistence.update(PgpEvent.KeyModified)
-                transferEventPersistence.update(TransferEvent.PgpKeysReceived)
-            }
-        }.onFailure {
-            if (it is CancellationException) throw it
-            KLogger.e(it) { "failed to process pgp keys upload" }
-        }.getOrThrow()
+                coroutineScopeFacade.transferScope.launch {
+                    pgpEventPersistence.update(PgpEvent.KeyModified)
+                    transferEventPersistence.update(TransferEvent.PgpKeysReceived)
+                }
+            }.onFailure {
+                if (it is CancellationException || it is HandlerBusyException) throw it
+                KLogger.e(it) { "failed to process pgp keys upload" }
+            }.getOrThrow()
+        }
         recordInbound(SyncOps.PGP, senderPin, isPush = true)
     }
 
     internal suspend fun processKeystoreUploaded(fileBytes: ByteArray, fileName: String, senderPin: String?) {
-        kotlin.runCatching {
-            KLogger.d { "processKeystoreUploaded, $fileName, size: ${fileBytes.size}" }
-            val decryptedBundle = inboundSyncPolicy.decryptInbound(inboundSyncPolicy.trustedSender(senderPin), fileBytes)
-            val user = userPreferences.getUser() as AppUser.LoggedIn
-            val destDir = File("${platform.getLocalPath()}/keystore/${user.userName}")
-            // Never let an inbound keystore push replace the device's primary login keystore.
-            val excluded = DirectoryBundler.syncExclusions(user.userName)
-            DirectoryBundler.unbundle(decryptedBundle, destDir, excludeBaseNames = excluded)
+        withContext(coroutinesContextFacade.io) {
+            kotlin.runCatching {
+                KLogger.d { "processKeystoreUploaded, $fileName, size: ${fileBytes.size}" }
+                val decryptedBundle = inboundSyncPolicy.decryptInbound(inboundSyncPolicy.trustedSender(senderPin), fileBytes)
+                val user = userPreferences.getUser() as AppUser.LoggedIn
+                val destDir = File("${platform.getLocalPath()}/keystore/${user.userName}")
+                // Never let an inbound keystore push replace the device's primary login keystore.
+                val excluded = DirectoryBundler.syncExclusions(user.userName)
+                refuseIfBusy("keystore upload") {
+                    DirectoryBundler.unbundle(decryptedBundle, destDir, excludeBaseNames = excluded)
+                }
 
-            coroutineScopeFacade.transferScope.launch {
-                keystoreEventPersistence.update(KeystoreEvent.Updated)
-                transferEventPersistence.update(TransferEvent.KeystoreReceived)
-            }
-        }.onFailure {
-            if (it is CancellationException) throw it
-            KLogger.e(it) { "failed to process keystore upload" }
-        }.getOrThrow()
+                coroutineScopeFacade.transferScope.launch {
+                    keystoreEventPersistence.update(KeystoreEvent.Updated)
+                    transferEventPersistence.update(TransferEvent.KeystoreReceived)
+                }
+            }.onFailure {
+                if (it is CancellationException || it is HandlerBusyException) throw it
+                KLogger.e(it) { "failed to process keystore upload" }
+            }.getOrThrow()
+        }
         recordInbound(SyncOps.KEYSTORE, senderPin, isPush = true)
     }
 
     internal suspend fun providePasswordSyncPull(clientPublicKeyBytes: ByteArray, callerPin: String?): ByteArray? {
-        val result = runCatching {
-            val caller = inboundSyncPolicy.trustedSender(callerPin)
-            val user = userPreferences.getUser() as AppUser.LoggedIn
-            if (!passwordDatabaseStorage.exists(user.userName)) return@runCatching null
-            val stored = passwordDatabaseStorage.read(user.userName)
-            if (stored.isEmpty()) return@runCatching null
+        val result = withContext(coroutinesContextFacade.io) {
+            runCatching {
+                val caller = inboundSyncPolicy.trustedSender(callerPin)
+                val user = userPreferences.getUser() as AppUser.LoggedIn
+                if (!passwordDatabaseStorage.exists(user.userName)) return@runCatching null
+                val stored = passwordDatabaseStorage.read(user.userName)
+                if (stored.isEmpty()) return@runCatching null
 
-            val decrypted = vaultReconciler.openVault(stored)
-            inboundSyncPolicy.sealSyncPullResponse(caller, decrypted, clientPublicKeyBytes)
-        }.onFailure {
-            if (it is CancellationException) throw it
-            KLogger.e(it) { "providePasswordSyncPull failed" }
-        }.getOrThrow()
+                val decrypted = vaultReconciler.openVault(stored)
+                inboundSyncPolicy.sealSyncPullResponse(caller, decrypted, clientPublicKeyBytes)
+            }.onFailure {
+                if (it is CancellationException) throw it
+                KLogger.e(it) { "providePasswordSyncPull failed" }
+            }.getOrThrow()
+        }
         // Record the completed handshake only after the response is built, so the resulting
         // server teardown (Phase B releasing) cannot race the response we still need to send.
         recordInbound(SyncOps.PASSWORDS, callerPin, isPush = false)
@@ -568,37 +588,43 @@ class FileTransferRepository internal constructor(
     }
 
     internal suspend fun providePgpSyncPull(clientPublicKeyBytes: ByteArray, callerPin: String?): ByteArray? {
-        val result = runCatching {
-            val caller = inboundSyncPolicy.trustedSender(callerPin)
-            val user = userPreferences.getUser() as AppUser.LoggedIn
-            val pgpDir = File("${platform.getLocalPath()}/pgp/${user.userName}")
-            if (!pgpDir.isDirectory || pgpDir.listFiles()?.isEmpty() != false) return@runCatching null
+        val result = withContext(coroutinesContextFacade.io) {
+            runCatching {
+                val caller = inboundSyncPolicy.trustedSender(callerPin)
+                val user = userPreferences.getUser() as AppUser.LoggedIn
+                val pgpDir = File("${platform.getLocalPath()}/pgp/${user.userName}")
+                if (!pgpDir.isDirectory || pgpDir.listFiles()?.isEmpty() != false) return@runCatching null
 
-            val bundle = DirectoryBundler.bundle(pgpDir)
-            inboundSyncPolicy.sealSyncPullResponse(caller, bundle, clientPublicKeyBytes)
-        }.onFailure {
-            if (it is CancellationException) throw it
-            KLogger.e(it) { "providePgpSyncPull failed" }
-        }.getOrThrow()
+                val bundle = refuseIfBusy("pgp sync pull") { DirectoryBundler.bundle(pgpDir) }
+                inboundSyncPolicy.sealSyncPullResponse(caller, bundle, clientPublicKeyBytes)
+            }.onFailure {
+                if (it is CancellationException || it is HandlerBusyException) throw it
+                KLogger.e(it) { "providePgpSyncPull failed" }
+            }.getOrThrow()
+        }
         recordInbound(SyncOps.PGP, callerPin, isPush = false)
         return result
     }
 
     internal suspend fun provideKeystoreSyncPull(clientPublicKeyBytes: ByteArray, callerPin: String?): ByteArray? {
-        val result = runCatching {
-            val caller = inboundSyncPolicy.trustedSender(callerPin)
-            val user = userPreferences.getUser() as AppUser.LoggedIn
-            val keystoreDir = File("${platform.getLocalPath()}/keystore/${user.userName}")
-            if (!keystoreDir.isDirectory || keystoreDir.listFiles()?.isEmpty() != false) return@runCatching null
+        val result = withContext(coroutinesContextFacade.io) {
+            runCatching {
+                val caller = inboundSyncPolicy.trustedSender(callerPin)
+                val user = userPreferences.getUser() as AppUser.LoggedIn
+                val keystoreDir = File("${platform.getLocalPath()}/keystore/${user.userName}")
+                if (!keystoreDir.isDirectory || keystoreDir.listFiles()?.isEmpty() != false) return@runCatching null
 
-            // Don't ship the user's primary login keystore to the peer.
-            val excluded = DirectoryBundler.syncExclusions(user.userName)
-            val bundle = DirectoryBundler.bundle(keystoreDir, excludeBaseNames = excluded)
-            inboundSyncPolicy.sealSyncPullResponse(caller, bundle, clientPublicKeyBytes)
-        }.onFailure {
-            if (it is CancellationException) throw it
-            KLogger.e(it) { "provideKeystoreSyncPull failed" }
-        }.getOrThrow()
+                // Don't ship the user's primary login keystore to the peer.
+                val excluded = DirectoryBundler.syncExclusions(user.userName)
+                val bundle = refuseIfBusy("keystore sync pull") {
+                    DirectoryBundler.bundle(keystoreDir, excludeBaseNames = excluded)
+                }
+                inboundSyncPolicy.sealSyncPullResponse(caller, bundle, clientPublicKeyBytes)
+            }.onFailure {
+                if (it is CancellationException || it is HandlerBusyException) throw it
+                KLogger.e(it) { "provideKeystoreSyncPull failed" }
+            }.getOrThrow()
+        }
         recordInbound(SyncOps.KEYSTORE, callerPin, isPush = false)
         return result
     }

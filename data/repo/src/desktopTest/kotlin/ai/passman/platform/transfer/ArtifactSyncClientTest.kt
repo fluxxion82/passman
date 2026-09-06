@@ -24,6 +24,7 @@ import ai.passman.domain.settings.exception.TransferFailure
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
+import com.k2k.test.client.PeerBusyException
 import com.k2k.test.tls.K2kClientTls
 import java.io.File
 import java.net.ConnectException
@@ -303,6 +304,18 @@ class ArtifactSyncClientTest {
         val noRoutePull = assertIs<Outcome.Error>(client(devices).pull(SyncArtifact.Passwords, HOST, PORT))
         assertEquals("peer unreachable: no route to host", noRoutePull.message)
         assertEquals(TransferFailure.PeerUnreachable(HOST), noRoutePull.cause)
+
+        // 429 + k2k's busy marker: nothing was written on the peer, so this is "ask again" and has
+        // to reach the one failure runSyncSession retries - while still saying which it was.
+        network.failWith = { PeerBusyException("k2k.uploadFile: peer busy, nothing written") }
+        val busyPush = assertIs<Outcome.Error>(client(devices).push(SyncArtifact.Passwords, PAYLOAD, FILE_NAME, HOST, PORT))
+        assertEquals(TransferFailure.PeerUnreachable(HOST), busyPush.cause)
+        assertEquals("peer busy: k2k.uploadFile: peer busy, nothing written", busyPush.message)
+
+        network.failWith = { PeerBusyException("k2k.requestSyncPull: peer busy, nothing written") }
+        val busyPull = assertIs<Outcome.Error>(client(devices).pull(SyncArtifact.Passwords, HOST, PORT))
+        assertEquals(TransferFailure.PeerUnreachable(HOST), busyPull.cause)
+        assertEquals("peer busy: k2k.requestSyncPull: peer busy, nothing written", busyPull.message)
 
         network.failWith = { IllegalStateException("boom") }
         val general = assertIs<Outcome.Error>(client(devices).push(SyncArtifact.Passwords, PAYLOAD, FILE_NAME, HOST, PORT))

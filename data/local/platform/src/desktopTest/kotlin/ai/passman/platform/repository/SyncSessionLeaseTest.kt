@@ -616,9 +616,13 @@ class SyncSessionLeaseTest {
 
         suspend fun hasStagedVault(): Boolean = repository.hasStagedVault()
 
-        fun pgpBundle(): ByteArray = DirectoryBundler.bundle(File(root, "pgp/$user"))
+        val pgpDir: File get() = File(root, "pgp/$user")
 
-        fun keystoreBundle(): ByteArray = DirectoryBundler.bundle(File(root, "keystore/$user"))
+        val keystoreDir: File get() = File(root, "keystore/$user")
+
+        fun pgpBundle(): ByteArray = DirectoryBundler.bundle(pgpDir)
+
+        fun keystoreBundle(): ByteArray = DirectoryBundler.bundle(keystoreDir)
 
         fun syncPullRoutes(): Set<String> = repository.syncPullHandlers().keys
 
