@@ -50,6 +50,12 @@ fun friendlyMessage(failure: Failure, fallback: String): String = when (failure)
         "'${failure.deviceName}' isn't on this network. Its saved addresses belong to a different " +
             "one - bring both devices onto the same Wi-Fi, then tap Sync on both. If you're on " +
             "guest or public Wi-Fi, it may block devices from reaching each other."
+    is TransferFailure.PeerRefusedHandshake ->
+        // Clock first: a device more than a minute behind the peer reads its certificate as
+        // not-yet-valid, which arrives here as a refusal indistinguishable from a stale pin.
+        "'${failure.deviceName}' answered but refused the secure connection " +
+            "(${failure.addressCount} address(es) tried). Check both devices' clocks are correct, " +
+            "then re-pair '${failure.deviceName}' from Settings > Trusted Devices."
     is TransferFailure.SyncCancelled ->
         "Sync cancelled."
     else -> fallback.ifBlank { "Sync failed." }

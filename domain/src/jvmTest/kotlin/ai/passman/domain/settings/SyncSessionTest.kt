@@ -108,7 +108,7 @@ class SyncSessionTest {
         assertEquals(
             listOf(
                 SyncSessionState.Idle,
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60),
                 SyncSessionState.Syncing(HOST),
                 SyncSessionState.Success(HOST),
             ),
@@ -142,9 +142,9 @@ class SyncSessionTest {
         assertEquals(
             listOf(
                 SyncSessionState.Idle,
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0),
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 3),
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 6),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 57),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 54),
                 SyncSessionState.Syncing(HOST),
                 SyncSessionState.Success(HOST),
             ),
@@ -168,7 +168,7 @@ class SyncSessionTest {
         assertEquals(
             listOf(
                 SyncSessionState.Idle,
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60),
                 SyncSessionState.Error(TransferFailure.PublicKeyFetchFailure, "no public key"),
             ),
             states,
@@ -192,7 +192,7 @@ class SyncSessionTest {
         assertEquals(
             listOf(
                 SyncSessionState.Idle,
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60),
                 SyncSessionState.Syncing(HOST),
                 SyncSessionState.Error(TransferFailure.GeneralTransferFailure, "pull blew up"),
             ),
@@ -237,7 +237,7 @@ class SyncSessionTest {
         assertEquals(
             listOf(
                 SyncSessionState.Idle,
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60),
                 SyncSessionState.Syncing(HOST),
                 SyncSessionState.Success(HOST),
             ),
@@ -273,7 +273,7 @@ class SyncSessionTest {
         assertEquals(
             listOf(
                 SyncSessionState.Idle,
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60),
                 SyncSessionState.Syncing(HOST),
                 SyncSessionState.Error(TransferFailure.PublicKeyFetchFailure, "no hybrid key"),
             ),
@@ -308,7 +308,7 @@ class SyncSessionTest {
         assertEquals(
             listOf(
                 SyncSessionState.Idle,
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60),
                 SyncSessionState.Syncing(HOST),
                 SyncSessionState.Error(TransferFailure.GeneralTransferFailure, "payload did not decrypt"),
             ),
@@ -347,7 +347,7 @@ class SyncSessionTest {
         assertEquals(
             listOf(
                 SyncSessionState.Idle,
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60),
                 SyncSessionState.Syncing(HOST),
                 SyncSessionState.Error(
                     TransferFailure.PeerSyncTimeout(HOST, reachedPeer = true),
@@ -378,9 +378,9 @@ class SyncSessionTest {
 
         val expected = buildList {
             add(SyncSessionState.Idle)
-            add(SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0))
-            for (second in 3..60 step 3) {
-                add(SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = second))
+            add(SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60))
+            for (remaining in 57 downTo 0 step 3) {
+                add(SyncSessionState.AwaitingPeer(HOST, remainingSeconds = remaining))
             }
             add(SyncSessionState.Error(TransferFailure.PeerSyncTimeout(HOST), "peer is down"))
         }
@@ -422,11 +422,11 @@ class SyncSessionTest {
         assertEquals(
             listOf(
                 SyncSessionState.Idle,
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0),
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 3),
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 6),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 57),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 54),
                 // The clamped delay lands exactly at the deadline, not past it.
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 60),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 0),
                 SyncSessionState.Error(TransferFailure.PeerSyncTimeout(HOST, reachedPeer = false), "peer is down"),
             ),
             states,
@@ -585,8 +585,8 @@ class SyncSessionTest {
         assertEquals(
             listOf(
                 SyncSessionState.Idle,
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0),
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 3),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 57),
             ),
             states,
         )
@@ -612,7 +612,7 @@ class SyncSessionTest {
         assertEquals(
             listOf(
                 SyncSessionState.Idle,
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60),
                 SyncSessionState.Syncing(HOST),
                 SyncSessionState.Success(HOST),
             ),
@@ -639,7 +639,7 @@ class SyncSessionTest {
         assertEquals(
             listOf(
                 SyncSessionState.Idle,
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60),
                 SyncSessionState.Syncing(HOST),
                 SyncSessionState.Success(HOST),
             ),
@@ -661,7 +661,7 @@ class SyncSessionTest {
         assertEquals(
             listOf(
                 SyncSessionState.Idle,
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60),
                 SyncSessionState.Syncing(HOST),
                 SyncSessionState.Success(HOST),
             ),
@@ -684,7 +684,7 @@ class SyncSessionTest {
         assertEquals(
             listOf(
                 SyncSessionState.Idle,
-                SyncSessionState.AwaitingPeer(HOST, elapsedSeconds = 0),
+                SyncSessionState.AwaitingPeer(HOST, remainingSeconds = 60),
                 SyncSessionState.Syncing(HOST),
                 SyncSessionState.Success(HOST),
             ),
@@ -1032,6 +1032,81 @@ class SyncSessionTest {
         assertEquals(0, probe.totalCalls, "resolution has nothing to offer a pairing it cannot dial")
         val error = assertIs<SyncSessionState.Error>(states.last())
         assertEquals("re-verify this pairing", error.message, "push's own reason survives")
+    }
+
+    /**
+     * #124: every stored address answered and refused. Nothing is left to probe and `refutedHosts`
+     * only grows, so the old loop slept out the whole budget and then advised "tap Sync on the
+     * other device" — advice that cannot help, since the peer answered. It is now terminal inside
+     * the first tick, and [TransferFailure.PeerRefusedHandshake] says what actually happened.
+     */
+    @Test
+    fun `every candidate refusing the handshake is terminal inside one tick`() = runTest {
+        val device = PAIRED_DEVICE.copy(knownHosts = listOf(SECOND_HOST))
+        val push = Script("push", Outcome.Success(Unit))
+        val probe = ScriptedProbe { ProbeResult.NotPeer }
+
+        val states = session(
+            transfer = FakeTransferRepository(),
+            trusted = FakeTrustedDevices(device),
+            push = push,
+            pull = Script("pull", Outcome.Success(Unit)),
+            device = device,
+            probe = probe,
+        ).toList()
+
+        val error = assertIs<SyncSessionState.Error>(states.last())
+        assertEquals(TransferFailure.PeerRefusedHandshake(device.name, addressCount = 2), error.failure)
+        assertEquals(
+            friendlyMessage(TransferFailure.PeerRefusedHandshake(device.name, 2), ""),
+            error.message,
+            "the persisted detail must be the refusal, never the 'tap Sync on the peer' sentence",
+        )
+        assertEquals(2, probe.totalCalls, "each address is probed once and never again")
+        assertEquals(0, push.calls, "a refused pin is an answer; nothing is dialled")
+        assertEquals(0L, testScheduler.currentTime, "terminal inside the first tick, not after 60s")
+    }
+
+    /**
+     * The other half of the same guard: "nothing answered yet" is not "everything refused". An
+     * address that is merely unreachable stays a candidate, so the session must keep waiting for it.
+     */
+    @Test
+    fun `an unreachable address is not reported as a refusal`() = runTest {
+        val device = PAIRED_DEVICE.copy(knownHosts = listOf(SECOND_HOST))
+        val probe = ScriptedProbe { host ->
+            if (host == HOST) ProbeResult.NotPeer else ProbeResult.Unreachable
+        }
+
+        val states = session(
+            transfer = FakeTransferRepository(),
+            trusted = FakeTrustedDevices(device),
+            push = Script("push", unreachable(), repeatLast = true),
+            pull = Script("pull", Outcome.Success(Unit)),
+            device = device,
+            probe = probe,
+        ).toList()
+
+        val error = assertIs<SyncSessionState.Error>(states.last())
+        assertIs<TransferFailure.PeerSyncTimeout>(error.failure)
+        assertEquals(60_000L, testScheduler.currentTime, "one live candidate is still worth the budget")
+    }
+
+    /** #128: the banner counts down the budget this session actually has, not a hardcoded 60. */
+    @Test
+    fun `an off-network session counts down its own shorter budget`() = runTest {
+        val states = session(
+            transfer = FakeTransferRepository(localAddresses = listOf(LOCAL_10)),
+            push = Script("push", unreachable(), repeatLast = true),
+            pull = Script("pull", Outcome.Success(Unit)),
+            probe = ScriptedProbe { ProbeResult.Unreachable },
+        ).toList()
+
+        assertEquals(
+            listOf(10, 7, 4, 1, 0),
+            states.filterIsInstance<SyncSessionState.AwaitingPeer>().map { it.remainingSeconds },
+            "a 10s budget must not render as 60s remaining",
+        )
     }
 
     /**

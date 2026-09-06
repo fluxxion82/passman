@@ -7,7 +7,7 @@ import ai.passman.domain.exception.Failure
  * UI can render banner countdowns, cancel buttons, and snackbars for terminal states.
  *
  * Sequence on a happy path:
- *   Idle -> AwaitingPeer(0) -> AwaitingPeer(3) -> ... -> Syncing -> Success
+ *   Idle -> AwaitingPeer(60) -> AwaitingPeer(57) -> ... -> Syncing -> Success
  *
  * Terminal states (Success, Error) are followed by flow completion; on completion the
  * use case stops the local receive server.
@@ -18,7 +18,8 @@ import ai.passman.domain.exception.Failure
  */
 sealed class SyncSessionState {
     data object Idle : SyncSessionState()
-    data class AwaitingPeer(val host: String, val elapsedSeconds: Int) : SyncSessionState()
+    /** [remainingSeconds] is what the banner counts down; the budget is not always 60s. */
+    data class AwaitingPeer(val host: String, val remainingSeconds: Int) : SyncSessionState()
     data class Syncing(val host: String) : SyncSessionState()
     data class Success(val host: String) : SyncSessionState()
     data class Error(val failure: Failure, val message: String) : SyncSessionState()

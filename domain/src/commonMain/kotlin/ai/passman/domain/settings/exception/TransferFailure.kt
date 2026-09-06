@@ -39,5 +39,7 @@ sealed class TransferFailure {
      * no longer holds, so naming one would point the user at a number that means nothing.
      */
     data class PeerNotOnNetwork(val deviceName: String): Failure.FeatureFailure()
+    /** All [addressCount] stored addresses answered and refused the pinned handshake. */
+    data class PeerRefusedHandshake(val deviceName: String, val addressCount: Int): Failure.FeatureFailure()
     data object SyncCancelled: Failure.FeatureFailure()
 }

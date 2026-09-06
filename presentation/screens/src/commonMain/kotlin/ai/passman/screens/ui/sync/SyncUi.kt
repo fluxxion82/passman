@@ -27,8 +27,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
-private const val SYNC_TIMEOUT_SECONDS = 60
-
 @Composable
 fun RowScope.SyncIconAction(
     syncState: SyncSessionState,
@@ -58,10 +56,9 @@ fun RowScope.SyncIconAction(
 fun SyncBanner(syncState: SyncSessionState, onCancel: () -> Unit) {
     when (syncState) {
         is SyncSessionState.AwaitingPeer -> {
-            val remaining = (SYNC_TIMEOUT_SECONDS - syncState.elapsedSeconds).coerceAtLeast(0)
             Banner(
                 primary = "Waiting for peer at ${syncState.host}…",
-                secondary = "Tap Sync on the other device. ${remaining}s remaining.",
+                secondary = "Tap Sync on the other device. ${syncState.remainingSeconds}s remaining.",
                 onCancel = onCancel,
             )
         }

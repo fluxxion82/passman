@@ -311,6 +311,10 @@ private const val RETRY_INTERVAL_MS = 3_000L
 private fun retryDelayMs(clock: Clock, deadlineMs: Long): Long =
     (deadlineMs - clock.now().toEpochMilliseconds()).coerceIn(0, RETRY_INTERVAL_MS)
 
+/** Whole seconds left of *this* session's budget, which is not always [SYNC_TIMEOUT_SECONDS]. */
+private fun remainingSeconds(clock: Clock, deadlineMs: Long): Int =
+    ((deadlineMs - clock.now().toEpochMilliseconds()) / 1_000L).toInt().coerceAtLeast(0)
+
 /**
  * Drives a single bilateral Sync Mode session as a Flow. The caller cancels by cancelling the
  * collecting coroutine; a `finally` inside the builder then releases this collection's lease
@@ -441,8 +445,6 @@ internal fun runSyncSession(
             )
             return@flow
         }
-        emit(SyncSessionState.AwaitingPeer(host, elapsedSeconds = 0))
-
         val startMs = clock.now().toEpochMilliseconds()
         // Shortened, never skipped, when every stored address belongs to a network this device is
         // not on. A probe failing does not mean the peer is unreachable - it usually means its owner
@@ -452,6 +454,7 @@ internal fun runSyncSession(
         // demonstrably cannot be there.
         val budgetMs = if (offNetwork) IMPLAUSIBLE_TIMEOUT_SECONDS * 1_000L else SYNC_TIMEOUT_SECONDS * 1_000L
         val deadlineMs = startMs + budgetMs
+        emit(SyncSessionState.AwaitingPeer(host, (budgetMs / 1_000L).toInt()))
         var lastError: Outcome.Error? = null
         var pushSucceeded = false
         var sessionSucceeded = false
@@ -460,7 +463,6 @@ internal fun runSyncSession(
         var resolved: String? = if (resolves) null else host
         // Addresses that answered and proved they are not this peer. An answer, not an absence.
         val refutedHosts = mutableSetOf<String>()
-        var probedAtLeastOnce = false
         var announcedResolved = false
 
         // One shared 60s budget covers both the push retries below and the pull retries that follow a
@@ -474,7 +476,6 @@ internal fun runSyncSession(
                     // session past the deadline it advertised.
                     val remaining = deadlineMs - clock.now().toEpochMilliseconds()
                     if (remaining <= 0) break
-                    probedAtLeastOnce = true
                     when (peerProbe.probe(paired, candidate, minOf(PROBE_TIMEOUT_MS, remaining))) {
                         // Both mean the pin matched, which is the only thing a probe can prove.
                         ProbeResult.PeerConfirmed, ProbeResult.PeerPresentNoKey -> {
@@ -494,11 +495,17 @@ internal fun runSyncSession(
                     }
                 }
                 if (refusedOutright) resolved = host
+                // On `candidates`, never on "nothing left to probe": a device with no stored
+                // address probes nothing and so refuses nothing.
+                if (resolved == null && candidates.isNotEmpty() && refutedHosts.containsAll(candidates)) {
+                    val refused = TransferFailure.PeerRefusedHandshake(paired.name, candidates.size)
+                    emit(SyncSessionState.Error(refused, friendlyMessage(refused, "")))
+                    return@flow
+                }
             }
             if (resolved == null) {
                 delay(retryDelayMs(clock, deadlineMs))
-                val elapsed = ((clock.now().toEpochMilliseconds() - startMs) / 1_000L).toInt()
-                emit(SyncSessionState.AwaitingPeer(host, elapsed))
+                emit(SyncSessionState.AwaitingPeer(host, remainingSeconds(clock, deadlineMs)))
                 continue
             }
             // The record the user chose, pointed at the address that actually answered. Identity
@@ -514,8 +521,7 @@ internal fun runSyncSession(
                 // would otherwise be filed against the stored address rather than the one tried. It
                 // is also the honest thing to show: the screen is about to talk to a different
                 // address than the one it has been naming.
-                val elapsed = ((clock.now().toEpochMilliseconds() - startMs) / 1_000L).toInt()
-                emit(SyncSessionState.AwaitingPeer(resolved, elapsed))
+                emit(SyncSessionState.AwaitingPeer(resolved, remainingSeconds(clock, deadlineMs)))
             }
             if (!pushSucceeded) {
                 when (val attempt = push(target)) {
@@ -528,8 +534,7 @@ internal fun runSyncSession(
                         lastError = attempt
                         if (attempt.cause is TransferFailure.PeerUnreachable) {
                             delay(retryDelayMs(clock, deadlineMs))
-                            val elapsed = ((clock.now().toEpochMilliseconds() - startMs) / 1_000L).toInt()
-                            emit(SyncSessionState.AwaitingPeer(resolved, elapsed))
+                            emit(SyncSessionState.AwaitingPeer(resolved, remainingSeconds(clock, deadlineMs)))
                             continue
                         } else {
                             // Non-retryable (FingerprintMismatch, PublicKeyFetchFailure, etc.)
