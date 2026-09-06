@@ -495,8 +495,7 @@ internal fun runSyncSession(
                     }
                 }
                 if (refusedOutright) resolved = host
-                // On `candidates`, never on "nothing left to probe": a device with no stored
-                // address probes nothing and so refuses nothing.
+                // On `candidates`: a device with no stored address probes nothing, so refuses nothing.
                 if (resolved == null && candidates.isNotEmpty() && refutedHosts.containsAll(candidates)) {
                     val refused = TransferFailure.PeerRefusedHandshake(paired.name, candidates.size)
                     emit(SyncSessionState.Error(refused, friendlyMessage(refused, "")))

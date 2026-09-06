@@ -37,8 +37,7 @@ class SyncTlsProvider(
     /** Where the pin snapshot is kept current. Defaulted so a client-only fixture need not wire one. */
     private val pinWatchScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) {
-    // Read on a JSSE I/O thread by every handshake, so it can only ever be an already-computed
-    // snapshot: the trusted-device store is suspending and lives on IO.
+    // Read on a JSSE I/O thread by every handshake, so it can only ever be a precomputed snapshot.
     @Volatile
     private var trustedPins: Set<String> = emptySet()
 
@@ -70,8 +69,7 @@ class SyncTlsProvider(
     private fun List<TrustedDevice>.pins(): Set<String> =
         map { TlsIdentity.fingerprintToPin(it.fingerprint) }.toSet()
 
-    // Invalidation belongs to the store, not to whoever called add/remove: a forgotten refresh
-    // after a remove is a revocation hole, which is the half of this that matters.
+    // Invalidation belongs to the store: a refresh forgotten after a remove is a revocation hole.
     private fun watchTrustedPins() = synchronized(pinWatchLock) {
         // Live, not merely started: a collector that ended takes the snapshot with it, and a
         // non-null test would then treat the dead watch as the running one for the rest of the
