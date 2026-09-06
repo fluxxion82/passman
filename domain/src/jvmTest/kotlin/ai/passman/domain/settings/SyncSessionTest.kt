@@ -87,7 +87,7 @@ class SyncSessionTest {
         assertEquals(
             0,
             transfer.leasesReleased,
-            "onCompletion must not release a lease this session never took - the server is refcounted, " +
+            "the finally must not release a lease this session never took - the server is refcounted, " +
                 "and a stop here with no matching start would steal a lease from a sibling artifact " +
                 "session (pgp/keystore) still using the shared server",
         )
@@ -97,7 +97,6 @@ class SyncSessionTest {
     @Test
     fun `first-try success runs push then pull then holds for handshake`() = runTest {
         val transfer = FakeTransferRepository()
-        // A lease starts with no handshake; the peer completes it during Phase A, before Success.
         val push = Script("push", Outcome.Success(Unit), onCall = {
             assertEquals(1, transfer.leasesTaken, "the peer can only handshake once our server is up")
             transfer.completeHandshake()
@@ -453,7 +452,7 @@ class SyncSessionTest {
      *
      * It must also not release a lease: [FakeTransferRepository.startTransferServer] mirrors
      * production's `FileTransferRepository`, which rolls its own lease back internally before
-     * throwing, so this session was never holding one. Calling `stopTransferServer()` anyway - the
+     * throwing, so this session was never holding one. Releasing anyway - on the
      * old, unrefcounted-era assumption that "we tried to start, therefore we must stop" - would
      * release a lease that belongs to whichever sibling artifact session (pgp/keystore) is still
      * using the shared server.
@@ -566,9 +565,9 @@ class SyncSessionTest {
         assertEquals(
             1,
             transfer.leasesReleased,
-            "the second collection never started the server, so onCompletion must not release a " +
-                "lease it never took - a stale `started` flag left over from the first collection " +
-                "would otherwise leak exactly that release",
+            "the second collection never started the server, so its finally must not release a " +
+                "lease it never took - a holder carried over from the first collection would " +
+                "otherwise leak exactly that release",
         )
     }
 
