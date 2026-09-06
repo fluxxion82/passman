@@ -5,7 +5,6 @@ import ai.passman.crypto.vault.PasswordVaultCipher
 import ai.passman.platform.crypto.JvmSha256Service
 import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.platform.network.IpAddressProvider
-import ai.passman.platform.repository.FileTransferRepository.Companion.DATA_PORT
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.repo.Platform
 import ai.passman.repo.crypto.HybridKeyManager
@@ -33,6 +32,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -76,6 +76,11 @@ class TransferServerLifecycleTest {
 
     private lateinit var root: File
     private lateinit var repository: FileTransferRepository
+    private val repositories = CopyOnWriteArrayList<FileTransferRepository>()
+
+    // The port the last successful bind took; every repository here binds 0.
+    @Volatile
+    private var livePort = 0
 
     @BeforeTest
     fun setUp() {
@@ -91,13 +96,17 @@ class TransferServerLifecycleTest {
         startKoin {
             modules(module { scope(named("sessionScope")) { } })
         }
+        repository = newRepository()
+    }
+
+    private fun newRepository(port: Int = 0): FileTransferRepository {
         val platform = object : Platform() {
             override fun getLocalPath(): String = root.absolutePath
         }
         val preferences = FakePreferences()
         val devices = FakeTrustedDevices()
         val crypto = JvmCryptoService()
-        repository = FileTransferRepository(
+        return FileTransferRepository(
             platform = platform,
             coroutineScopeFacade = NeverRunsTransferScope(),
             coroutinesContextFacade = RealContexts,
@@ -114,7 +123,20 @@ class TransferServerLifecycleTest {
             vaultCipher = PasswordVaultCipher(crypto),
             entryIdentity = PasswordEntryIdentity(JvmSha256Service()),
             qrPairingSession = unarmedQrPairingSession(),
-        )
+            dataPort = port,
+            serverFactory = ::RecordingHandle,
+        ).also { repositories += it }
+    }
+
+    private inner class RecordingHandle(private val engine: NettyServer) : DataServerHandle {
+        private val delegate = KtorDataServerHandle(engine)
+
+        override suspend fun start() {
+            delegate.start()
+            livePort = engine.boundPort()
+        }
+
+        override suspend fun stop() = delegate.stop()
     }
 
     @AfterTest
@@ -124,13 +146,14 @@ class TransferServerLifecycleTest {
             // holding one or two leases. Releasing more than were taken is a harmless no-op —
             // stopTransferServer refuses to take the lease count negative and no-ops once
             // embeddedServer is already null.
-            repeat(4) { repository.stopTransferServer() }
+            repositories.forEach { repeat(4) { _ -> it.stopTransferServer() } }
         }
         // Every test must hand the next one a genuinely free port. Without this the leak shows up
         // as a failure in whichever test runs next — and SO_REUSEADDR means the next start can
         // succeed *alongside* a server that never came down, so the symptom is a phantom extra
         // server rather than a clean bind failure.
-        check(awaitPortFree()) { "a server outlived this test and still holds $DATA_PORT" }
+        check(livePort == 0 || awaitPortFree(livePort)) { "a server outlived this test and still holds $livePort" }
+        repositories.clear()
         // Koin is global process state, so a leak here would follow the next test into its own run.
         stopKoin()
         root.deleteRecursively()
@@ -140,7 +163,7 @@ class TransferServerLifecycleTest {
     @Test
     fun startDoesNotReturnUntilTheSocketAcceptsAndStopReleasesThePort() = runBlocking {
         repository.startTransferServer()
-        Socket("127.0.0.1", DATA_PORT).use { socket ->
+        Socket("127.0.0.1", livePort).use { socket ->
             assertTrue(socket.isConnected, "server must accept connections once start returns")
         }
 
@@ -170,10 +193,12 @@ class TransferServerLifecycleTest {
         // server itself binds to, and the "every bind here must fail" premise this test rests on
         // would silently stop holding.
         val blocker = ServerSocket()
-        blocker.bind(InetSocketAddress(DATA_PORT))
+        blocker.bind(InetSocketAddress(0))
+        // Held for the whole attempt: a port merely sampled free a moment ago proves nothing.
+        val occupied = newRepository(port = blocker.localPort)
         try {
-            val first = async(Dispatchers.Default) { runCatching { repository.startTransferServer() } }
-            val second = async(Dispatchers.Default) { runCatching { repository.startTransferServer() } }
+            val first = async(Dispatchers.Default) { runCatching { occupied.startTransferServer() } }
+            val second = async(Dispatchers.Default) { runCatching { occupied.startTransferServer() } }
             val results = awaitAll(first, second)
             assertTrue(
                 results.all { it.isFailure },
@@ -186,11 +211,11 @@ class TransferServerLifecycleTest {
 
         // The failed attempts must not leave the lease count wedged: once the port is free, a
         // start still succeeds.
-        repository.startTransferServer()
-        Socket("127.0.0.1", DATA_PORT).use { socket ->
+        occupied.startTransferServer()
+        Socket("127.0.0.1", livePort).use { socket ->
             assertTrue(socket.isConnected, "a start after the port frees up must still succeed")
         }
-        repository.stopTransferServer()
+        occupied.stopTransferServer()
         assertPortFree()
     }
 
@@ -208,7 +233,7 @@ class TransferServerLifecycleTest {
         val starting = async(Dispatchers.Default) { repository.startTransferServer() }
         awaitAll(stopping, starting)
 
-        Socket("127.0.0.1", DATA_PORT).use { socket ->
+        Socket("127.0.0.1", livePort).use { socket ->
             assertTrue(socket.isConnected, "a start racing an in-flight stop must still yield a listening server")
         }
     }
@@ -227,7 +252,7 @@ class TransferServerLifecycleTest {
         // B's window is still open. Its server must still be up — this is exactly what the
         // unrefcounted original implementation got wrong: A's stop tore the server down
         // unconditionally, regardless of B still holding it.
-        Socket("127.0.0.1", DATA_PORT).use { socket ->
+        Socket("127.0.0.1", livePort).use { socket ->
             assertTrue(
                 socket.isConnected,
                 "a sibling session's still-open lease must keep the server up after the first " +
@@ -255,7 +280,7 @@ class TransferServerLifecycleTest {
     @Test
     fun stopFromAnAlreadyCancelledCoroutineStillTearsTheServerDown() = runBlocking {
         repository.startTransferServer()
-        Socket("127.0.0.1", DATA_PORT).use { socket ->
+        Socket("127.0.0.1", livePort).use { socket ->
             assertTrue(socket.isConnected, "the server must be up before the cancellation path runs")
         }
 
@@ -301,8 +326,8 @@ class TransferServerLifecycleTest {
      */
     private fun assertPortFree() {
         assertTrue(
-            awaitPortFree(),
-            "a server is still listening on $DATA_PORT - teardown did not happen",
+            awaitPortFree(livePort),
+            "a server is still listening on $livePort - teardown did not happen",
         )
     }
 
@@ -316,11 +341,11 @@ class TransferServerLifecycleTest {
      * this fixture assumes one. That failure surfaces in whichever test happens to run next rather
      * than the one that caused it, which is the worst possible place for it to appear.
      */
-    private fun awaitPortFree(timeoutMs: Long = 5_000): Boolean {
+    private fun awaitPortFree(port: Int, timeoutMs: Long = 5_000): Boolean {
         val deadline = System.nanoTime() + timeoutMs * 1_000_000
         while (System.nanoTime() < deadline) {
             val refused = runCatching {
-                Socket().use { it.connect(InetSocketAddress("127.0.0.1", DATA_PORT), 250) }
+                Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 250) }
             }.isFailure
             if (refused) return true
             Thread.sleep(25)

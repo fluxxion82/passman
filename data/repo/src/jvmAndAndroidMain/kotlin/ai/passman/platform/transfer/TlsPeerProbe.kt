@@ -1,5 +1,6 @@
 package ai.passman.platform.transfer
 
+import ai.passman.domain.connectivity.model.SyncPorts
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.connectivity.service.PeerProbe
 import ai.passman.domain.connectivity.service.ProbeResult
@@ -73,6 +74,6 @@ class TlsPeerProbe(
         const val PUBLIC_KEY = "publicKey"
 
         /** The TLS data port; the plaintext pairing listener is not involved in a probe. */
-        const val DATA_PORT = 2323
+        const val DATA_PORT = SyncPorts.DATA
     }
 }

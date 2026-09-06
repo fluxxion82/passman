@@ -23,6 +23,8 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.connectivity.QrPairingSession
 import ai.passman.domain.connectivity.model.DeviceIdentityBundle
 import ai.passman.domain.connectivity.model.PairingQrPayload
+import ai.passman.domain.connectivity.model.SyncOps
+import ai.passman.domain.connectivity.model.SyncPorts
 import ai.passman.domain.keystore.model.KeystoreEvent
 import ai.passman.domain.keystore.persistence.KeystoreEventPersistence
 import ai.passman.domain.password.model.PasswordEvent
@@ -38,6 +40,7 @@ import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.repository.UserPreferences
 import com.k2k.test.server.startServer
 import com.k2k.test.server.PairingBundleExchange
+import com.k2k.test.tls.K2kServerTls
 import io.ktor.server.engine.*
 import io.ktor.server.netty.*
 import kotlinx.coroutines.CancellationException
@@ -80,7 +83,7 @@ import java.security.Key
  * Staged files written by an older build are still read through the legacy path, because the update
  * may find one already sitting in `database/tmp`.
  */
-class FileTransferRepository(
+class FileTransferRepository internal constructor(
     private val platform: Platform,
     private val coroutineScopeFacade: CoroutineScopeFacade,
     private val coroutinesContextFacade: CoroutinesContextFacade,
@@ -98,9 +101,11 @@ class FileTransferRepository(
     private val entryIdentity: PasswordEntryIdentity,
     private val qrPairingSession: QrPairingSession,
     private val portableVaultFormat: PortableVaultFormat? = null,
+    private val dataPort: Int = SyncPorts.DATA,
+    private val serverFactory: (NettyServer) -> DataServerHandle = ::KtorDataServerHandle,
 ) : TransferRepository {
     private val tmpDir = "${platform.getLocalPath()}/database/tmp"
-    private var embeddedServer: EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration>? = null
+    private var embeddedServer: DataServerHandle? = null
     private var pairingServer: EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration>? = null
 
     // The data server is shared: three independent artifact sync sessions (passwords, PGP,
@@ -226,33 +231,7 @@ class FileTransferRepository(
                     // exists to keep.
                     val serverTls = syncTlsProvider.serverTls()
                     KLogger.i { "start server (mTLS=${serverTls != null})" }
-                    embeddedServer = startServer(
-                        port = DATA_PORT,
-                        tempFilePath = tmpDir,
-                        getFileFromName = ::processFileRequest,
-                        onFileUploaded = ::processUploadedFile,
-                        artifactUploadHandlers = mapOf(
-                            "pgp-keys" to ::processPgpKeysUploaded,
-                            "keystore" to ::processKeystoreUploaded,
-                        ),
-                        syncPullHandlers = mapOf(
-                            "passwords" to ::providePasswordSyncPull,
-                            "pgp-keys" to ::providePgpSyncPull,
-                            "keystore" to ::provideKeystoreSyncPull,
-                        ),
-                        serverTls = serverTls,
-                        // Narrow each paired device to only its permitted ops (esp. gate pgp-import).
-                        authorizer = syncTlsProvider::authorize,
-                        // k2k creates upload temp files owner-only, and falls back to the process
-                        // umask on a filesystem with no POSIX attribute view. The fallback still
-                        // completes the upload, so without this hook a device where it happens
-                        // writes decrypted-payload-sized files at umask permissions and says
-                        // nothing — a silent downgrade, invisible in a bug report. Log it loudly:
-                        // if this ever fires, it is a real finding and not noise.
-                        onInsecureTempFile = { path ->
-                            KLogger.e { "upload temp file could not be made owner-only: $path" }
-                        },
-                    )
+                    embeddedServer = dataServer(serverTls)
                     embeddedServer?.start()
                 }.onFailure {
                     // Roll back so a later start is not permanently wedged behind this attempt's
@@ -266,6 +245,36 @@ class FileTransferRepository(
             }
         }
     }
+
+    private fun dataServer(serverTls: K2kServerTls?): DataServerHandle = serverFactory(
+        startServer(
+            port = dataPort,
+            tempFilePath = tmpDir,
+            getFileFromName = ::processFileRequest,
+            onFileUploaded = ::processUploadedFile,
+            artifactUploadHandlers = mapOf(
+                SyncOps.PGP to ::processPgpKeysUploaded,
+                SyncOps.KEYSTORE to ::processKeystoreUploaded,
+            ),
+            syncPullHandlers = mapOf(
+                SyncOps.PASSWORDS to ::providePasswordSyncPull,
+                SyncOps.PGP to ::providePgpSyncPull,
+                SyncOps.KEYSTORE to ::provideKeystoreSyncPull,
+            ),
+            serverTls = serverTls,
+            // Narrow each paired device to only its permitted ops (esp. gate pgp-import).
+            authorizer = syncTlsProvider::authorize,
+            // k2k creates upload temp files owner-only, and falls back to the process
+            // umask on a filesystem with no POSIX attribute view. The fallback still
+            // completes the upload, so without this hook a device where it happens
+            // writes decrypted-payload-sized files at umask permissions and says
+            // nothing — a silent downgrade, invisible in a bug report. Log it loudly:
+            // if this ever fires, it is a real finding and not noise.
+            onInsecureTempFile = { path ->
+                KLogger.e { "upload temp file could not be made owner-only: $path" }
+            },
+        ),
+    )
 
     /**
      * Plaintext listener used ONLY during the explicit pairing ceremony. It retains the legacy RSA
@@ -388,16 +397,7 @@ class FileTransferRepository(
                     // window.
                     return@withLock
                 }
-                // Grace period so an in-flight sync-pull response finishes flushing before the
-                // socket closes. Without it, the moment the last lease's handshake completed it
-                // tore the server down mid-response and the peer's pull failed with
-                // EOFException ("server prematurely closed").
-                //
-                // stopSuspend, not the blocking stop(): this is called from `onCompletion` on Main,
-                // and the blocking call held Main for the whole 1.5-4s grace/timeout window on
-                // every session end. stopSuspend (added in this Ktor version) does the identical
-                // wait off-thread instead.
-                embeddedServer?.stopSuspend(gracePeriodMillis = 1_500, timeoutMillis = 4_000)
+                embeddedServer?.stop()
                 embeddedServer = null
             }
         }
@@ -624,23 +624,24 @@ class FileTransferRepository(
     }
 
     internal companion object {
-        /**
-         * The TLS data server's port. Internal rather than private so the readiness tests that dial
-         * this port read the port it actually opens — a copy of the literal in a test is a copy
-         * that goes on passing after this one moves.
-         */
-        internal const val DATA_PORT = 2323
-
-        /**
-         * The plaintext pairing listener's port. Internal rather than private so the tests that
-         * dial this listener read the port it actually opens — a copy of the literal in a test is a
-         * copy that goes on passing after this one moves.
-         *
-         * Aliased to the domain constant rather than repeating the number: a QR advertises
-         * [PairingQrPayload.DEFAULT_PAIRING_PORT] while this is the port that actually gets bound,
-         * so two independent literals agreeing was luck, and moving one would have pointed every
-         * pairing code at a closed port with nothing failing at compile time.
-         */
-        const val PAIRING_PORT = PairingQrPayload.DEFAULT_PAIRING_PORT
+        /** Internal so a test dials the port this actually binds, not a literal that outlives it. */
+        internal const val DATA_PORT = SyncPorts.DATA
+        const val PAIRING_PORT = SyncPorts.PAIRING
     }
+}
+
+internal typealias NettyServer = EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration>
+
+internal interface DataServerHandle {
+    suspend fun start()
+    suspend fun stop()
+}
+
+internal class KtorDataServerHandle(private val engine: NettyServer) : DataServerHandle {
+    override suspend fun start() {
+        engine.start()
+    }
+
+    /** Graceful, and suspending: teardown runs on Main for the whole grace window. */
+    override suspend fun stop() = engine.stopSuspend(gracePeriodMillis = 1_500, timeoutMillis = 4_000)
 }

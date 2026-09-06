@@ -1,6 +1,7 @@
 package ai.passman.platform.transfer
 
 import ai.passman.domain.base.model.Outcome
+import ai.passman.domain.connectivity.model.SyncPorts
 import ai.passman.domain.connectivity.model.TrustedDevice
 
 interface PgpTransferService {
@@ -13,12 +14,12 @@ interface PgpTransferService {
         decryptedBundleBytes: ByteArray,
         fileName: String,
         device: TrustedDevice,
-        port: Int = 2323,
+        port: Int = SyncPorts.DATA,
     ): Outcome<Unit>
 
     /** Pull [device]'s PGP bundle DECRYPTED (post-quantum v3 on the wire). */
     suspend fun pullPgpBundle(
         device: TrustedDevice,
-        port: Int = 2323,
+        port: Int = SyncPorts.DATA,
     ): Outcome<ByteArray>
 }

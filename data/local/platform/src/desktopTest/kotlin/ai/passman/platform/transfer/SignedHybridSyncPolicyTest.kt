@@ -16,6 +16,7 @@ import ai.passman.platform.prefs.impl.LocalTrustedDevicesRepository
 import ai.passman.platform.repository.VaultStaging
 import ai.passman.platform.repository.FileTransferRepository
 import ai.passman.platform.repository.PasswordEntryIdentity
+import ai.passman.platform.repository.startOnEphemeralPort
 import ai.passman.platform.repository.unarmedQrPairingSession
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.platform.storage.PasswordDatabaseStorage
@@ -54,7 +55,6 @@ import com.k2k.test.tls.K2kServerTls
 import com.russhwolf.settings.MapSettings
 import java.io.File
 import java.io.IOException
-import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
 import java.security.KeyPair
@@ -821,18 +821,17 @@ class SignedHybridSyncPolicyTest {
      * test's sender identity — the same TLS geometry as two paired passman devices. It records
      * every download request and upload so the tests can observe *absence* of wire key fetches.
      */
-    private fun startPeerServer(
+    private suspend fun startPeerServer(
         servedHybridKey: ByteArray = ByteArray(0),
         servedMlDsaKey: ByteArray = ByteArray(0),
         pullResponse: ((wireClientKey: ByteArray) -> ByteArray)? = null,
     ): PeerServer {
-        val port = ServerSocket(0).use { it.localPort }
         val requests = CopyOnWriteArrayList<String>()
         val uploads = CopyOnWriteArrayList<Upload>()
         val password = "peer-server".toCharArray()
         val keyStore = TlsIdentity.buildSessionKeyStore(peerRsa.private, peerRsa.public, password)
-        server = startServer(
-            port = port,
+        val engine = startServer(
+            port = 0,
             tempFilePath = File(root, "peer-server-tmp").apply { mkdirs() }.absolutePath,
             getFileFromName = { name ->
                 requests.add("download/$name")
@@ -854,21 +853,9 @@ class SignedHybridSyncPolicyTest {
                 },
             ),
             serverTls = K2kServerTls(keyStore, password, TlsIdentity.ALIAS, setOf(SENDER_TLS_PIN)),
-        ).also { it.start(wait = false) }
-        awaitListening(port)
-        return PeerServer(port, requests, uploads)
-    }
-
-    private fun awaitListening(port: Int) {
-        repeat(100) {
-            try {
-                Socket("127.0.0.1", port).close()
-                return
-            } catch (_: Exception) {
-                Thread.sleep(50)
-            }
-        }
-        error("peer server did not start")
+        )
+        server = engine
+        return PeerServer(engine.startOnEphemeralPort(), requests, uploads)
     }
 
     // ------------------------------------------------------------------ fakes
