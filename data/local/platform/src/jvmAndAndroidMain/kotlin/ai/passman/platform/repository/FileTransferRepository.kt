@@ -605,7 +605,6 @@ class FileTransferRepository internal constructor(
     }
 
     internal companion object {
-        internal const val DATA_PORT = SyncPorts.DATA
         const val PAIRING_PORT = SyncPorts.PAIRING
 
         private const val REBIND_RETRY_MS = 500L
