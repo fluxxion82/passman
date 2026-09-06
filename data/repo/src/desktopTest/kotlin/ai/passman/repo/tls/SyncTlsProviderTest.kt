@@ -22,7 +22,11 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import org.koin.core.context.startKoin
@@ -152,6 +156,123 @@ class SyncTlsProviderTest {
 
         assertNull(provider.clientTls(SHARED_HOST))
         assertNull(provider.deviceForHost(SHARED_HOST))
+    }
+
+    /**
+     * #51: the server builds one SslContext for its whole lifetime, so a frozen pin set meant a
+     * device paired while a lease was held could not connect, and one *removed* while a lease was
+     * held stayed trusted until the socket closed. The pins are now read on every handshake.
+     */
+    @Test
+    fun `the server pin set follows the trusted-device store while the server is up`() = runBlocking {
+        val paired = TrustedDevice(name = "desktop", fingerprint = "AA:BB:CC:DD", lastHost = "192.0.2.44")
+        val newlyPaired = TrustedDevice(name = "phone", fingerprint = "11:22:33:44", lastHost = "192.0.2.45")
+        val devices = LiveTrustedDevices(listOf(paired))
+        val provider = SyncTlsProvider(FakePreferences(), devices, CoroutineScope(Dispatchers.Unconfined))
+
+        val server = assertNotNull(provider.serverTls())
+        assertEquals(setOf("aabbccdd"), server.allowedClientPins())
+
+        devices.set(listOf(paired, newlyPaired))
+        assertEquals(
+            setOf("aabbccdd", "11223344"),
+            server.allowedClientPins(),
+            "a device paired mid-lease must be able to handshake without restarting the server",
+        )
+
+        devices.set(emptyList())
+        assertEquals(
+            emptySet(),
+            server.allowedClientPins(),
+            "and an unpaired device must be refused on its next handshake, not when the socket closes",
+        )
+    }
+
+    /**
+     * A watch that dies must not freeze the snapshot for the life of the process.
+     *
+     * The guard used to be `pinWatch != null`, which is true forever once one has been launched — so
+     * a collector that ended (a store error, a flow that completed) left the pins exactly as they
+     * stood at that moment and nothing ever restarted it. The half that matters is revocation: a
+     * device removed afterwards stays trusted until the app is restarted.
+     */
+    @Test
+    fun `a trusted-pin watch that died is restarted by the next serverTls`() = runBlocking {
+        val paired = TrustedDevice(name = "desktop", fingerprint = "AA:BB:CC:DD", lastHost = "192.0.2.44")
+        val newlyPaired = TrustedDevice(name = "phone", fingerprint = "11:22:33:44", lastHost = "192.0.2.45")
+        val devices = FlakyTrustedDevices(listOf(paired))
+        val provider = SyncTlsProvider(FakePreferences(), devices, CoroutineScope(Dispatchers.Unconfined))
+
+        val server = assertNotNull(provider.serverTls())
+        assertEquals(1, devices.collects, "the first watch ran")
+        assertEquals(setOf("aabbccdd"), server.allowedClientPins())
+
+        // It threw on its first emission. Nothing is collecting the store any more.
+        devices.set(listOf(paired, newlyPaired))
+        assertEquals(setOf("aabbccdd"), server.allowedClientPins(), "the dead watch cannot see the new pairing")
+
+        // The next handshake-serving call re-seeds and relaunches it.
+        assertNotNull(provider.serverTls())
+        assertEquals(2, devices.collects, "a dead watch is restarted, not reused")
+
+        devices.set(emptyList())
+        assertEquals(
+            emptySet(),
+            server.allowedClientPins(),
+            "and the restarted watch revokes, which is the half a frozen snapshot got wrong",
+        )
+    }
+
+    /** Its first collector dies after one emission; later ones behave. */
+    private class FlakyTrustedDevices(devices: List<TrustedDevice>) : TrustedDevicesRepository {
+        private val state = MutableStateFlow(devices)
+        private var failNextCollect = true
+        var collects = 0
+            private set
+
+        fun set(devices: List<TrustedDevice>) {
+            state.value = devices
+        }
+
+        override fun observeAll(): Flow<List<TrustedDevice>> = flow {
+            collects++
+            if (failNextCollect) {
+                failNextCollect = false
+                emit(state.value)
+                error("the trusted-device store went away")
+            }
+            state.collect { emit(it) }
+        }
+
+        override suspend fun getAll(): List<TrustedDevice> = state.value
+        override suspend fun add(device: TrustedDevice, expectedOwner: PairingOwner) = true
+        override suspend fun remove(name: String) = Unit
+        override suspend fun getByHost(host: String): TrustedDevice? =
+            state.value.filter { it.lastHost == host }.singleOrNull()
+        override suspend fun updateLastSync(name: String, host: String, timestampMs: Long) = Unit
+        override suspend fun updateHost(name: String, host: String) = Unit
+        override suspend fun updateAllowedOps(name: String, allowedOps: Set<String>) = Unit
+        override suspend fun markSignedHybridPairingsForReverification() = Unit
+    }
+
+    /** A store whose observers really fire, the way `LocalTrustedDevicesRepository` bumps `revisions`. */
+    private class LiveTrustedDevices(devices: List<TrustedDevice>) : TrustedDevicesRepository {
+        private val state = MutableStateFlow(devices)
+
+        fun set(devices: List<TrustedDevice>) {
+            state.value = devices
+        }
+
+        override fun observeAll(): Flow<List<TrustedDevice>> = state
+        override suspend fun getAll(): List<TrustedDevice> = state.value
+        override suspend fun add(device: TrustedDevice, expectedOwner: PairingOwner) = true
+        override suspend fun remove(name: String) = Unit
+        override suspend fun getByHost(host: String): TrustedDevice? =
+            state.value.filter { it.lastHost == host }.singleOrNull()
+        override suspend fun updateLastSync(name: String, host: String, timestampMs: Long) = Unit
+        override suspend fun updateHost(name: String, host: String) = Unit
+        override suspend fun updateAllowedOps(name: String, allowedOps: Set<String>) = Unit
+        override suspend fun markSignedHybridPairingsForReverification() = Unit
     }
 
     private class RecordingTrustedDevices(

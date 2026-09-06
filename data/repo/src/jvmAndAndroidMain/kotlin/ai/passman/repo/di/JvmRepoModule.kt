@@ -25,7 +25,13 @@ val jvmRepoModule = module {
     single { PgpClient() }
     single<KeystoreClient> { JvmKeyStoreClient() }
 
-    single { SyncTlsProvider(userPreferences = get(), trustedDevices = get()) }
+    single {
+        SyncTlsProvider(
+            userPreferences = get(),
+            trustedDevices = get(),
+            pinWatchScope = get<ai.passman.domain.base.CoroutineScopeFacade>().globalScope,
+        )
+    }
     single {
         ai.passman.repo.crypto.HybridKeyManager(
             platform = get(),

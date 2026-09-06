@@ -13,6 +13,12 @@ import java.security.Key
 import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.PublicKey
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.koin.core.qualifier.named
 import org.koin.mp.KoinPlatform
 
@@ -28,7 +34,17 @@ import org.koin.mp.KoinPlatform
 class SyncTlsProvider(
     private val userPreferences: UserPreferences,
     private val trustedDevices: TrustedDevicesRepository,
+    /** Where the pin snapshot is kept current. Defaulted so a client-only fixture need not wire one. */
+    private val pinWatchScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) {
+    // Read on a JSSE I/O thread by every handshake, so it can only ever be an already-computed
+    // snapshot: the trusted-device store is suspending and lives on IO.
+    @Volatile
+    private var trustedPins: Set<String> = emptySet()
+
+    private val pinWatchLock = Any()
+    private var pinWatch: Job? = null
+
     private suspend fun sessionKeyStore(): KeyStore? {
         val scope = KoinPlatform.getKoin().getOrCreateScope(
             "session-${userPreferences.getSessionId()}",
@@ -40,16 +56,40 @@ class SyncTlsProvider(
     }
 
     /**
-     * Server TLS for the data port: presents this device's cert and only admits clients whose
-     * cert SPKI pins to a paired device. Empty pin set (no paired devices) fails closed. Returns
-     * null when the session keys aren't available (not signed in) — caller should stay plaintext-off.
+     * Server TLS for the data port: presents this device's cert and only admits clients whose cert
+     * SPKI pins to a paired device *at the time of the handshake*. Empty pin set fails closed.
+     * Returns null when the session keys aren't available (not signed in).
      */
     suspend fun serverTls(): K2kServerTls? {
         val keyStore = sessionKeyStore() ?: return null
-        val pins = trustedDevices.getAll()
-            .map { TlsIdentity.fingerprintToPin(it.fingerprint) }
-            .toSet()
-        return K2kServerTls(keyStore, KEYSTORE_PASSWORD, TlsIdentity.ALIAS, pins)
+        trustedPins = trustedDevices.getAll().pins()
+        watchTrustedPins()
+        return K2kServerTls(keyStore, KEYSTORE_PASSWORD, TlsIdentity.ALIAS) { trustedPins }
+    }
+
+    private fun List<TrustedDevice>.pins(): Set<String> =
+        map { TlsIdentity.fingerprintToPin(it.fingerprint) }.toSet()
+
+    // Invalidation belongs to the store, not to whoever called add/remove: a forgotten refresh
+    // after a remove is a revocation hole, which is the half of this that matters.
+    private fun watchTrustedPins() = synchronized(pinWatchLock) {
+        // Live, not merely started: a collector that ended takes the snapshot with it, and a
+        // non-null test would then treat the dead watch as the running one for the rest of the
+        // process — freezing the pins as they stood when it stopped, so a device removed afterwards
+        // stays trusted and a device paired afterwards cannot handshake. serverTls() re-seeds
+        // before calling this, so restarting here recovers both.
+        if (pinWatch?.isActive == true) return@synchronized
+        pinWatch = pinWatchScope.launch {
+            try {
+                trustedDevices.observeAll().collect { devices -> trustedPins = devices.pins() }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (failure: Throwable) {
+                // Caught rather than left to the scope: an uncaught throw here reaches the platform
+                // handler and takes the app with it, and the snapshot is stale either way.
+                KLogger.e(failure) { "the trusted-pin watch stopped; the next serverTls() restarts it" }
+            }
+        }
     }
 
     /**
