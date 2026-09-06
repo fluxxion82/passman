@@ -678,8 +678,9 @@ class TrustedDevicesViewModel(
 
     /**
      * Re-run the ceremony against an already-paired device (legacy upgrade or stale-key
-     * re-verification). [ConfirmDevicePairing] preserves the device's frozen mTLS pin, and the
-     * existing pairing keeps working untouched until the user explicitly confirms the new one.
+     * re-verification). [ConfirmDevicePairing] keeps the stored mTLS pin only while the peer key is
+     * unchanged — a different key replaces it, and takes the record's history with it. The existing
+     * pairing keeps working untouched until the user explicitly confirms the new one.
      */
     fun onUpgradePairingClick(device: TrustedDevice) {
         pairAddress.value = device.lastHost

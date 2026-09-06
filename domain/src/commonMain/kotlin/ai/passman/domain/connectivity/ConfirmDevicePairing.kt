@@ -51,16 +51,17 @@ class ConfirmDevicePairing(
             pendingPairingState.clear()
             return Outcome.Error("pending pairing bundle is invalid", TransferFailure.GeneralTransferFailure)
         }
-        // Match strictly by name — the repository's identity key. Matching by lastHost as well
-        // would let a brand-new device pairing from a recycled DHCP address inherit an unrelated
-        // device's frozen RSA pin, bricking mTLS for the new pair.
+        // Match strictly by name — the store's identity key. A same-name record is a predecessor,
+        // not evidence of the same device: [sameDevice] hands over history, [previous] only narrows.
         val previous = trustedDevices.getAll().firstOrNull { it.name == param.deviceName }
+        val peerFingerprint = fingerprintService.fingerprintOf(peer.rsaSpki)
+        val sameDevice = previous?.takeIf { it.fingerprint == peerFingerprint }
         val device = TrustedDevice(
             name = param.deviceName,
-            // The existing value is a live mTLS SPKI pin and must survive an explicit upgrade.
-            fingerprint = previous?.fingerprint ?: fingerprintService.fingerprintOf(peer.rsaSpki),
+            fingerprint = peerFingerprint,
             lastHost = pending.peerAddress,
-            lastSyncedAt = previous?.lastSyncedAt ?: 0L,
+            knownHosts = sameDevice?.knownHosts ?: emptyList(),
+            lastSyncedAt = sameDevice?.lastSyncedAt ?: 0L,
             allowedOps = previous?.allowedOps ?: SyncOps.ALL,
             hybridPublicKey = Base64.Default.encode(peer.hybridPublicKey),
             mldsaPublicKey = Base64.Default.encode(peer.mldsaPublicKey),

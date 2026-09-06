@@ -71,10 +71,11 @@ class ManualPairingTest {
         val local = bundle(0x11)
         val peer = bundle(0x22)
         val fingerprintService = FakeFingerprintService(local, peer)
+        val livePin = fingerprintService.fingerprintOf(peer.rsaSpki)
         val repository = FakeTrustedDevicesRepository(
             TrustedDevice(
                 name = "desktop",
-                fingerprint = "FROZEN-RSA-SPKI-PIN",
+                fingerprint = livePin,
                 lastHost = "192.0.2.10",
                 pairingSecurity = PairingSecurity.LegacyRsa,
             ),
@@ -88,7 +89,12 @@ class ManualPairingTest {
         val confirmed = assertIs<Outcome.Success<*>>(confirm(ConfirmDevicePairing.Parameters("desktop"))).value
             as TrustedDevice
 
-        assertEquals("FROZEN-RSA-SPKI-PIN", confirmed.fingerprint)
+        assertEquals(
+            livePin,
+            confirmed.fingerprint,
+            "an upgrade keeps the pin by re-deriving it from the key the peer presented again - " +
+                "never by copying it off a record that may describe some other device",
+        )
         assertEquals(PairingSecurity.SignedHybridRequired, confirmed.pairingSecurity)
         assertEquals(fingerprintService.fingerprintOf(peer.canonicalEncoding()), confirmed.identityDigest)
         assertEquals(peer.hybridPublicKey.encodeBase64(), confirmed.hybridPublicKey)
