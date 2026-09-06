@@ -1,13 +1,21 @@
 package ai.passman.domain.settings.repository
 
 import ai.passman.domain.base.model.Outcome
+import ai.passman.domain.connectivity.model.SyncOps
 import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.settings.model.ReconcileAction
 import kotlinx.coroutines.flow.StateFlow
 
+interface SyncSessionLease {
+    val peerHandshakeComplete: StateFlow<Boolean>
+
+    /** Idempotent, and safe to call from an already-cancelled coroutine. */
+    suspend fun release()
+}
+
 interface TransferRepository {
-    suspend fun startTransferServer()
-    suspend fun stopTransferServer()
+    /** Uncancellable once minted. A null [peerFingerprint] is credited by nothing - see [SyncOps.RECEIVE]. */
+    suspend fun startTransferServer(artifact: String, peerFingerprint: String?): SyncSessionLease
     suspend fun isTransferServerRunning(): Boolean
 
     /**
@@ -37,14 +45,4 @@ interface TransferRepository {
      * every action would walk past while reporting Success.
      */
     suspend fun hasStagedVault(): Boolean
-
-    /**
-     * True once the peer has both pushed to us and pulled from us during the current server
-     * lifetime. Sync sessions use this to short-circuit their hold-open phase: once handshake
-     * is complete, both sides have everything they need and the server can shut down early.
-     *
-     * Reset to false whenever the server starts fresh (i.e. `startTransferServer()` actually
-     * starts a new server rather than no-op'ing on an already-running one).
-     */
-    val peerHandshakeComplete: StateFlow<Boolean>
 }

@@ -4,10 +4,10 @@ import ai.passman.domain.connectivity.GetSyncTargets
 import ai.passman.domain.settings.GetIpAddress
 import ai.passman.domain.settings.GetLocalAddresses
 import ai.passman.domain.settings.HasStagedVault
-import ai.passman.domain.settings.StartTransferServer
-import ai.passman.domain.settings.StopTransferServer
+import ai.passman.domain.settings.HoldReceiveServer
 import ai.passman.domain.settings.TransferFile
 import ai.passman.domain.settings.model.LocalAddress
+import ai.passman.domain.settings.repository.SyncSessionLease
 import ai.passman.domain.settings.model.TransferEvent
 import ai.passman.domain.settings.persistence.TransferEventPersistence
 import ai.passman.viewvo.navigation.Reconcile
@@ -25,6 +25,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -42,8 +44,8 @@ import kotlinx.coroutines.test.setMain
 class TransferViewModelTest {
     private val transferFile: TransferFile = mockk(relaxed = true)
     private val getIpAddress: GetIpAddress = mockk(relaxed = true)
-    private val startTransferServer: StartTransferServer = mockk(relaxed = true)
-    private val stopTransferServer: StopTransferServer = mockk(relaxed = true)
+    private val holdReceiveServer: HoldReceiveServer = mockk(relaxed = true)
+    private val lease = CountingLease()
     private val getSyncTargets: GetSyncTargets = mockk(relaxed = true)
     private val transferEventPersistence: TransferEventPersistence = mockk(relaxed = true)
     private val hasStagedVault: HasStagedVault = mockk(relaxed = true)
@@ -57,6 +59,7 @@ class TransferViewModelTest {
         every { transferEventPersistence.events() } returns emptyFlow()
         coEvery { hasStagedVault.invoke(Unit) } returns false
         coEvery { getLocalAddresses.invoke(Unit) } returns CANDIDATES
+        coEvery { holdReceiveServer.invoke(Unit) } returns lease
     }
 
     @AfterTest
@@ -67,8 +70,7 @@ class TransferViewModelTest {
     private fun newVm() = TransferViewModel(
         transferFile = transferFile,
         getIpAddress = getIpAddress,
-        startTransferServer = startTransferServer,
-        stopTransferServer = stopTransferServer,
+        holdReceiveServer = holdReceiveServer,
         getSyncTargets = getSyncTargets,
         transferEventPersistence = transferEventPersistence,
         hasStagedVault = hasStagedVault,
@@ -84,53 +86,60 @@ class TransferViewModelTest {
 
     @Test
     fun `a started receive session releases exactly one lease on teardown`() = runTest {
-        coEvery { startTransferServer.invoke(Unit) } returns Unit
-
         val vm = newVm()
         vm.onReceiveClick()
         clear(vm)
 
-        coVerify(exactly = 1) { startTransferServer.invoke(Unit) }
-        coVerify(exactly = 1) { stopTransferServer.invoke(Unit) }
+        coVerify(exactly = 1) { holdReceiveServer.invoke(Unit) }
+        assertEquals(1, lease.releases)
+    }
+
+    // Releasing twice would take the count to zero under a session still using the shared server.
+    @Test
+    fun `a second teardown does not release the lease again`() = runTest {
+        val vm = newVm()
+        vm.onReceiveClick()
+        clear(vm)
+        clear(vm)
+
+        assertEquals(1, lease.releases)
     }
 
     @Test
     fun `a failed start releases no lease on teardown`() = runTest {
-        coEvery { startTransferServer.invoke(Unit) } throws IllegalStateException("bind refused")
+        coEvery { holdReceiveServer.invoke(Unit) } throws IllegalStateException("bind refused")
 
         val vm = newVm()
         vm.onReceiveClick()
         clear(vm)
 
-        coVerify(exactly = 1) { startTransferServer.invoke(Unit) }
-        coVerify(exactly = 0) {
-            stopTransferServer.invoke(Unit)
-        }
+        coVerify(exactly = 1) { holdReceiveServer.invoke(Unit) }
+        assertEquals(0, lease.releases)
         assertEquals("bind refused", vm.transferError.value)
         assertNull(vm.isReceiving.value)
     }
 
     /**
      * Review finding 3: two taps before `isReceiving` ever recomposes the button away must still
-     * take out only one lease. The second click has to be dropped while the first is still mid
-     * `startTransferServer()`, not merely once `holdingLease` is set - a flag set from inside the
-     * first tap's own coroutine would only close the window after the fact, not while it is open.
+     * take out only one lease. The second click has to be dropped while the first is still taking
+     * the lease, not merely once the handle is stored - a flag set from inside the first tap's own
+     * coroutine would only close the window after the fact, not while it is open.
      */
     @Test
     fun `a double tap of receive takes out only one lease`() = runTest {
         val gate = CompletableDeferred<Unit>()
-        coEvery { startTransferServer.invoke(Unit) } coAnswers { gate.await() }
+        coEvery { holdReceiveServer.invoke(Unit) } coAnswers { gate.await(); lease }
 
         val vm = newVm()
         vm.onReceiveClick()
         vm.onReceiveClick() // dropped: the first tap's job is still active, parked mid-bind
 
-        coVerify(exactly = 1) { startTransferServer.invoke(Unit) }
+        coVerify(exactly = 1) { holdReceiveServer.invoke(Unit) }
 
         gate.complete(Unit)
         clear(vm)
 
-        coVerify(exactly = 1) { stopTransferServer.invoke(Unit) }
+        assertEquals(1, lease.releases)
     }
 
     /**
@@ -227,6 +236,17 @@ class TransferViewModelTest {
 
         assertEquals("192.168.1.5", vm.receivingIpAddress.value)
         assertEquals(emptyList(), vm.localAddresses.value)
+    }
+}
+
+private class CountingLease : SyncSessionLease {
+    var releases = 0
+        private set
+
+    override val peerHandshakeComplete: StateFlow<Boolean> = MutableStateFlow(false)
+
+    override suspend fun release() {
+        releases++
     }
 }
 

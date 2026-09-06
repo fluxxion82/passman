@@ -6,6 +6,7 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.connectivity.PairingOwner
 import ai.passman.domain.connectivity.model.DeviceIdentityBundle
 import ai.passman.domain.connectivity.model.PairingSecurity
+import ai.passman.domain.connectivity.model.SyncOps
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.connectivity.repository.TrustedDevicesRepository
 import ai.passman.domain.connectivity.service.FingerprintService
@@ -15,6 +16,7 @@ import ai.passman.domain.settings.exception.TransferFailure
 import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.settings.model.ReconcileAction
 import ai.passman.domain.settings.model.SyncSessionState
+import ai.passman.domain.settings.repository.SyncSessionLease
 import ai.passman.domain.settings.repository.TransferRepository
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -25,6 +27,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -80,10 +83,10 @@ class SyncSessionTest {
         )
         assertEquals(0, push.calls, "push must not run for an unpaired device")
         assertEquals(0, pull.calls, "pull must not run for an unpaired device")
-        assertEquals(0, transfer.startCount, "server must not start for an unpaired device")
+        assertEquals(0, transfer.leasesTaken, "server must not start for an unpaired device")
         assertEquals(
             0,
-            transfer.stopCount,
+            transfer.leasesReleased,
             "onCompletion must not release a lease this session never took - the server is refcounted, " +
                 "and a stop here with no matching start would steal a lease from a sibling artifact " +
                 "session (pgp/keystore) still using the shared server",
@@ -94,16 +97,12 @@ class SyncSessionTest {
     @Test
     fun `first-try success runs push then pull then holds for handshake`() = runTest {
         val transfer = FakeTransferRepository()
-        // Production resets peerHandshakeComplete to false inside startTransferServer, so the session
-        // always begins with a false flag and the peer flips it mid-session. Model that by completing
-        // the handshake from inside the push attempt, i.e. during Phase A and before Success.
+        // A lease starts with no handshake; the peer completes it during Phase A, before Success.
         val push = Script("push", Outcome.Success(Unit), onCall = {
-            assertEquals(1, transfer.startCount, "the peer can only handshake once our server is up")
-            transfer.handshake.value = true
+            assertEquals(1, transfer.leasesTaken, "the peer can only handshake once our server is up")
+            transfer.completeHandshake()
         })
         val pull = Script("pull", Outcome.Success(Unit))
-
-        assertFalse(transfer.peerHandshakeComplete.value, "a fresh session starts with no peer handshake")
 
         val states = session(transfer, push = push, pull = pull).toList()
 
@@ -118,8 +117,8 @@ class SyncSessionTest {
         )
         assertEquals(1, push.calls)
         assertEquals(1, pull.calls)
-        assertEquals(1, transfer.startCount)
-        assertEquals(1, transfer.stopCount)
+        assertEquals(1, transfer.leasesTaken)
+        assertEquals(1, transfer.leasesReleased)
         assertEquals(
             0L,
             testScheduler.currentTime,
@@ -135,7 +134,7 @@ class SyncSessionTest {
             unreachable(),
             unreachable(),
             Outcome.Success(Unit),
-            onCall = { call -> if (call == 2) transfer.handshake.value = true },
+            onCall = { call -> if (call == 2) transfer.completeHandshake() },
         )
         val pull = Script("pull", Outcome.Success(Unit))
 
@@ -155,8 +154,8 @@ class SyncSessionTest {
         assertEquals(3, push.calls, "two retries plus the successful attempt")
         assertEquals(1, pull.calls)
         assertEquals(6_000L, testScheduler.currentTime, "two retry intervals of 3s each")
-        assertEquals(1, transfer.startCount)
-        assertEquals(1, transfer.stopCount)
+        assertEquals(1, transfer.leasesTaken)
+        assertEquals(1, transfer.leasesReleased)
     }
 
     @Test
@@ -178,8 +177,8 @@ class SyncSessionTest {
         assertEquals(1, push.calls, "a non-retryable failure must not be retried")
         assertEquals(0, pull.calls)
         assertEquals(0L, testScheduler.currentTime, "no retry delay may be consumed")
-        assertEquals(1, transfer.startCount)
-        assertEquals(1, transfer.stopCount)
+        assertEquals(1, transfer.leasesTaken)
+        assertEquals(1, transfer.leasesReleased)
     }
 
     @Test
@@ -206,8 +205,8 @@ class SyncSessionTest {
         )
         assertEquals(1, push.calls)
         assertEquals(1, pull.calls)
-        assertEquals(1, transfer.startCount)
-        assertEquals(1, transfer.stopCount)
+        assertEquals(1, transfer.leasesTaken)
+        assertEquals(1, transfer.leasesReleased)
         assertNull(
             trusted.lastSyncStamp,
             "a failed pull after a successful push must never stamp the device",
@@ -231,7 +230,7 @@ class SyncSessionTest {
     @Test
     fun `peer-unreachable pull failure retries and succeeds on a later attempt`() = runTest {
         val transfer = FakeTransferRepository()
-        val push = Script("push", Outcome.Success(Unit), onCall = { transfer.handshake.value = true })
+        val push = Script("push", Outcome.Success(Unit), onCall = { transfer.completeHandshake() })
         val pull = Script("pull", unreachable(), unreachable(), Outcome.Success(Unit))
 
         val states = session(transfer, push = push, pull = pull).toList()
@@ -254,8 +253,8 @@ class SyncSessionTest {
         )
         assertEquals(3, pull.calls, "two retries plus the successful attempt")
         assertEquals(6_000L, testScheduler.currentTime, "two pull retry intervals of 3s each")
-        assertEquals(1, transfer.startCount)
-        assertEquals(1, transfer.stopCount)
+        assertEquals(1, transfer.leasesTaken)
+        assertEquals(1, transfer.leasesReleased)
     }
 
     /**
@@ -284,8 +283,8 @@ class SyncSessionTest {
         assertEquals(1, push.calls)
         assertEquals(1, pull.calls, "a non-PeerUnreachable pull failure must not be retried")
         assertEquals(0L, testScheduler.currentTime, "no retry delay may be consumed")
-        assertEquals(1, transfer.startCount)
-        assertEquals(1, transfer.stopCount)
+        assertEquals(1, transfer.leasesTaken)
+        assertEquals(1, transfer.leasesReleased)
     }
 
     /**
@@ -320,8 +319,8 @@ class SyncSessionTest {
         assertEquals(1, push.calls, "still must not re-push")
         assertEquals(3, pull.calls, "two retries, then the non-retryable failure that stops the loop")
         assertEquals(6_000L, testScheduler.currentTime, "two pull retry intervals of 3s each before stopping")
-        assertEquals(1, transfer.startCount)
-        assertEquals(1, transfer.stopCount)
+        assertEquals(1, transfer.leasesTaken)
+        assertEquals(1, transfer.leasesReleased)
     }
 
     /**
@@ -366,8 +365,8 @@ class SyncSessionTest {
             testScheduler.currentTime,
             "the pull retries spent the whole shared deadline, not a second 60s window of their own",
         )
-        assertEquals(1, transfer.startCount)
-        assertEquals(1, transfer.stopCount)
+        assertEquals(1, transfer.leasesTaken)
+        assertEquals(1, transfer.leasesReleased)
     }
 
     @Test
@@ -393,8 +392,8 @@ class SyncSessionTest {
         assertEquals(20, push.calls, "one push per 3s tick across the 60s window")
         assertEquals(0, pull.calls)
         assertEquals(60_000L, testScheduler.currentTime, "the session must run exactly to the deadline")
-        assertEquals(1, transfer.startCount)
-        assertEquals(1, transfer.stopCount)
+        assertEquals(1, transfer.leasesTaken)
+        assertEquals(1, transfer.leasesReleased)
     }
 
     /**
@@ -435,8 +434,8 @@ class SyncSessionTest {
         )
         assertEquals(3, push.calls, "the loop must not attempt another push once the deadline has passed")
         assertEquals(0, pull.calls)
-        assertEquals(1, transfer.startCount)
-        assertEquals(1, transfer.stopCount)
+        assertEquals(1, transfer.leasesTaken)
+        assertEquals(1, transfer.leasesReleased)
         assertEquals(
             60_000L,
             testScheduler.currentTime,
@@ -480,15 +479,55 @@ class SyncSessionTest {
             states,
             "a failed server start must surface as a terminal Error, not AwaitingPeer or a thrown exception",
         )
-        assertEquals(1, transfer.startCount)
+        assertEquals(1, transfer.leasesTaken)
         assertEquals(
             0,
-            transfer.stopCount,
+            transfer.leasesReleased,
             "a failed start already rolled its own lease back internally - stopping again would " +
                 "release a lease this session never held, stealing one from a sibling session",
         )
         assertEquals(0, push.calls, "no push may run without a receive server")
         assertEquals(0, pull.calls)
+    }
+
+    // A holder owned by the Flow instance let the second collection overwrite the first's handle:
+    // the first released the second's lease, and the first's stayed in `epochs` for good.
+    @Test
+    fun `two concurrent collections of one flow each release their own lease`() = runTest {
+        val transfer = FakeTransferRepository()
+        val gate = CompletableDeferred<Unit>()
+        val push = Script(
+            "push",
+            Outcome.Success(Unit),
+            Outcome.Success(Unit),
+            onCall = { call ->
+                if (call == 0) gate.await() else gate.complete(Unit)
+                transfer.completeHandshake()
+            },
+        )
+        val pull = Script("pull", Outcome.Success(Unit), Outcome.Success(Unit))
+        val flow = session(transfer, push = push, pull = pull)
+
+        val first = launch { flow.toList() }
+        val second = launch { flow.toList() }
+        first.join()
+        second.join()
+
+        assertEquals(2, transfer.leasesTaken, "each collection takes its own lease")
+        assertEquals(2, transfer.leasesReleased, "and releases exactly it, never a sibling's twice")
+        assertTrue(transfer.live.isEmpty(), "no epoch may outlive the collection that minted it")
+    }
+
+    // Blind to this, a device the user never chose could end this lease's hold under a live peer.
+    @Test
+    fun `the lease names the stored record's fingerprint as its peer`() = runTest {
+        val transfer = FakeTransferRepository()
+        val push = Script("push", Outcome.Success(Unit), onCall = { transfer.completeHandshake() })
+        val pull = Script("pull", Outcome.Success(Unit))
+
+        session(transfer, push = push, pull = pull).toList()
+
+        assertEquals(listOf(PAIRED_DEVICE.fingerprint), transfer.peersNamed)
     }
 
     /**
@@ -507,15 +546,15 @@ class SyncSessionTest {
     fun `a second collection that never starts the server does not release the first's lease`() = runTest {
         val transfer = FakeTransferRepository()
         val trusted = ToggleableTrustedDevices(PAIRED_DEVICE)
-        val push = Script("push", Outcome.Success(Unit), onCall = { transfer.handshake.value = true })
+        val push = Script("push", Outcome.Success(Unit), onCall = { transfer.completeHandshake() })
         val pull = Script("pull", Outcome.Success(Unit))
 
         val flow = session(transfer, trusted = trusted, push = push, pull = pull)
 
         val first = flow.toList()
         assertIs<SyncSessionState.Success>(first.last(), "the first collection must start and finish normally")
-        assertEquals(1, transfer.startCount)
-        assertEquals(1, transfer.stopCount, "the first collection's own lease must be released")
+        assertEquals(1, transfer.leasesTaken)
+        assertEquals(1, transfer.leasesReleased, "the first collection's own lease must be released")
 
         // Second collection of the exact same Flow instance - this time verification fails before
         // the server is ever started.
@@ -523,10 +562,10 @@ class SyncSessionTest {
         val second = flow.toList()
 
         assertIs<SyncSessionState.Error>(second.last())
-        assertEquals(1, transfer.startCount, "a verify failure must never start the server")
+        assertEquals(1, transfer.leasesTaken, "a verify failure must never start the server")
         assertEquals(
             1,
-            transfer.stopCount,
+            transfer.leasesReleased,
             "the second collection never started the server, so onCompletion must not release a " +
                 "lease it never took - a stale `started` flag left over from the first collection " +
                 "would otherwise leak exactly that release",
@@ -552,12 +591,12 @@ class SyncSessionTest {
             ),
             states,
         )
-        assertEquals(1, transfer.startCount)
-        assertEquals(0, transfer.stopCount, "server stays up while the session is still awaiting")
+        assertEquals(1, transfer.leasesTaken)
+        assertEquals(0, transfer.leasesReleased, "server stays up while the session is still awaiting")
 
         job.cancelAndJoin()
 
-        assertEquals(1, transfer.stopCount, "cancellation must still tear the server down exactly once")
+        assertEquals(1, transfer.leasesReleased, "cancellation must still tear the server down exactly once")
         assertEquals(0, pull.calls)
     }
 
@@ -582,20 +621,20 @@ class SyncSessionTest {
         )
         assertEquals(1, push.calls)
         assertEquals(1, pull.calls)
-        assertEquals(1, transfer.startCount)
+        assertEquals(1, transfer.leasesTaken)
         assertFalse(job.isCompleted, "phase B must hold the server open for the slower peer")
 
         testScheduler.advanceTimeBy(10_000)
         testScheduler.runCurrent()
         assertFalse(job.isCompleted, "still holding while the peer has not handshaked")
-        assertEquals(0, transfer.stopCount)
+        assertEquals(0, transfer.leasesReleased)
 
-        transfer.handshake.value = true
+        transfer.completeHandshake()
         testScheduler.runCurrent()
 
         assertTrue(job.isCompleted, "a completed handshake must release the hold early")
         assertEquals(10_000L, testScheduler.currentTime, "released well before the 60s deadline")
-        assertEquals(1, transfer.stopCount)
+        assertEquals(1, transfer.leasesReleased)
         assertEquals(1, push.calls, "phase B must not re-drive the transfer")
         assertEquals(1, pull.calls, "phase B must not re-drive the transfer")
         assertEquals(
@@ -629,18 +668,18 @@ class SyncSessionTest {
             ),
             states,
         )
-        assertEquals(1, transfer.startCount)
+        assertEquals(1, transfer.leasesTaken)
 
         testScheduler.advanceTimeBy(59_999)
         testScheduler.runCurrent()
         assertFalse(job.isCompleted, "the hold must last until the 60s deadline")
-        assertEquals(0, transfer.stopCount)
+        assertEquals(0, transfer.leasesReleased)
 
         testScheduler.advanceUntilIdle()
 
         assertTrue(job.isCompleted)
         assertEquals(60_000L, testScheduler.currentTime, "the hold ends exactly at the deadline")
-        assertEquals(1, transfer.stopCount)
+        assertEquals(1, transfer.leasesReleased)
         assertEquals(1, push.calls, "a timed-out hold must not re-drive the transfer")
         assertEquals(1, pull.calls, "a timed-out hold must not re-drive the transfer")
         assertEquals(
@@ -664,7 +703,7 @@ class SyncSessionTest {
             unreachable(),
             unreachable(),
             Outcome.Success(Unit),
-            onCall = { call -> if (call == 2) transfer.handshake.value = true },
+            onCall = { call -> if (call == 2) transfer.completeHandshake() },
         )
         val pull = Script("pull", Outcome.Success(Unit))
 
@@ -716,7 +755,7 @@ class SyncSessionTest {
         val transfer = FakeTransferRepository()
         val reverified = PAIRED_DEVICE.copy(pairingSecurity = PairingSecurity.AwaitingConfirmation)
         val trusted = FakeTrustedDevices(reverified)
-        val push = Script("push", Outcome.Success(Unit), onCall = { transfer.handshake.value = true })
+        val push = Script("push", Outcome.Success(Unit), onCall = { transfer.completeHandshake() })
         val pull = Script("pull", Outcome.Success(Unit))
 
         session(
@@ -741,7 +780,7 @@ class SyncSessionTest {
     fun `a successful session stamps the device it was given, not another record sharing its host`() = runTest {
         val transfer = FakeTransferRepository()
         val trusted = FakeTrustedDevices(SAME_HOST_DECOY, PAIRED_DEVICE)
-        val push = Script("push", Outcome.Success(Unit), onCall = { transfer.handshake.value = true })
+        val push = Script("push", Outcome.Success(Unit), onCall = { transfer.completeHandshake() })
         val pull = Script("pull", Outcome.Success(Unit))
 
         val states = session(
@@ -791,7 +830,7 @@ class SyncSessionTest {
             states.last(),
         )
         assertEquals(0, push.calls, "an unpaired record must not sync just because its old address is still claimed")
-        assertEquals(0, transfer.startCount)
+        assertEquals(0, transfer.leasesTaken)
         assertNull(trusted.lastSyncStamp)
     }
 
@@ -1031,8 +1070,10 @@ class SyncSessionTest {
         pull: Script,
         device: TrustedDevice = PAIRED_DEVICE,
         probe: PeerProbe = AlwaysConfirms,
+        artifact: String = SyncOps.PASSWORDS,
     ): Flow<SyncSessionState> = runSyncSession(
         device = device,
+        artifact = artifact,
         trustedDevices = trusted,
         fingerprintService = FakeFingerprintService,
         transferRepository = transfer,
@@ -1153,25 +1194,45 @@ private class FakeTransferRepository(
     /** What this device is attached to. Empty is the honest default and must never narrow anything. */
     private val localAddresses: List<LocalAddress> = emptyList(),
 ) : TransferRepository {
-    var startCount: Int = 0
+    var leasesTaken: Int = 0
         private set
-    var stopCount: Int = 0
+    var leasesReleased: Int = 0
         private set
 
-    /** Mirrors production: the flag is false until an inbound push *and* an inbound sync-pull land. */
-    val handshake = MutableStateFlow(false)
-    override val peerHandshakeComplete: StateFlow<Boolean> get() = handshake
+    private val leases = mutableListOf<FakeLease>()
 
-    override suspend fun startTransferServer() {
-        startCount++
+    /** Still-held leases. Production's `epochs`; this must drain however a collection ended. */
+    val live: List<SyncSessionLease> get() = leases.filterNot { it.released }
+
+    val peersNamed: List<String?> get() = leases.map { it.peer }
+
+    override suspend fun startTransferServer(artifact: String, peerFingerprint: String?): SyncSessionLease {
+        leasesTaken++
         startFailure?.let { throw it }
+        return FakeLease(artifact, peerFingerprint).also { leases += it }
     }
 
-    override suspend fun stopTransferServer() {
-        stopCount++
+    fun completeHandshake(artifact: String = SyncOps.PASSWORDS, peerFingerprint: String? = null) {
+        leases
+            .filter { it.artifact == artifact && (peerFingerprint == null || it.peer == peerFingerprint) }
+            .forEach { it.handshake.value = true }
     }
 
-    override suspend fun isTransferServerRunning(): Boolean = startCount > stopCount
+    private inner class FakeLease(val artifact: String, val peer: String?) : SyncSessionLease {
+        val handshake = MutableStateFlow(false)
+        var released = false
+            private set
+
+        override val peerHandshakeComplete: StateFlow<Boolean> get() = handshake
+
+        // Counts every call, not every first call: a double release must show up, not be absorbed.
+        override suspend fun release() {
+            released = true
+            leasesReleased++
+        }
+    }
+
+    override suspend fun isTransferServerRunning(): Boolean = leasesTaken > leasesReleased
     override suspend fun startPairingServer() = Unit
     override suspend fun stopPairingServer() = Unit
     override suspend fun getIpAddress(): String = "127.0.0.1"

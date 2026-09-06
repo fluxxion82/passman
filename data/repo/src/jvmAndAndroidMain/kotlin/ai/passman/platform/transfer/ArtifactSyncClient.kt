@@ -7,6 +7,7 @@ import ai.passman.repo.crypto.MlDsaKeyManager
 import ai.passman.repo.tls.SyncTlsProvider
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.connectivity.model.PairingSecurity
+import ai.passman.domain.connectivity.model.SyncOps
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.settings.exception.TransferFailure
 import com.k2k.test.tls.K2kClientTls
@@ -34,9 +35,9 @@ data class SyncArtifact(val kind: String, val uploadPath: String?, val label: St
 
     companion object {
         /** The password database. Null path: it is the artifact that rides k2k's `/upload` default. */
-        val Passwords = SyncArtifact("passwords", uploadPath = null, label = "")
-        val PgpKeys = SyncArtifact("pgp-keys", uploadPath = "/upload/pgp-keys", label = "pgp bundle")
-        val Keystore = SyncArtifact("keystore", uploadPath = "/upload/keystore", label = "keystore bundle")
+        val Passwords = SyncArtifact(SyncOps.PASSWORDS, uploadPath = null, label = "")
+        val PgpKeys = SyncArtifact(SyncOps.PGP, uploadPath = "/upload/${SyncOps.PGP}", label = "pgp bundle")
+        val Keystore = SyncArtifact(SyncOps.KEYSTORE, uploadPath = "/upload/${SyncOps.KEYSTORE}", label = "keystore bundle")
     }
 }
 

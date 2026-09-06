@@ -7,9 +7,9 @@ import ai.passman.domain.connectivity.GetSyncTargets
 import ai.passman.domain.settings.GetIpAddress
 import ai.passman.domain.settings.GetLocalAddresses
 import ai.passman.domain.settings.HasStagedVault
-import ai.passman.domain.settings.StartTransferServer
-import ai.passman.domain.settings.StopTransferServer
+import ai.passman.domain.settings.HoldReceiveServer
 import ai.passman.domain.settings.TransferFile
+import ai.passman.domain.settings.repository.SyncSessionLease
 import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.settings.model.TransferEvent
 import ai.passman.domain.settings.persistence.TransferEventPersistence
@@ -22,17 +22,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 open class TransferViewModel(
     private val transferFile: TransferFile,
     private val getIpAddress: GetIpAddress,
-    private val startTransferServer: StartTransferServer,
-    private val stopTransferServer: StopTransferServer,
+    private val holdReceiveServer: HoldReceiveServer,
     private val getSyncTargets: GetSyncTargets,
     private val transferEventPersistence: TransferEventPersistence,
     private val hasStagedVault: HasStagedVault,
@@ -54,16 +51,8 @@ open class TransferViewModel(
     val inputAddress = MutableStateFlow("")
     val transferError = MutableStateFlow("")
 
-    // The shared transfer server is refcounted (TransferRepository.startTransferServer's KDoc):
-    // a lease is held if and only if startTransferServer() returned normally. Tracked here so
-    // onCleared() below releases at most the lease this screen actually took - never one it never
-    // held (a bind failure below never sets this), and never twice.
-    private var holdingLease = false
+    private var lease: SyncSessionLease? = null
 
-    // Tracks onReceiveClick's own launch so a second tap while the first is still starting can be
-    // dropped instead of taking a second lease - see onReceiveClick's KDoc. Also joined from
-    // onCleared() below so its release check reads holdingLease's final value rather than a value
-    // that is still in flight.
     private var receiveJob: Job? = null
 
     // Set before the send that acts on it, not after, so the two routes below cannot both navigate:
@@ -113,24 +102,7 @@ open class TransferViewModel(
         navigation.send(Reconcile)
     }
 
-    /**
-     * `startTransferServer()` now throws on a failed bind instead of swallowing it (see its
-     * KDoc), so a leftover lease from a previous session or another sync in flight - anything
-     * still holding port 2323 - would otherwise crash the app here with no catch anywhere above
-     * this call. Same treatment as `runSyncSession`: catch, surface as an error, never propagate.
-     *
-     * Guarded by [receiveJob] against a second tap: the button stays live until `isReceiving`
-     * recomposes through the screen's `AnimatedContent`, and that state flip only happens inside
-     * the coroutine below, not synchronously on click. Without the guard, two taps before that
-     * recomposition each take out their own lease; `holdingLease` is a plain Boolean, so
-     * `onCleared()` only ever releases one of the two, and the other pins the shared mTLS server
-     * on port 2323 for the rest of the process - there is no unconditional stop anywhere to mop it
-     * up once the server is refcounted. `receiveJob?.isActive` reads true the instant
-     * `viewModelScope.launch` returns, before the launched body has run a single line, because a
-     * `Job` is created eagerly - so the second tap's check is not a race with the first tap's own
-     * coroutine the way a flag set from inside that coroutine would be (`TrustedDevicesViewModel
-     * .onBeginPairingClick` guards its own ceremony launch the same way).
-     */
+    /** [receiveJob] drops a second tap: two leases would outlive the one handle [lease] keeps. */
     fun onReceiveClick() {
         if (receiveJob?.isActive == true) return
         receiveJob = viewModelScope.launch {
@@ -143,18 +115,7 @@ open class TransferViewModel(
             receivingIpAddress.emit(ipAddress)
             localAddresses.emit(getLocalAddresses())
             try {
-                // NonCancellable for the same reason runSyncSession wraps its own
-                // startTransferServer() call: withContext still checks ensureActive() on the way
-                // back out of its block, so a cancellation landing here - viewModelScope tearing
-                // down mid-bind - could let the bind finish (lease taken) and then throw before
-                // `holdingLease = true` ever runs. That would read as "never held a lease" to
-                // onCleared() below, for a screen that actually holds one - a permanent leak, the
-                // same shape a plain (non-NonCancellable) stopTransferServer would leak on the
-                // teardown side.
-                withContext(NonCancellable) {
-                    startTransferServer()
-                    holdingLease = true
-                }
+                lease = holdReceiveServer()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -203,37 +164,16 @@ open class TransferViewModel(
     }
 
     /**
-     * Releases the lease [onReceiveClick] took out, if any. Without this the refcounted server
-     * pins itself for the rest of the process's life the first time anyone visits Receive mode:
-     * under the old unrefcounted server the next sync session's unconditional stop mopped up
-     * whatever a screen forgot to release, but the refcount takes that safety net away - every
-     * future `stopTransferServer()` call just decrements a count that never returns to zero, and
-     * the socket stays bound long after this screen is gone.
-     *
-     * `viewModelScope` is already cancelled by the time `onCleared()` runs (it is closed before
-     * this callback fires), so the release has to run on an independent scope - the same pattern
-     * `TrustedDevicesViewModel.onCleared` uses for its own out-of-band teardown.
-     *
-     * Joins [receiveJob] before reading [holdingLease], on that same independent scope. Without
-     * the join this would race [onReceiveClick]'s own `NonCancellable` block: `onCleared()` runs
-     * synchronously the moment the store clears, independent of whatever the launched click
-     * coroutine is doing, so it could read `holdingLease` before that block finishes setting it.
-     * `NonCancellable` is what lets that coroutine keep running at all once `viewModelScope` is
-     * cancelled - but nothing makes `onCleared()` wait for it on its own, and reading a flag mid
-     * write is exactly the ordering bug the `NonCancellable` wrapper was added to close.
-     * `receiveJob.join()` suspends until that coroutine has fully unwound - including its
-     * `NonCancellable` segment - so by the time this checks `holdingLease` it is reading the
-     * lease's real, final state rather than a value still in flight. A null `receiveJob` (Receive
-     * was never tapped) makes the join a no-op.
+     * On an independent scope because `viewModelScope` is already cancelled here, joining
+     * [receiveJob] so the handle is read after the click coroutine has finished storing it.
      */
     override fun onCleared() {
         super.onCleared()
         teardownScope.launch {
             receiveJob?.join()
-            if (holdingLease) {
-                holdingLease = false
-                stopTransferServer()
-            }
+            val held = lease
+            lease = null
+            held?.release()
         }
     }
 }

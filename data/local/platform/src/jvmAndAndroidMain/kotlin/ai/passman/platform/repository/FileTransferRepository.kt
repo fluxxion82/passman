@@ -16,6 +16,7 @@ import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY
 import ai.passman.repo.di.VAULT_SESSION_HANDLE
 import ai.passman.repo.tls.SyncTlsProvider
+import ai.passman.repo.tls.TlsIdentity
 import ai.passman.logging.KLogger
 import ai.passman.domain.base.CoroutineScopeFacade
 import ai.passman.domain.base.CoroutinesContextFacade
@@ -35,6 +36,7 @@ import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.settings.model.ReconcileAction
 import ai.passman.domain.settings.model.TransferEvent
 import ai.passman.domain.settings.persistence.TransferEventPersistence
+import ai.passman.domain.settings.repository.SyncSessionLease
 import ai.passman.domain.settings.repository.TransferRepository
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.repository.UserPreferences
@@ -48,6 +50,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -59,6 +62,7 @@ import kotlinx.serialization.json.Json
 import org.koin.core.qualifier.named
 import org.koin.mp.KoinPlatform
 import java.io.File
+import java.net.BindException
 import kotlin.uuid.Uuid
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -108,16 +112,14 @@ class FileTransferRepository internal constructor(
     private var embeddedServer: DataServerHandle? = null
     private var pairingServer: EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration>? = null
 
-    // The data server is shared: three independent artifact sync sessions (passwords, PGP,
-    // keystore) can each be mid-window at once, and each takes out a lease via
-    // startTransferServer(). It is refcounted rather than boolean so the caller that finishes
-    // first cannot tear the server out from under a sibling session still using it —
-    // stopTransferServer only actually stops the server once the last lease is released. A plain
-    // var, not an AtomicBoolean/AtomicInteger: everything that touches it now runs inline under
-    // transferServerLock instead of racing a launched coroutine, so there is nothing left for
-    // atomicity to buy, and a second, separately-synchronized flag would just be one more place
-    // for "running" to say something the lease count disagrees with.
-    private var transferServerLeases = 0
+    // One entry per live lease. This IS the lease count.
+    private val epochs = LinkedHashMap<Long, HandshakeEpoch>()
+    private var nextEpochId = 0L
+
+    private val handshakeLock = Any()
+
+    // Engines a failed stop may have left listening, kept so a later start can close them.
+    private val orphanedServers = mutableListOf<DataServerHandle>()
 
     // Start and stop serialise under this lock, mirroring pairingServerLock below: a start
     // arriving mid-stop must wait for the teardown to actually finish (or discover it never
@@ -130,11 +132,6 @@ class FileTransferRepository internal constructor(
     // stop-then-start restarts around every ceremony and rely on teardown really tearing down,
     // which only works when start has finished (or failed) by the time it returns.
     private val pairingServerLock = Mutex()
-
-    private val _peerHandshakeComplete = MutableStateFlow(false)
-    override val peerHandshakeComplete: StateFlow<Boolean> = _peerHandshakeComplete
-    private var inboundPushes = 0
-    private var inboundSyncPulls = 0
 
     // The two collaborators this class delegates to are built here rather than injected: they are an
     // internal decomposition, not a DI seam, so the constructor above stays the one every caller and
@@ -161,16 +158,13 @@ class FileTransferRepository internal constructor(
         File(tmpDir).mkdirs()
     }
 
-    @Synchronized
-    private fun recordInboundPush() {
-        inboundPushes++
-        if (inboundPushes > 0 && inboundSyncPulls > 0) _peerHandshakeComplete.value = true
-    }
-
-    @Synchronized
-    private fun recordInboundSyncPull() {
-        inboundSyncPulls++
-        if (inboundPushes > 0 && inboundSyncPulls > 0) _peerHandshakeComplete.value = true
+    // Credits both of two identical leases deliberately; a caller with no pin credits neither.
+    private fun recordInbound(artifact: String, senderPin: String?, isPush: Boolean) {
+        val pin = senderPin?.takeIf { it.isNotBlank() } ?: return
+        val completed = synchronized(handshakeLock) {
+            epochs.values.filter { it.matches(artifact, pin) && it.credit(pin, isPush) }
+        }
+        completed.forEach { it.complete.value = true }
     }
 
     override suspend fun getIpAddress(): String = ipAddressProvider.getLocalIpAddress()
@@ -178,70 +172,89 @@ class FileTransferRepository internal constructor(
     override suspend fun getLocalAddresses(): List<LocalAddress> =
         ipAddressProvider.getLocalAddressCandidates()
 
-    /**
-     * Starts the shared TLS data server that all three artifact sync sessions (passwords, PGP,
-     * keystore) sync through, or joins an already-running one.
-     *
-     * Refcounted, like [startPairingServer]/[stopPairingServer]: this call takes out one lease on
-     * the server and [stopTransferServer] releases one, and the server itself only actually stops
-     * once the last lease is released. Three independent Home ViewModels can each have a sync
-     * session mid-window at once; without this, whichever session finished first tore the server
-     * out from under a sibling session still using it — up to a 60s window, and the best candidate
-     * for a real report of intermittent sync failures that succeeded on retry.
-     *
-     * Runs the actual bind inline, under [transferServerLock], exactly as [startPairingServer]
-     * does — so by the time this suspend function returns, the socket is either accepting
-     * connections or this call has thrown. (In the pinned Ktor 3.5.2,
-     * `NettyApplicationEngine.start(wait = false)` binds synchronously and throws on a failed
-     * bind, which is the entire mechanism this relies on; there is deliberately no wait on
-     * `resolvedConnectors()` here, since that handle only completes on a *successful* bind and
-     * would hang forever on exactly the `BindException` this needs to surface.) A concurrent
-     * caller blocked on the same lock therefore never observes a half-bound server: it either
-     * finds one already accepting, or it acquires the lock after a failed attempt has rolled
-     * itself back and makes its own attempt.
-     *
-     * A bind failure is rethrown, not swallowed. Turning that into a user-visible session error is
-     * the caller's job — this only guarantees the failure is no longer invisible.
-     */
-    override suspend fun startTransferServer() {
-        withContext(coroutinesContextFacade.default) {
+    // Mints on every call, join included; binds inline; NonCancellable so a cancel landing after
+    // the mint cannot discard a lease nothing is then able to release.
+    override suspend fun startTransferServer(artifact: String, peerFingerprint: String?): SyncSessionLease =
+        withContext(NonCancellable + coroutinesContextFacade.default) {
             transferServerLock.withLock {
-                transferServerLeases++
+                val lease = mintEpoch(artifact, peerFingerprint)
                 if (embeddedServer != null) {
-                    KLogger.d { "startTransferServer: already running, lease=$transferServerLeases" }
-                    return@withLock
+                    KLogger.d { "startTransferServer: already running, leases=${leaseCount()}" }
+                    return@withLock lease
                 }
-                // Reset handshake state for a fresh session.
-                inboundPushes = 0
-                inboundSyncPulls = 0
-                _peerHandshakeComplete.value = false
 
                 coroutineScopeFacade.transferScope.cancel()
                 coroutineScopeFacade.transferScope =
                     CoroutineScope(coroutinesContextFacade.default + SupervisorJob())
                 runCatching {
-                    // Mutual-TLS material for the data port: presents this device's cert and only
-                    // admits clients whose SPKI pins to a paired device (ClientAuth.REQUIRE). Built
-                    // before starting so the server never comes up plaintext once the user is signed
-                    // in with paired devices.
-                    //
-                    // Inside the runCatching, not before it: this resolves the session scope through
-                    // Koin and can throw, and a throw out here would leave the lease taken out above
-                    // held with no server to match it — the exact invariant the rollback below
-                    // exists to keep.
                     val serverTls = syncTlsProvider.serverTls()
                     KLogger.i { "start server (mTLS=${serverTls != null})" }
-                    embeddedServer = dataServer(serverTls)
-                    embeddedServer?.start()
+                    bindDataServer(serverTls)
                 }.onFailure {
-                    // Roll back so a later start is not permanently wedged behind this attempt's
-                    // failure: the lease taken out above must not outlive the server it failed to
-                    // produce, or the next call's "already running" check above would lie.
                     embeddedServer = null
-                    transferServerLeases--
+                    dropEpoch(lease.id)
                     if (it is CancellationException) throw it
                     KLogger.e(it) { "transfer server failed to start" }
                 }.getOrThrow()
+                lease
+            }
+        }
+
+    private suspend fun bindDataServer(serverTls: K2kServerTls?) {
+        stopOrphanedServers()
+        embeddedServer = dataServer(serverTls)
+        runCatching { embeddedServer?.start() }.getOrElse { failure ->
+            if (failure !is BindException) throw failure
+            KLogger.w { "data port busy; retrying the bind once" }
+            stopOrphanedServers()
+            delay(REBIND_RETRY_MS)
+            embeddedServer = dataServer(serverTls)
+            embeddedServer?.start()
+        }
+    }
+
+    private suspend fun stopOrphanedServers() {
+        val orphans = orphanedServers.toList()
+        orphanedServers.clear()
+        orphans.forEach { orphan ->
+            runCatching { orphan.stop() }.onFailure {
+                if (it is CancellationException) throw it
+                KLogger.e(it) { "orphaned data server would not stop; the port may still be held" }
+                orphanedServers += orphan
+            }
+        }
+    }
+
+    private fun mintEpoch(artifact: String, peerFingerprint: String?): Lease = synchronized(handshakeLock) {
+        val id = nextEpochId++
+        val epoch = HandshakeEpoch(artifact, peerFingerprint?.let(TlsIdentity::fingerprintToPin))
+        epochs[id] = epoch
+        Lease(id, epoch)
+    }
+
+    private fun dropEpoch(id: Long): Int? = synchronized(handshakeLock) {
+        if (epochs.remove(id) == null) null else epochs.size
+    }
+
+    private fun leaseCount(): Int = synchronized(handshakeLock) { epochs.size }
+
+    private suspend fun releaseLease(id: Long) {
+        withContext(NonCancellable + coroutinesContextFacade.default) {
+            transferServerLock.withLock {
+                val remaining = dropEpoch(id) ?: return@withLock
+                KLogger.d { "releaseLease: leases=$remaining" }
+                if (remaining > 0) return@withLock
+
+                val stopping = embeddedServer
+                embeddedServer = null
+                try {
+                    stopping?.stop()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (failure: Throwable) {
+                    KLogger.e(failure) { "transfer server stop failed; the port may still be held" }
+                    if (stopping != null) orphanedServers += stopping
+                }
             }
         }
     }
@@ -252,15 +265,8 @@ class FileTransferRepository internal constructor(
             tempFilePath = tmpDir,
             getFileFromName = ::processFileRequest,
             onFileUploaded = ::processUploadedFile,
-            artifactUploadHandlers = mapOf(
-                SyncOps.PGP to ::processPgpKeysUploaded,
-                SyncOps.KEYSTORE to ::processKeystoreUploaded,
-            ),
-            syncPullHandlers = mapOf(
-                SyncOps.PASSWORDS to ::providePasswordSyncPull,
-                SyncOps.PGP to ::providePgpSyncPull,
-                SyncOps.KEYSTORE to ::provideKeystoreSyncPull,
-            ),
+            artifactUploadHandlers = artifactUploadHandlers(),
+            syncPullHandlers = syncPullHandlers(),
             serverTls = serverTls,
             // Narrow each paired device to only its permitted ops (esp. gate pgp-import).
             authorizer = syncTlsProvider::authorize,
@@ -274,6 +280,18 @@ class FileTransferRepository internal constructor(
                 KLogger.e { "upload temp file could not be made owner-only: $path" }
             },
         ),
+    )
+
+    // Internal so a test reads the routes the server registers rather than restating the names.
+    internal fun artifactUploadHandlers() = mapOf(
+        SyncOps.PGP to ::processPgpKeysUploaded,
+        SyncOps.KEYSTORE to ::processKeystoreUploaded,
+    )
+
+    internal fun syncPullHandlers() = mapOf(
+        SyncOps.PASSWORDS to ::providePasswordSyncPull,
+        SyncOps.PGP to ::providePgpSyncPull,
+        SyncOps.KEYSTORE to ::provideKeystoreSyncPull,
     )
 
     /**
@@ -357,51 +375,6 @@ class FileTransferRepository internal constructor(
     private fun isValidPairingBundle(bytes: ByteArray): Boolean = runCatching {
         Json.decodeFromString<DeviceIdentityBundle>(bytes.decodeToString())
     }.isSuccess
-
-    /**
-     * Releases one lease taken out by [startTransferServer]. The server itself only stops once the
-     * last lease is released — see [startTransferServer]'s doc for why it is refcounted at all.
-     *
-     * Runs off Main, under [transferServerLock], and (like [startTransferServer]) serialises with
-     * every other start/stop: a start arriving mid-teardown here waits for this call to finish —
-     * either because the socket really came down and the start rebinds, or because another lease
-     * was still held and this call never touched the server at all.
-     */
-    override suspend fun stopTransferServer() {
-        // NonCancellable is load-bearing, not defensive. The only production caller is
-        // runSyncSession's `onCompletion`, which runs in the collector *after* it has been
-        // cancelled — every user cancel, every cancelAndJoin restart, every VM clear mid-sync.
-        // A plain withContext calls ensureActive() first and throws without running its block
-        // there, so teardown would silently never happen: the lease would never be released, the
-        // mTLS server would hold port 2323 for the rest of the process, and a stale
-        // _peerHandshakeComplete would make later sessions' Phase B release instantly. The old
-        // blocking stop() had no suspension point and so was immune; making this suspend is what
-        // introduced the hazard. `recordingOutcomes` in SyncPasswords.kt guards its own
-        // onCompletion writes the same way, for the same reason.
-        withContext(NonCancellable + coroutinesContextFacade.default) {
-            transferServerLock.withLock {
-                if (transferServerLeases > 0) {
-                    transferServerLeases--
-                } else {
-                    // A stop with no lease outstanding means some caller's start/stop pairing is
-                    // broken. Absorbed rather than thrown — a teardown path is the wrong place to
-                    // start failing — but never silently, because the next symptom is a sibling
-                    // session losing its server to a stop it did not own.
-                    KLogger.w { "stopTransferServer: no lease outstanding - unpaired stop" }
-                }
-                KLogger.d { "stopTransferServer: lease=$transferServerLeases" }
-                if (transferServerLeases > 0) {
-                    // Another session's window still depends on this server. Stopping here is
-                    // exactly the reported bug: an unrefcounted stop let one artifact's session
-                    // finishing first kill the socket out from under a sibling session's still-open
-                    // window.
-                    return@withLock
-                }
-                embeddedServer?.stop()
-                embeddedServer = null
-            }
-        }
-    }
 
     override suspend fun isTransferServerRunning(): Boolean = embeddedServer != null
 
@@ -488,7 +461,7 @@ class FileTransferRepository internal constructor(
             if (it is CancellationException) throw it
             KLogger.e(it) { "failed to process upload file" }
         }.getOrThrow()
-        recordInboundPush()
+        recordInbound(SyncOps.PASSWORDS, senderPin, isPush = true)
     }
 
     internal suspend fun processPgpKeysUploaded(fileBytes: ByteArray, fileName: String, senderPin: String?) {
@@ -507,7 +480,7 @@ class FileTransferRepository internal constructor(
             if (it is CancellationException) throw it
             KLogger.e(it) { "failed to process pgp keys upload" }
         }.getOrThrow()
-        recordInboundPush()
+        recordInbound(SyncOps.PGP, senderPin, isPush = true)
     }
 
     internal suspend fun processKeystoreUploaded(fileBytes: ByteArray, fileName: String, senderPin: String?) {
@@ -528,7 +501,7 @@ class FileTransferRepository internal constructor(
             if (it is CancellationException) throw it
             KLogger.e(it) { "failed to process keystore upload" }
         }.getOrThrow()
-        recordInboundPush()
+        recordInbound(SyncOps.KEYSTORE, senderPin, isPush = true)
     }
 
     internal suspend fun providePasswordSyncPull(clientPublicKeyBytes: ByteArray, callerPin: String?): ByteArray? {
@@ -547,7 +520,7 @@ class FileTransferRepository internal constructor(
         }.getOrThrow()
         // Record the completed handshake only after the response is built, so the resulting
         // server teardown (Phase B releasing) cannot race the response we still need to send.
-        recordInboundSyncPull()
+        recordInbound(SyncOps.PASSWORDS, callerPin, isPush = false)
         return result
     }
 
@@ -564,7 +537,7 @@ class FileTransferRepository internal constructor(
             if (it is CancellationException) throw it
             KLogger.e(it) { "providePgpSyncPull failed" }
         }.getOrThrow()
-        recordInboundSyncPull()
+        recordInbound(SyncOps.PGP, callerPin, isPush = false)
         return result
     }
 
@@ -583,7 +556,7 @@ class FileTransferRepository internal constructor(
             if (it is CancellationException) throw it
             KLogger.e(it) { "provideKeystoreSyncPull failed" }
         }.getOrThrow()
-        recordInboundSyncPull()
+        recordInbound(SyncOps.KEYSTORE, callerPin, isPush = false)
         return result
     }
 
@@ -623,10 +596,31 @@ class FileTransferRepository internal constructor(
         return { runCatching { scope.get<CryptoKey>(named(PRIVATE_DECRYPTION_KEY_HANDLE)) }.getOrNull() }
     }
 
+    private inner class Lease(val id: Long, epoch: HandshakeEpoch) : SyncSessionLease {
+        override val peerHandshakeComplete: StateFlow<Boolean> = epoch.complete
+        override suspend fun release() = releaseLease(id)
+    }
+
     internal companion object {
-        /** Internal so a test dials the port this actually binds, not a literal that outlives it. */
         internal const val DATA_PORT = SyncPorts.DATA
         const val PAIRING_PORT = SyncPorts.PAIRING
+
+        private const val REBIND_RETRY_MS = 500L
+    }
+}
+
+// Peer identity is half the key; a null [peerPin] names no peer and is credited by nothing.
+private class HandshakeEpoch(private val artifact: String, private val peerPin: String?) {
+    private val pushedBy = mutableSetOf<String>()
+    private val pulledBy = mutableSetOf<String>()
+    val complete = MutableStateFlow(false)
+
+    fun matches(artifact: String, senderPin: String): Boolean =
+        this.artifact == artifact && peerPin != null && peerPin == senderPin
+
+    fun credit(senderPin: String, isPush: Boolean): Boolean {
+        if (isPush) pushedBy += senderPin else pulledBy += senderPin
+        return pushedBy.any { it in pulledBy }
     }
 }
 
@@ -642,6 +636,5 @@ internal class KtorDataServerHandle(private val engine: NettyServer) : DataServe
         engine.start()
     }
 
-    /** Graceful, and suspending: teardown runs on Main for the whole grace window. */
     override suspend fun stop() = engine.stopSuspend(gracePeriodMillis = 1_500, timeoutMillis = 4_000)
 }

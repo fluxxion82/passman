@@ -21,6 +21,7 @@ import ai.passman.domain.pgp.persistence.PgpEventPersistence
 import ai.passman.domain.settings.exception.TransferFailure
 import ai.passman.domain.settings.model.SyncLogEntry
 import ai.passman.domain.settings.model.SyncSessionState
+import ai.passman.domain.settings.repository.SyncSessionLease
 import ai.passman.domain.settings.repository.TransferRepository
 import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
@@ -55,6 +56,7 @@ class SyncPasswords(
 ) {
     operator fun invoke(device: TrustedDevice): Flow<SyncSessionState> = runSyncSession(
         device = device,
+        artifact = SyncOps.PASSWORDS,
         trustedDevices = trustedDevices,
         fingerprintService = fingerprintService,
         transferRepository = transferRepository,
@@ -87,6 +89,7 @@ class SyncPgpKeys(
 ) {
     operator fun invoke(device: TrustedDevice): Flow<SyncSessionState> = runSyncSession(
         device = device,
+        artifact = SyncOps.PGP,
         trustedDevices = trustedDevices,
         fingerprintService = fingerprintService,
         transferRepository = transferRepository,
@@ -119,6 +122,7 @@ class SyncKeystores(
 ) {
     operator fun invoke(device: TrustedDevice): Flow<SyncSessionState> = runSyncSession(
         device = device,
+        artifact = SyncOps.KEYSTORE,
         trustedDevices = trustedDevices,
         fingerprintService = fingerprintService,
         transferRepository = transferRepository,
@@ -213,9 +217,9 @@ private fun Flow<SyncSessionState>.recordingOutcomes(
  * Records one session's terminal state to the sync activity log, called only for a terminal state
  * ([SyncSessionState.Success], [SyncSessionState.Error]) by [recordingOutcomes] above.
  *
- * Lives here rather than inside [runSyncSession] because [runSyncSession] is shared by all three
- * artifacts and has no way to know which one it is running for — each wrapper knows its own
- * [artifact] statically, which is exactly why recording is wired in at this seam. The non-terminal
+ * Lives here rather than inside [runSyncSession] because recording is about the log row, not the
+ * session: the wrapper knows the [device] record and the persistence to write, and the session
+ * knows neither. ([runSyncSession] does now take the [artifact], to key its lease.) The non-terminal
  * branch below ([SyncSessionState.Idle], [SyncSessionState.AwaitingPeer],
  * [SyncSessionState.Syncing]) is dead in practice — [recordingOutcomes] never calls this function
  * for one — and stays only as an exhaustiveness backstop against a future [SyncSessionState] case
@@ -308,22 +312,21 @@ private fun retryDelayMs(clock: Clock, deadlineMs: Long): Long =
     (deadlineMs - clock.now().toEpochMilliseconds()).coerceIn(0, RETRY_INTERVAL_MS)
 
 /**
- * Drives a single bilateral Sync Mode session as a Flow. The caller cancels by cancelling
- * the collecting coroutine; `onCompletion` then tears down the receive server regardless of
- * how the flow ended (success, error, cancellation) - but only if this session actually holds a
- * lease to release (see step 2 below).
+ * Drives a single bilateral Sync Mode session as a Flow. The caller cancels by cancelling the
+ * collecting coroutine; a `finally` inside the builder then releases this collection's lease
+ * however the flow ended - but only if this session actually took one (see step 2 below).
  *
  * Lifecycle:
  *  1. Verify [device] is still paired, by name. Unpaired -> emit Error and stop.
- *     No lease has been taken yet, so `onCompletion` must not release one either.
- *  2. Start receive server. [TransferRepository.startTransferServer] is refcounted and now throws
- *     on a failed bind instead of swallowing it (see its KDoc); a lease is held if and only if
- *     that call returns normally. A thrown failure is caught here, reported as
+ *     No lease has been taken yet, so the `finally` must not release one either.
+ *  2. Start receive server. [TransferRepository.startTransferServer] is refcounted and throws on a
+ *     failed bind instead of swallowing it (see its KDoc); it returns this session's lease, keyed
+ *     to [artifact] and to the peer's fingerprint. A thrown failure is caught here, reported as
  *     [SyncSessionState.Error], and never rethrown - this flow is collected in
  *     `viewModelScope.launch { }` with no catch downstream (`PasswordHomeViewModel.startSession`),
  *     so letting it propagate would kill the process rather than show an error. The failed call
- *     already rolled its own lease back internally before throwing, so this session was never
- *     holding one to release - `started` records that fact for `onCompletion`.
+ *     already rolled its own lease back internally before throwing, so there is no handle to
+ *     release.
  *  3. Phase A: push to peer every 3s for up to 60s. Emit AwaitingPeer ticks for the countdown.
  *     A push is attempted at most once per session; the moment one succeeds, Phase A never runs
  *     again even if the pull that follows it has to retry (see Phase A/B below).
@@ -338,12 +341,13 @@ private fun retryDelayMs(clock: Clock, deadlineMs: Long): Long =
  *  5. On success -> emit Success and stamp [device]'s last-synced time, by name.
  *  6. If the shared deadline runs out before success, the terminal message has to say which of two
  *     different things happened - see the timeout branch below.
- *  7. Phase B: hold the receive server open until the 60s deadline so the *slower* peer (who
- *     tapped Sync first or whose push attempts are arriving later) still has time to push to
- *     us and pull from us. Without this hold, the faster side's onCompletion stops the server
- *     within seconds and the slower side gets ConnectException for the rest of its window.
- *  8. onCompletion: release the lease taken in step 2, if any (covers success, error,
- *     cancellation, and timeout).
+ *  7. Phase B: hold the receive server open until this lease's own handshake completes, or until
+ *     the 60s deadline, so the *slower* peer (who tapped Sync first or whose push attempts are
+ *     arriving later) still has time to push to us and pull from us. Without this hold, the faster
+ *     side's onCompletion stops the server within seconds and the slower side gets
+ *     ConnectException for the rest of its window.
+ *  8. finally: release the lease taken in step 2, if any (covers success, error, cancellation
+ *     and timeout). The holder is per collection, so two concurrent collectors cannot share one.
  *
  * [device] is the whole record the user chose in the sync-target chooser, not just its address.
  * [TrustedDevice] has no id — [TrustedDevice.name] is its identity key — and nothing keeps two
@@ -360,6 +364,7 @@ private fun retryDelayMs(clock: Clock, deadlineMs: Long): Long =
  */
 internal fun runSyncSession(
     device: TrustedDevice,
+    artifact: String,
     trustedDevices: TrustedDevicesRepository,
     fingerprintService: FingerprintService,
     transferRepository: TransferRepository,
@@ -367,32 +372,11 @@ internal fun runSyncSession(
     push: suspend (TrustedDevice) -> Outcome<Unit>,
     pull: suspend (TrustedDevice) -> Outcome<Unit>,
     clock: Clock = Clock.System,
-): Flow<SyncSessionState> {
-    // The refcounted server's contract is "a lease is held if and only if startTransferServer()
-    // returned normally". A failed start has already rolled its own lease back internally
-    // (FileTransferRepository.startTransferServer), so onCompletion below must not call
-    // stopTransferServer() unless this flag is true - doing so unconditionally, the way the old
-    // unrefcounted server allowed, would release a lease this session never held and steal one
-    // from whichever sibling artifact session (pgp/keystore) is still using the shared server.
-    // That double-release is exactly the kind of teardown-out-from-under-a-sibling bug this whole
-    // refcount exists to prevent. Declared out here, not inside the `flow { }` builder below, so
-    // that the `.onCompletion { }` block chained onto it - a separate lambda, not nested inside
-    // the builder's - can still see whether a lease was actually taken.
-    //
-    // That placement also makes it a variable of the returned Flow *instance*, not of one
-    // collection of it - and a cold flow has to behave the same on its second collection as its
-    // first (see `recordingOutcomes`'s identical `terminalRecorded` reset in this file, and its
-    // KDoc, for the same shape). Without the `.onStart { }` reset below, a collection that starts
-    // the server and completes normally would leave `started == true` in this closure; a later
-    // second collection of that same Flow instance that fails verification or a start before ever
-    // calling `startTransferServer()` would then have `onCompletion` release a lease it never
-    // took - stealing one from whichever sibling artifact session (pgp/keystore) is still using
-    // the shared server. Nothing in production collects the same instance twice today, but delete
-    // this reset only if that stops being true and is being re-verified, not because it looks
-    // redundant.
-    var started = false
-
-    return flow {
+): Flow<SyncSessionState> = flow {
+    // Collection-local: a cold Flow may be collected twice at once, and a holder owned by the
+    // Flow instance lets the second collection overwrite - and orphan - the first's epoch.
+    var lease: SyncSessionLease? = null
+    try {
         emit(SyncSessionState.Idle)
 
         val verify = verifyTrustedFingerprint(device, trustedDevices, fingerprintService)
@@ -443,21 +427,7 @@ internal fun runSyncSession(
         val offNetwork = canJudgeNetwork && !anyPlausible
 
         try {
-            // NonCancellable, not a plain suspend call: withContext still checks
-            // ensureActive() on the way back out of its block, so if the collecting coroutine
-            // was cancelled while startTransferServer() was suspended - a cancel or restart
-            // landing in the middle of the bind, the single most common user action - the bind
-            // could finish (lease taken, socket bound) and then withContext throws
-            // CancellationException on resume *before* `started = true` ever runs. `started`
-            // would then read false for a session that actually holds a lease, and onCompletion
-            // below would never release it: a permanent leak, the same shape stopTransferServer's
-            // own internal NonCancellable exists to prevent on the teardown side. The bind itself
-            // is synchronous and bounded, so holding it uncancellable here costs nothing, and
-            // onCompletion still runs and still releases once this coroutine finishes unwinding.
-            withContext(NonCancellable) {
-                transferRepository.startTransferServer()
-                started = true
-            }
+            lease = transferRepository.startTransferServer(artifact, paired.fingerprint)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -639,21 +609,14 @@ internal fun runSyncSession(
             return@flow
         }
 
-        // Phase B: hold the receive server up until the peer has completed its handshake with us
-        // (one inbound push + one inbound sync-pull). Fall back to the original 60s deadline if the
-        // peer never finishes (e.g. they hit a fingerprint mismatch or simply give up).
         val remainingMs = deadlineMs - clock.now().toEpochMilliseconds()
-        if (remainingMs > 0) {
+        val held = lease
+        if (remainingMs > 0 && held != null) {
             withTimeoutOrNull(remainingMs) {
-                transferRepository.peerHandshakeComplete.first { it }
+                held.peerHandshakeComplete.first { it }
             }
         }
-    }.onStart {
-        // Reset per collection, not per Flow instance - see the reset's rationale next to
-        // `started`'s declaration above. Mirrors `recordingOutcomes`'s identical
-        // `terminalRecorded` reset in this file.
-        started = false
-    }.onCompletion {
-        if (started) transferRepository.stopTransferServer()
+    } finally {
+        lease?.release()
     }
 }

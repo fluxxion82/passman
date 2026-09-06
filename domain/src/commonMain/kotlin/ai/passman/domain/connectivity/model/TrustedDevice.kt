@@ -8,6 +8,8 @@ object SyncOps {
     const val PGP = "pgp-keys"
     const val KEYSTORE = "keystore"
     val ALL: Set<String> = setOf(PASSWORDS, PGP, KEYSTORE)
+
+    const val RECEIVE = "receive"
 }
 
 /**

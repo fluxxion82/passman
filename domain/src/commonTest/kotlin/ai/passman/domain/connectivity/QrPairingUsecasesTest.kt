@@ -9,6 +9,7 @@ import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.settings.exception.TransferFailure
 import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.domain.settings.model.ReconcileAction
+import ai.passman.domain.settings.repository.SyncSessionLease
 import ai.passman.domain.settings.repository.TransferRepository
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
@@ -333,9 +334,8 @@ private class FakeTransferRepository(private val ipAddress: String) : TransferRe
 
     override suspend fun getLocalAddresses(): List<LocalAddress> = emptyList()
 
-    override val peerHandshakeComplete: StateFlow<Boolean> = MutableStateFlow(false)
-    override suspend fun startTransferServer(): Unit = unused("startTransferServer")
-    override suspend fun stopTransferServer(): Unit = unused("stopTransferServer")
+    override suspend fun startTransferServer(artifact: String, peerFingerprint: String?): SyncSessionLease =
+        unused("startTransferServer")
     override suspend fun isTransferServerRunning(): Boolean = unused("isTransferServerRunning")
     override suspend fun startPairingServer(): Unit = unused("startPairingServer")
     override suspend fun stopPairingServer(): Unit = unused("stopPairingServer")

@@ -13,6 +13,7 @@ import ai.passman.repo.tls.SyncTlsProvider
 import ai.passman.domain.base.CoroutineScopeFacade
 import ai.passman.domain.base.CoroutinesContextFacade
 import ai.passman.domain.connectivity.PairingOwner
+import ai.passman.domain.connectivity.model.SyncOps
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.connectivity.repository.TrustedDevicesRepository
 import ai.passman.domain.keystore.model.KeystoreEvent
@@ -23,11 +24,13 @@ import ai.passman.domain.pgp.model.PgpEvent
 import ai.passman.domain.pgp.persistence.PgpEventPersistence
 import ai.passman.domain.settings.model.TransferEvent
 import ai.passman.domain.settings.persistence.TransferEventPersistence
+import ai.passman.domain.settings.repository.SyncSessionLease
 import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import java.io.File
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -37,6 +40,7 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -62,10 +66,9 @@ import org.koin.dsl.module
  *
  * - when `startTransferServer()` returns, the socket is actually accepting connections, or the
  *   call has thrown — never anything in between;
- * - the server only actually stops once every caller that took out a lease has released it via
- *   `stopTransferServer()`, so the session that finishes first can never tear the server out from
- *   under a sibling session whose window is still open. That is the reported bug this whole fix
- *   exists for (see obligation 13 below).
+ * - the server only actually stops once every lease it handed out has been released, so the session
+ *   that finishes first can never tear the server out from under a sibling session whose window is
+ *   still open. That is the reported bug this whole fix exists for (see obligation 13 below).
  *
  * The transfer scope in this fixture deliberately never executes anything it is handed, exactly as
  * `PairingServerLifecycleTest` does for the pairing listener: if the data server ever goes back to
@@ -76,9 +79,15 @@ class TransferServerLifecycleTest {
 
     private lateinit var root: File
     private lateinit var repository: FileTransferRepository
-    private val repositories = CopyOnWriteArrayList<FileTransferRepository>()
+    private val leases = CopyOnWriteArrayList<SyncSessionLease>()
 
-    // The port the last successful bind took; every repository here binds 0.
+    // Flipped by the stop-fails tests only; the second throws *before* reaching the engine.
+    @Volatile
+    private var stopFails = false
+
+    @Volatile
+    private var stopFailsBeforeClosing = false
+
     @Volatile
     private var livePort = 0
 
@@ -125,7 +134,7 @@ class TransferServerLifecycleTest {
             qrPairingSession = unarmedQrPairingSession(),
             dataPort = port,
             serverFactory = ::RecordingHandle,
-        ).also { repositories += it }
+        )
     }
 
     private inner class RecordingHandle(private val engine: NettyServer) : DataServerHandle {
@@ -136,43 +145,49 @@ class TransferServerLifecycleTest {
             livePort = engine.boundPort()
         }
 
-        override suspend fun stop() = delegate.stop()
+        override suspend fun stop() {
+            if (stopFailsBeforeClosing) throw IOException("stop failed before closing the listener")
+            delegate.stop()
+            if (stopFails) throw IOException("simulated stop failure")
+        }
     }
+
+    private suspend fun lease(
+        repo: FileTransferRepository = repository,
+        artifact: String = SyncOps.PASSWORDS,
+    ): SyncSessionLease = repo.startTransferServer(artifact, peerFingerprint = null).also { leases += it }
 
     @AfterTest
     fun tearDown() {
+        stopFails = false
+        stopFailsBeforeClosing = false
         runBlocking {
-            // Release generously: a test that stops early on a failed assertion may still be
-            // holding one or two leases. Releasing more than were taken is a harmless no-op —
-            // stopTransferServer refuses to take the lease count negative and no-ops once
-            // embeddedServer is already null.
-            repositories.forEach { repeat(4) { _ -> it.stopTransferServer() } }
+            leases.forEach { runCatching { it.release() } }
         }
         // Every test must hand the next one a genuinely free port. Without this the leak shows up
         // as a failure in whichever test runs next — and SO_REUSEADDR means the next start can
         // succeed *alongside* a server that never came down, so the symptom is a phantom extra
         // server rather than a clean bind failure.
         check(livePort == 0 || awaitPortFree(livePort)) { "a server outlived this test and still holds $livePort" }
-        repositories.clear()
+        leases.clear()
         // Koin is global process state, so a leak here would follow the next test into its own run.
         stopKoin()
         root.deleteRecursively()
     }
 
-    /** Obligation 10: startTransferServer() does not return until the socket accepts. */
     @Test
     fun startDoesNotReturnUntilTheSocketAcceptsAndStopReleasesThePort() = runBlocking {
-        repository.startTransferServer()
+        val held = lease()
         Socket("127.0.0.1", livePort).use { socket ->
             assertTrue(socket.isConnected, "server must accept connections once start returns")
         }
 
-        repository.stopTransferServer()
+        held.release()
         assertPortFree()
     }
 
     /**
-     * Obligation 11: a concurrent second `startTransferServer()` waits for readiness rather than
+     * Obligation 11: a concurrent second lease waits for readiness rather than
      * returning early, including the branch where the first caller's bind fails — the second must
      * observe the failure itself and never report a false "ready".
      *
@@ -197,8 +212,8 @@ class TransferServerLifecycleTest {
         // Held for the whole attempt: a port merely sampled free a moment ago proves nothing.
         val occupied = newRepository(port = blocker.localPort)
         try {
-            val first = async(Dispatchers.Default) { runCatching { occupied.startTransferServer() } }
-            val second = async(Dispatchers.Default) { runCatching { occupied.startTransferServer() } }
+            val first = async(Dispatchers.Default) { runCatching { lease(occupied) } }
+            val second = async(Dispatchers.Default) { runCatching { lease(occupied) } }
             val results = awaitAll(first, second)
             assertTrue(
                 results.all { it.isFailure },
@@ -211,26 +226,26 @@ class TransferServerLifecycleTest {
 
         // The failed attempts must not leave the lease count wedged: once the port is free, a
         // start still succeeds.
-        occupied.startTransferServer()
+        val held = lease(occupied)
         Socket("127.0.0.1", livePort).use { socket ->
             assertTrue(socket.isConnected, "a start after the port frees up must still succeed")
         }
-        occupied.stopTransferServer()
+        held.release()
         assertPortFree()
     }
 
     /** Obligation 12: a start arriving during an in-flight stop still yields a listening server. */
     @Test
     fun startArrivingDuringAnInFlightStopStillYieldsAListeningServer() = runBlocking {
-        repository.startTransferServer()
+        val first = lease()
 
         // Race a stop against a start with no delay between them. Serialised under
         // transferServerLock, so however the two interleave, the end state is well-defined: either
         // the start wins the lock first and rejoins the still-live server, or the stop wins first,
         // actually tears the server down, and the start (unblocked only once that finishes)
         // rebinds. Both outcomes leave a listening server; neither leaves the socket half-torn-down.
-        val stopping = async(Dispatchers.Default) { repository.stopTransferServer() }
-        val starting = async(Dispatchers.Default) { repository.startTransferServer() }
+        val stopping = async(Dispatchers.Default) { first.release() }
+        val starting = async(Dispatchers.Default) { lease() }
         awaitAll(stopping, starting)
 
         Socket("127.0.0.1", livePort).use { socket ->
@@ -244,10 +259,10 @@ class TransferServerLifecycleTest {
      */
     @Test
     fun theFirstOfTwoOverlappingSessionsToFinishDoesNotStopTheServerForTheSecond() = runBlocking {
-        repository.startTransferServer() // session A's lease
-        repository.startTransferServer() // session B's lease, joins A's already-running server
+        val sessionA = lease()
+        val sessionB = lease(artifact = SyncOps.PGP) // joins A's already-running server
 
-        repository.stopTransferServer() // A finishes first and releases its lease
+        sessionA.release() // A finishes first
 
         // B's window is still open. Its server must still be up — this is exactly what the
         // unrefcounted original implementation got wrong: A's stop tore the server down
@@ -260,7 +275,7 @@ class TransferServerLifecycleTest {
             )
         }
 
-        repository.stopTransferServer() // B finishes and releases the last lease
+        sessionB.release() // B finishes and releases the last lease
         assertPortFree()
     }
 
@@ -269,28 +284,23 @@ class TransferServerLifecycleTest {
      * that has *already been cancelled* on every user cancel, every cancelAndJoin restart, and
      * every view-model clear mid-sync. So stopping has to work from a cancelled context.
      *
-     * This is a regression test with teeth: `stopTransferServer` suspends now (it moved to
-     * `stopSuspend` to stop freezing Main for the grace period), and a plain
-     * `withContext(default)` there calls `ensureActive()` and throws *without running its block*
-     * in a cancelled coroutine. The server would then hold the port for the rest of the process
-     * and never release its lease — turning the single most common user action, cancelling a sync,
-     * into a permanent leak. The old blocking stop() had no suspension point and could not fail
-     * this way, so making it suspend is precisely what created the hazard.
+     * This is a regression test with teeth: releasing a lease suspends (the stop moved to
+     * `stopSuspend` to stop freezing Main for the grace period), and a plain `withContext(default)`
+     * there calls `ensureActive()` and throws *without running its block* in a cancelled coroutine.
+     * The server would then hold the port for the rest of the process and never release its lease —
+     * turning the single most common user action, cancelling a sync, into a permanent leak. The old
+     * blocking stop() had no suspension point and could not fail this way, so making it suspend is
+     * precisely what created the hazard.
      */
     @Test
     fun stopFromAnAlreadyCancelledCoroutineStillTearsTheServerDown() = runBlocking {
-        repository.startTransferServer()
+        val held = lease()
         Socket("127.0.0.1", livePort).use { socket ->
             assertTrue(socket.isConnected, "the server must be up before the cancellation path runs")
         }
 
-        // Mirror the production shape exactly: `runSyncSession`'s `onCompletion { if (started)
-        // transferRepository.stopTransferServer() }` calls this bare, with no NonCancellable of
-        // its own - it relies entirely on `stopTransferServer()`'s own internal
-        // `withContext(NonCancellable + ...)` to survive running inside an already-cancelled
-        // collector. Wrapping the call here in the test's own `withContext(NonCancellable)` would
-        // mask exactly the regression this test exists to catch: with that wrapper, a regressed
-        // `stopTransferServer` using a plain `withContext(default)` would still run to completion,
+        // Called bare, as production calls it: a test-side NonCancellable wrapper would mask the
+        // very regression this exists to catch, because its own job is never cancelled.
         // because the wrapper's own job is never cancelled and `ensureActive()` inside it passes -
         // so the test would keep passing with the fix reverted. Calling it bare is what makes the
         // assertion below actually depend on the production NonCancellable staying in place.
@@ -305,12 +315,53 @@ class TransferServerLifecycleTest {
                 entered.complete(Unit)
                 awaitCancellation()
             } finally {
-                repository.stopTransferServer()
+                held.release()
             }
         }
         entered.await()
         job.cancelAndJoin()
 
+        assertPortFree()
+    }
+
+    // #37: a throwing stop used to leave a non-null handle at zero leases, so every later start
+    // took the "already running" branch and never rebound.
+    @Test
+    fun aStopThatThrowsStillLetsTheNextStartBindAgain() = runBlocking {
+        stopFails = true
+        val first = lease()
+        first.release()
+
+        stopFails = false
+        val second = lease()
+        Socket("127.0.0.1", livePort).use { socket ->
+            assertTrue(socket.isConnected, "a failed stop must not wedge every later start")
+        }
+
+        second.release()
+        assertPortFree()
+    }
+
+    // #37's other half: a stop throwing *before* closing orphans a listener only this handle reaches.
+    @Test
+    fun aStopThatThrowsBeforeClosingIsStoppedByTheNextStart() = runBlocking {
+        stopFailsBeforeClosing = true
+        val first = lease()
+        val orphanPort = livePort
+        first.release()
+        assertFalse(
+            awaitPortFree(orphanPort, timeoutMs = 500),
+            "premise: the throwing stop never reached the engine, so it is still listening",
+        )
+
+        stopFailsBeforeClosing = false
+        val second = lease()
+        Socket("127.0.0.1", livePort).use { socket ->
+            assertTrue(socket.isConnected, "the next start must still produce a listening server")
+        }
+        assertTrue(awaitPortFree(orphanPort), "and must close the listener the failed stop left")
+
+        second.release()
         assertPortFree()
     }
 

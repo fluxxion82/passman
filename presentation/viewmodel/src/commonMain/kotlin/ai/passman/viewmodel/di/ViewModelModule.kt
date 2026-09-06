@@ -251,8 +251,7 @@ val viewModelModule = module {
         TransferViewModel(
             transferFile = get(),
             getIpAddress = get(),
-            startTransferServer = get(),
-            stopTransferServer = get(),
+            holdReceiveServer = get(),
             getSyncTargets = get(),
             transferEventPersistence = get(),
             hasStagedVault = get(),

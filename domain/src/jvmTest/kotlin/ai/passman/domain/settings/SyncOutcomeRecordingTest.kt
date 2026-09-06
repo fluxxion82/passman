@@ -23,6 +23,7 @@ import ai.passman.domain.settings.model.ReconcileAction
 import ai.passman.domain.settings.model.SyncLogEntry
 import ai.passman.domain.settings.model.SyncSessionState
 import ai.passman.domain.settings.repository.SyncLogRepository
+import ai.passman.domain.settings.repository.SyncSessionLease
 import ai.passman.domain.settings.repository.TransferRepository
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -70,7 +71,7 @@ class SyncOutcomeRecordingTest {
         val trusted = RecordingTestTrustedDevices(device)
         val sync = SyncPasswords(
             passwordRepository = FakePasswordRepository(
-                push = { transfer.handshake.value = true; Outcome.Success(Unit) },
+                push = { transfer.completeHandshake(); Outcome.Success(Unit) },
                 pull = { Outcome.Success(Unit) },
             ),
             transferRepository = transfer,
@@ -102,7 +103,7 @@ class SyncOutcomeRecordingTest {
             val passwordEvents = InMemoryPasswordEventPersistence(UnconfinedFacade)
             val sync = SyncPasswords(
                 passwordRepository = FakePasswordRepository(
-                    push = { transfer.handshake.value = true; Outcome.Success(Unit) },
+                    push = { transfer.completeHandshake(); Outcome.Success(Unit) },
                     pull = { Outcome.Success(Unit) },
                 ),
                 transferRepository = transfer,
@@ -130,7 +131,7 @@ class SyncOutcomeRecordingTest {
         val trusted = RecordingTestTrustedDevices(PAIRED_DEVICE)
         val sync = SyncPgpKeys(
             pgpRepository = FakePgpRepository(
-                push = { transfer.handshake.value = true; Outcome.Success(Unit) },
+                push = { transfer.completeHandshake(); Outcome.Success(Unit) },
                 pull = { Outcome.Success(Unit) },
             ),
             transferRepository = transfer,
@@ -156,7 +157,7 @@ class SyncOutcomeRecordingTest {
         val trusted = RecordingTestTrustedDevices(PAIRED_DEVICE)
         val sync = SyncKeystores(
             keystoreRepository = FakeKeystoreRepository(
-                push = { transfer.handshake.value = true; Outcome.Success(Unit) },
+                push = { transfer.completeHandshake(); Outcome.Success(Unit) },
                 pull = { Outcome.Success(Unit) },
             ),
             transferRepository = transfer,
@@ -246,7 +247,7 @@ class SyncOutcomeRecordingTest {
         val passwordEvents = InMemoryPasswordEventPersistence(UnconfinedFacade)
         val sync = SyncPasswords(
             passwordRepository = FakePasswordRepository(
-                push = { transfer.handshake.value = true; Outcome.Success(Unit) },
+                push = { transfer.completeHandshake(); Outcome.Success(Unit) },
                 pull = { Outcome.Success(Unit) },
             ),
             transferRepository = transfer,
@@ -308,7 +309,7 @@ class SyncOutcomeRecordingTest {
         val pullStarted = CompletableDeferred<Unit>()
         val sync = SyncPasswords(
             passwordRepository = FakePasswordRepository(
-                push = { transfer.handshake.value = true; Outcome.Success(Unit) },
+                push = { transfer.completeHandshake(); Outcome.Success(Unit) },
                 pull = {
                     pullStarted.complete(Unit)
                     awaitCancellation() // stands in for a pull that is still in flight when cancelled
@@ -446,7 +447,7 @@ class SyncOutcomeRecordingTest {
         val trusted = RecordingTestTrustedDevices(SAME_HOST_DECOY, PAIRED_DEVICE)
         val sync = SyncPasswords(
             passwordRepository = FakePasswordRepository(
-                push = { transfer.handshake.value = true; Outcome.Success(Unit) },
+                push = { transfer.completeHandshake(); Outcome.Success(Unit) },
                 pull = { Outcome.Success(Unit) },
             ),
             transferRepository = transfer,
@@ -518,11 +519,20 @@ private class RecordingTestTrustedDevices(private val devices: List<TrustedDevic
 }
 
 private class RecordingTestTransferRepository : TransferRepository {
-    val handshake = MutableStateFlow(false)
-    override val peerHandshakeComplete: StateFlow<Boolean> get() = handshake
+    private val leases = mutableListOf<MutableStateFlow<Boolean>>()
 
-    override suspend fun startTransferServer() = Unit
-    override suspend fun stopTransferServer() = Unit
+    override suspend fun startTransferServer(artifact: String, peerFingerprint: String?): SyncSessionLease {
+        val handshake = MutableStateFlow(false)
+        leases += handshake
+        return object : SyncSessionLease {
+            override val peerHandshakeComplete: StateFlow<Boolean> get() = handshake
+            override suspend fun release() = Unit
+        }
+    }
+
+    /** Every live lease: these tests drive one session at a time and only care that it releases. */
+    fun completeHandshake() = leases.forEach { it.value = true }
+
     override suspend fun isTransferServerRunning(): Boolean = true
     override suspend fun startPairingServer() = Unit
     override suspend fun stopPairingServer() = Unit

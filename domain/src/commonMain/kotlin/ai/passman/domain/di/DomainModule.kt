@@ -105,8 +105,7 @@ import ai.passman.domain.settings.GoToAppSettings
 import ai.passman.domain.settings.ShareFile
 import ai.passman.domain.settings.StartPairingServer
 import ai.passman.domain.settings.StopPairingServer
-import ai.passman.domain.settings.StartTransferServer
-import ai.passman.domain.settings.StopTransferServer
+import ai.passman.domain.settings.HoldReceiveServer
 import ai.passman.domain.settings.SyncKeystores
 import ai.passman.domain.settings.SyncPasswords
 import ai.passman.domain.settings.SyncPgpKeys
@@ -220,8 +219,7 @@ val domainModule = module {
     single { SetThemeMode(preferences = get()) }
     single { GoToAppSettings(repository = get()) }
     single { TransferFile(passwordRepository = get()) }
-    single { StartTransferServer(service = get()) }
-    single { StopTransferServer(service = get()) }
+    single { HoldReceiveServer(service = get()) }
     single { StartPairingServer(service = get()) }
     single { StopPairingServer(service = get()) }
     single { GetIpAddress(transferRepository = get()) }
