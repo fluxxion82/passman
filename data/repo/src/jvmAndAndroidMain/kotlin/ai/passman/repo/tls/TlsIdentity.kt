@@ -36,6 +36,8 @@ import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 object TlsIdentity {
     const val ALIAS = "passmanTls"
 
+    private const val CLOCK_SKEW_TOLERANCE_MS = 365L * 24 * 60 * 60 * 1_000
+
     /**
      * Normalise a colon-separated, upper-case fingerprint (as produced by the fingerprint service)
      * to the transport's pin form: lower-case hex, no separators.
@@ -60,7 +62,7 @@ object TlsIdentity {
     private fun selfSignedCertificate(privateKey: PrivateKey, publicKey: PublicKey): X509Certificate {
         val name = X500Name("CN=passman-tls")
         val serial = BigInteger(64, SecureRandom())
-        val notBefore = Date(System.currentTimeMillis() - 60_000)
+        val notBefore = Date(System.currentTimeMillis() - CLOCK_SKEW_TOLERANCE_MS)
         val notAfter = Calendar.getInstance().apply { add(Calendar.YEAR, 2) }.time
         val builder = JcaX509v3CertificateBuilder(name, serial, notBefore, notAfter, name, publicKey).apply {
             addExtension(Extension.basicConstraints, true, BasicConstraints(false))
