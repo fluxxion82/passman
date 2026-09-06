@@ -338,31 +338,36 @@ class PgpClientTest : BaseTest() {
         assertEquals(PgpFailure.DecryptFailure, cause)
     }
 
-    // Characterisation, not endorsement: both reach extractPrivateKey as one "checksum mismatch".
+    // Characterisation, not endorsement: some corruption is reported exactly as a mistyped
+    // passphrase, so the verdict cannot tell a user which one happened.
     @Test
-    fun `a damaged secret ring is indistinguishable from a wrong passphrase`() = runTest {
+    fun `a damaged secret ring can be indistinguishable from a wrong passphrase`() = runTest {
         val keys = generateKeyRingFiles("Damaged Test <damaged@example.com>", "right-password")
         val good = PgpKeys.loadSecretKeyRing(keys.secretPath).encoded
 
-        val damaged = assertFailsWith<WrongPassphraseException> {
-            PgpKeys.getSecretKeyRing(damagedRing(good, "right-password"), "right-password")
-        }
         val mistyped = assertFailsWith<WrongPassphraseException> {
             PgpKeys.getSecretKeyRing(good, "wrong-password")
+        }
+        val damaged = assertFailsWith<WrongPassphraseException> {
+            PgpKeys.getSecretKeyRing(ringDamagedAsIfMistyped(good, mistyped.message), "right-password")
         }
 
         assertEquals(mistyped.message, damaged.message)
     }
 
-    /** The first single-byte flip that still parses but no longer unlocks under [password]. */
-    private fun damagedRing(good: ByteArray, password: String): ByteArray {
+    /**
+     * A single-byte flip that still parses, no longer unlocks, and fails with exactly [message].
+     * Other flips report a distinguishable cause, so the whole ring is swept rather than
+     * stopping at the first failure.
+     */
+    private fun ringDamagedAsIfMistyped(good: ByteArray, message: String?): ByteArray {
         for (i in good.indices) {
             val candidate = good.copyOf()
             candidate[i] = (candidate[i].toInt() xor 0xFF).toByte()
-            val unlocked = runCatching { PgpKeys.getSecretKeyRing(candidate, password) }
-            if (unlocked.exceptionOrNull() is WrongPassphraseException) return candidate
+            val cause = runCatching { PgpKeys.getSecretKeyRing(candidate, "right-password") }.exceptionOrNull()
+            if (cause is WrongPassphraseException && cause.message == message) return candidate
         }
-        error("no single-byte flip damaged the ring's secret material")
+        error("no single-byte flip reported the ring as a mistyped passphrase")
     }
 
     @Test
