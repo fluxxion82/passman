@@ -3,12 +3,15 @@ package ai.passman.logging
 /**
  * Drops log events below [minimumPriority] and forwards the rest to [delegate].
  *
- * Release builds use this to keep warnings and errors while discarding debug and verbose
- * output. That matters here beyond noise: debug logging in this app records vault paths,
- * keystore file names and user names — for example "new keystore <user>.pfx at location
- * /data/user/0/.../files/keystore/<user>" — and FileLogger persists those to disk. None of
- * that should survive into a release build, while a warning or error still should, so a
- * failure in the field remains diagnosable.
+ * Nothing in production binds this. It was written for release builds, on the assumption that a
+ * threshold makes warnings and errors safe to ship while debug and verbose output — which records
+ * vault paths, keystore file names and user names — is dropped. That assumption did not survive an
+ * audit of the warning and error sites: they carry account names and vault labels too, and a
+ * threshold filters priority, never content. See
+ * `apps/droid/src/release/kotlin/ai/passman/android/di/BuildTypeModule.kt` for the counts, and for
+ * the redacting sink that is the recommended route if release diagnostics are revisited. Note also
+ * that this filters inside [log], after `KLogger` has already forced the lazy message, so binding
+ * it would cost more than it filters.
  *
  * Filtering lives here rather than in KLogger because KLogger fans out to every registered
  * logger; a per-logger threshold lets one sink stay verbose while another does not.

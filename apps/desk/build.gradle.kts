@@ -196,6 +196,17 @@ tasks.test {
     // SigningConfigurationTest asserts on this file, which is not otherwise an input here — without
     // this, reintroducing the bug it pins changes nothing the cache can see and the result is reused.
     inputs.file("build.gradle.kts").withPathSensitivity(PathSensitivity.RELATIVE)
+    // LoggingModuleTest and ReleaseDiagnosticsTest read source that never reaches this task's
+    // classpath: :apps:droid is not a dependency of this module, and only one of src/debug and
+    // src/prod is compiled per -Ppassman.variant. Whole trees, not the handful of files asserted
+    // on — LoggingModuleTest walks all of both, so a println() planted in any sibling has to
+    // invalidate this task, or it stays UP-TO-DATE and, with the build cache on in CI, FROM-CACHE.
+    // The other roots it walks (domain, data, presentation, logging, k2k) are compile dependencies
+    // and already reach it through the classpath.
+    inputs.dir("src").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.dir(rootProject.file("apps/droid/src")).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.file(rootProject.file("apps/droid/proguard-rules.pro"))
+        .withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 // A packaged distribution must never carry the debug variant: it would point real users at the

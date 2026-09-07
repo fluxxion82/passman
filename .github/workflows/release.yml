@@ -106,8 +106,8 @@ jobs:
         run: rm -f release.keystore
 
       # Draft, so a human decides whether a build Play has not accepted becomes public. mapping.txt
-      # is not attached: a public deobfuscation map for a password manager is not worth the crash
-      # reports it would help read. It goes to Play Console with the bundle.
+      # is not attached separately, but that withholds nothing — the AAB embeds the same map under
+      # BUNDLE-METADATA. Accepted knowingly; see src/release/.../BuildTypeModule.kt.
       - name: Publish draft release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -12,13 +12,11 @@
 #   public *;
 #}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
-
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Release ships no Logger and no crash reporter, so an obfuscated stack trace is all a closed-track
+# crash produces; the rename keeps the retained SourceFile values from naming the real files.
+# Why that is the whole fix, and why the published map is accepted: src/release/.../BuildTypeModule.kt
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
 -dontwarn com.google.errorprone.annotations.CanIgnoreReturnValue
 -dontwarn com.google.errorprone.annotations.CheckReturnValue
 -dontwarn com.google.errorprone.annotations.Immutable
