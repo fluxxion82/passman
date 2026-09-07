@@ -17,6 +17,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -130,6 +131,35 @@ class ChangePasswordViewModelTest {
         assertNull(vm.userMessages.tryReceive().getOrNull())
     }
 
+    /** The second call would carry the passphrase the first one just replaced. */
+    @Test
+    fun `a second tap while the change is running is dropped`() = runTest {
+        coEvery { changePassword.invoke(any()) } returns Outcome.Success(Unit)
+        val vm = newVm()
+        runCurrent()
+
+        vm.onActionClick()
+        vm.onActionClick()
+
+        coVerify(exactly = 1) { changePassword.invoke(any()) }
+    }
+
+    @Test
+    fun `a failed change frees the button to be tried again`() = runTest {
+        coEvery { changePassword.invoke(any()) } returns
+            Outcome.Error("the primary key did not unlock", PgpFailure.WrongPassword)
+        val vm = newVm()
+        runCurrent()
+
+        vm.onActionClick()
+        assertFalse(vm.isSaving.value)
+
+        vm.onOldPasswordChange("the right one")
+        vm.onActionClick()
+
+        coVerify(exactly = 2) { changePassword.invoke(any()) }
+    }
+
     @Test
     fun `an action before the key has loaded never reaches the ring`() = runTest {
         coEvery { getPgpKey.invoke(42L) } returns null
@@ -140,6 +170,7 @@ class ChangePasswordViewModelTest {
 
         coVerify(exactly = 0) { changePassword.invoke(any()) }
         assertNull(vm.navigation.tryReceive().getOrNull())
+        assertFalse(vm.isSaving.value, "the guard wedged the button with no key loaded")
     }
 
     private fun keyPair(): PgpKeyPair {

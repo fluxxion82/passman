@@ -28,6 +28,9 @@ class ChangePasswordViewModel(
 
     val pgpKey = MutableStateFlow<PgpKeyPair?>(null)
 
+    /** A second tap re-runs the change with an old passphrase the ring no longer has. */
+    val isSaving = MutableStateFlow(false)
+
     init {
         viewModelScope.launch {
             pgpKey.emit(getPgpKey(keyId))
@@ -47,8 +50,13 @@ class ChangePasswordViewModel(
     }
 
     fun onActionClick() {
+        if (isSaving.value) return
+        isSaving.value = true
         viewModelScope.launch {
-            val key = pgpKey.value ?: return@launch
+            val key = pgpKey.value ?: run {
+                isSaving.value = false
+                return@launch
+            }
             val outcome = changePassword(
                 ChangePgpKeyPassword.ChangePgpKeyPasswordRequest(
                     keyPair = key,
@@ -58,8 +66,10 @@ class ChangePasswordViewModel(
             )
 
             when (outcome) {
+                // Flag stays up on success: Back is on its way and the old passphrase is spent.
                 is Outcome.Success -> navigation.send(Back)
                 is Outcome.Error -> {
+                    isSaving.value = false
                     KLogger.e { "passphrase change refused: ${outcome.message}" }
                     // A damaged ring reaches BouncyCastle as the same WrongPassword a typo does.
                     userMessages.send(

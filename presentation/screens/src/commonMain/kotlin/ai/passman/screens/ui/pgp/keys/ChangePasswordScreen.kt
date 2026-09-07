@@ -35,6 +35,7 @@ fun ChangePasswordScreen(
 
     val oldPassword = presenter.oldPasswordState.collectAsState().value
     val newPassword = presenter.newPasswordState.collectAsState().value
+    val isSaving = presenter.isSaving.collectAsState().value
 
     ChangePasswordContent(
         oldPassword = oldPassword,
@@ -42,5 +43,6 @@ fun ChangePasswordScreen(
         onOldPasswordChange = presenter::onOldPasswordChange,
         onNewPasswordChange = presenter::onNewPasswordChange,
         onActionClicked = presenter::onActionClick,
+        isSaving = isSaving,
     )
 }

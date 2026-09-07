@@ -35,6 +35,7 @@ fun ChangePasswordContent(
     onNewPasswordChange: (String) -> Unit,
     onActionClicked: () -> Unit,
     modifier: Modifier = Modifier,
+    isSaving: Boolean = false,
 ) {
     var oldPasswordVisible by remember { mutableStateOf(false) }
     var newPasswordVisible by remember { mutableStateOf(false) }
@@ -95,9 +96,10 @@ fun ChangePasswordContent(
         }
 
         PassmanPrimaryButton(
-            text = "Change password",
+            text = if (isSaving) "Changing password…" else "Change password",
             onClick = onActionClicked,
             modifier = Modifier.fillMaxWidth(),
+            enabled = !isSaving,
         )
     }
 }
