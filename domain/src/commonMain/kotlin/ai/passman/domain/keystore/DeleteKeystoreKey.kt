@@ -21,10 +21,12 @@ class DeleteKeystoreKey(
             name = param.keystoreName,
             password = param.keystorePassword,
             keyAlias = param.keystoreKeyAlias,
-        ).also {
-            keystoreEventPersistence.update(
-                KeystoreEvent.DeletedKeystoreKey(param.keystorePath, param.keystoreKeyAlias)
-            )
+        ).also { deleted ->
+            if (deleted) {
+                keystoreEventPersistence.update(
+                    KeystoreEvent.DeletedKeystoreKey(param.keystorePath, param.keystoreKeyAlias)
+                )
+            }
         }
     }
 }

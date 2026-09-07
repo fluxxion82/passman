@@ -1,0 +1,240 @@
+package ai.passman.domain.pgp
+
+import ai.passman.domain.base.model.Outcome
+import ai.passman.domain.pgp.exception.PgpFailure
+import ai.passman.domain.pgp.model.PgpEvent
+import ai.passman.domain.pgp.model.PgpKey
+import ai.passman.domain.pgp.model.PgpKeyAlgorithm
+import ai.passman.domain.pgp.model.PgpKeyPair
+import ai.passman.domain.pgp.model.PgpKeyType
+import ai.passman.domain.pgp.model.SubKeyAction
+import ai.passman.domain.pgp.model.UserId
+import ai.passman.domain.pgp.model.UserIdAction
+import ai.passman.domain.pgp.persistence.PgpEventPersistence
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.test.runTest
+
+/**
+ * The PGP half of the contract [ai.passman.domain.password.PasswordWriteEventsTest] pins for
+ * passwords. `GetAllPgpKeys` reloads on a `PgpEvent`, so an unconditional emit re-parses every key
+ * ring on disk to redraw an unchanged list. The event fires iff the repository reports success.
+ */
+class PgpWriteEventsTest {
+
+    private val events = RecordingEvents()
+
+    // ------------------------------------------------------------------ create
+
+    @Test
+    fun `a created key pair emits KeyCreated`() = runTest {
+        val repository = FakePgpRepository(keyCreate = { Outcome.Success("FINGERPRINT") })
+
+        val outcome = CreatePgpKeyPair(repository, events).invoke(createRequest())
+
+        assertEquals("FINGERPRINT", assertIs<Outcome.Success<String>>(outcome).value)
+        assertEquals(listOf<PgpEvent>(PgpEvent.KeyCreated), events.recorded)
+    }
+
+    @Test
+    fun `a key pair that could not be created emits nothing`() = runTest {
+        val repository = FakePgpRepository(
+            keyCreate = { Outcome.Error("unsupported curve", PgpFailure.GeneralPgpError("unsupported curve")) },
+        )
+
+        val outcome = CreatePgpKeyPair(repository, events).invoke(createRequest())
+
+        assertIs<Outcome.Error>(outcome)
+        assertEquals(emptyList(), events.recorded, "nothing was written for a key list to pick up")
+    }
+
+    // ------------------------------------------------------------------ import
+
+    @Test
+    fun `an imported ring emits KeyCreated`() = runTest {
+        val repository = FakePgpRepository(keyImport = { Outcome.Success(Unit) })
+
+        val outcome = ImportPgpKey(repository, events).invoke("/picked/ring.asc")
+
+        assertIs<Outcome.Success<Unit>>(outcome)
+        assertEquals(listOf<PgpEvent>(PgpEvent.KeyCreated), events.recorded)
+    }
+
+    @Test
+    fun `a refused import emits nothing`() = runTest {
+        val repository = FakePgpRepository(keyImport = { Outcome.Error("not a ring", PgpFailure.ImportKeyFailure) })
+
+        val outcome = ImportPgpKey(repository, events).invoke("/picked/holiday.jpg")
+
+        assertIs<Outcome.Error>(outcome)
+        assertEquals(emptyList(), events.recorded)
+    }
+
+    // ------------------------------------------------------------------ change passphrase
+
+    @Test
+    fun `a changed passphrase emits KeyModified`() = runTest {
+        val repository = FakePgpRepository(passwordChange = { Outcome.Success(Unit) })
+
+        val outcome = ChangePgpKeyPassword(repository, events).invoke(
+            ChangePgpKeyPassword.ChangePgpKeyPasswordRequest("old", "new", keyPair()),
+        )
+
+        assertIs<Outcome.Success<Unit>>(outcome)
+        assertEquals(listOf<PgpEvent>(PgpEvent.KeyModified), events.recorded)
+    }
+
+    /** The commonest failure on this screen, and the one that used to reload the whole key list. */
+    @Test
+    fun `a wrong passphrase emits nothing`() = runTest {
+        val repository = FakePgpRepository(
+            passwordChange = { Outcome.Error("the passphrase did not unlock this key", PgpFailure.WrongPassword) },
+        )
+
+        val outcome = ChangePgpKeyPassword(repository, events).invoke(
+            ChangePgpKeyPassword.ChangePgpKeyPasswordRequest("typo", "new", keyPair()),
+        )
+
+        assertIs<Outcome.Error>(outcome)
+        assertEquals(emptyList(), events.recorded, "the ring on disk still has the old passphrase")
+    }
+
+    // ------------------------------------------------------------------ add subkey
+
+    @Test
+    fun `an added subkey emits KeyCreated`() = runTest {
+        val repository = FakePgpRepository(subKeyAdd = { Outcome.Success(Unit) })
+
+        val outcome = AddSubKey(repository, events).invoke(addSubKeyRequest())
+
+        assertIs<Outcome.Success<Unit>>(outcome)
+        assertEquals(listOf<PgpEvent>(PgpEvent.KeyCreated), events.recorded)
+    }
+
+    @Test
+    fun `a subkey that could not be added emits nothing`() = runTest {
+        val repository = FakePgpRepository(
+            subKeyAdd = { Outcome.Error("could not unlock the ring", PgpFailure.AddSubKeyFailure) },
+        )
+
+        val outcome = AddSubKey(repository, events).invoke(addSubKeyRequest())
+
+        assertIs<Outcome.Error>(outcome)
+        assertEquals(emptyList(), events.recorded)
+    }
+
+    // ------------------------------------------------------------------ modify subkey
+
+    @Test
+    fun `a revoked subkey emits KeyModified`() = runTest {
+        val repository = FakePgpRepository(subKeyModify = { Outcome.Success(Unit) })
+
+        val outcome = ModifySubKey(repository, events).invoke(modifySubKeyRequest())
+
+        assertIs<Outcome.Success<Unit>>(outcome)
+        assertEquals(listOf<PgpEvent>(PgpEvent.KeyModified), events.recorded)
+    }
+
+    @Test
+    fun `a subkey change that did not land emits nothing`() = runTest {
+        val repository = FakePgpRepository(
+            subKeyModify = { Outcome.Error("could not unlock the ring", PgpFailure.RevokeSubKeyFailure) },
+        )
+
+        val outcome = ModifySubKey(repository, events).invoke(modifySubKeyRequest())
+
+        assertIs<Outcome.Error>(outcome)
+        assertEquals(emptyList(), events.recorded)
+    }
+
+    // ------------------------------------------------------------------ user id
+
+    @Test
+    fun `an added user id emits UserIdModification`() = runTest {
+        val repository = FakePgpRepository(userIdModify = { Outcome.Success(Unit) })
+
+        val outcome = UpdateUserId(repository, events).invoke(updateUserIdRequest())
+
+        assertIs<Outcome.Success<Unit>>(outcome)
+        assertEquals(listOf<PgpEvent>(PgpEvent.UserIdModification), events.recorded)
+    }
+
+    @Test
+    fun `a user id change that did not land emits nothing`() = runTest {
+        val repository = FakePgpRepository(
+            userIdModify = { Outcome.Error("could not unlock the ring", PgpFailure.AddUserIdFailure) },
+        )
+
+        val outcome = UpdateUserId(repository, events).invoke(updateUserIdRequest())
+
+        assertIs<Outcome.Error>(outcome)
+        assertEquals(emptyList(), events.recorded)
+    }
+
+    // ------------------------------------------------------------------ fixtures
+
+    private fun createRequest() = CreatePgpKeyPair.CreatePgpKey(
+        name = "Ada",
+        email = "ada@example.com",
+        algorithm = PgpKeyAlgorithm.ED25519,
+        length = 256,
+        expirationSeconds = 0L,
+        password = "pw",
+    )
+
+    private fun addSubKeyRequest() = AddSubKey.AddSubKeyRequest(
+        keyPair = keyPair(),
+        password = "pw",
+        algorithm = PgpKeyAlgorithm.ED25519,
+        length = 256,
+        expirationSeconds = 0L,
+    )
+
+    private fun modifySubKeyRequest() = ModifySubKey.ModifySubkeyRequest(
+        keyPair = keyPair(),
+        password = "pw",
+        subKeyId = "99",
+        action = SubKeyAction.REVOKE,
+    )
+
+    private fun updateUserIdRequest() = UpdateUserId.UpdateUserIdRequest(
+        keyPair = keyPair(),
+        password = "pw",
+        userId = UserId(name = "Ada", email = "ada@example.com", isRevoked = false),
+        userIdAction = UserIdAction.ADD,
+    )
+
+    private fun keyPair(): PgpKeyPair {
+        val publicKey = PgpKey(
+            fileName = "ada_public_ring.asc",
+            path = "/keys/ada_public_ring.asc",
+            type = PgpKeyType.Public,
+            keyId = 42L,
+            creationTime = 0L,
+            expirationTime = null,
+            isRevoked = false,
+            algorithm = "EDDSA",
+            bitStrength = 256,
+            userIds = listOf(UserId(name = "Ada", email = "ada@example.com", isRevoked = false)),
+            fingerprint = "ABCD",
+            isMaster = true,
+            isSigningKey = true,
+            isEncryptionKey = false,
+        )
+        return PgpKeyPair(
+            publicKey = publicKey,
+            secretKey = publicKey.copy(type = PgpKeyType.Secret, path = "/keys/ada_secret_ring.asc"),
+        )
+    }
+
+    private class RecordingEvents : PgpEventPersistence {
+        val recorded = mutableListOf<PgpEvent>()
+        override fun events(): SharedFlow<PgpEvent> = MutableSharedFlow()
+        override suspend fun update(event: PgpEvent) {
+            recorded += event
+        }
+    }
+}

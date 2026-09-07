@@ -27,6 +27,12 @@ class FakePgpRepository(
     private val decryptFile: (path: String) -> Outcome<String> = { unsupported("decryptPgpFile") },
     private val importDeveloperKey: (force: Boolean) -> Outcome<Boolean> = { unsupported("importBundledDeveloperKey") },
     private val keys: suspend () -> List<PgpKeyPair> = { unsupported("getKeys") },
+    private val keyCreate: (name: String) -> Outcome<String> = { unsupported("createPgpKey") },
+    private val keyImport: (path: String) -> Outcome<Unit> = { unsupported("importPgpFile") },
+    private val passwordChange: (oldPassword: String) -> Outcome<Unit> = { unsupported("changeKeyPassword") },
+    private val subKeyAdd: (algorithm: PgpKeyAlgorithm) -> Outcome<Unit> = { unsupported("addSubKey") },
+    private val subKeyModify: (action: SubKeyAction) -> Outcome<Unit> = { unsupported("modifySubKey") },
+    private val userIdModify: (action: UserIdAction) -> Outcome<Unit> = { unsupported("modifyUserId") },
     private val push: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pushPgpKeys") },
     private val pull: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pullPgpKeys") },
 ) : PgpRepository {
@@ -34,6 +40,12 @@ class FakePgpRepository(
     val encryptCalls = mutableListOf<Pair<String, String>>()
     val decryptCalls = mutableListOf<Triple<String, String, String>>()
     val importDeveloperKeyCalls = mutableListOf<Boolean>()
+    val keyCreateCalls = mutableListOf<String>()
+    val keyImportCalls = mutableListOf<String>()
+    val passwordChangeCalls = mutableListOf<Pair<String, String>>()
+    val subKeyAddCalls = mutableListOf<PgpKeyAlgorithm>()
+    val subKeyModifyCalls = mutableListOf<Pair<String, SubKeyAction>>()
+    val userIdModifyCalls = mutableListOf<Pair<UserId, UserIdAction>>()
 
     override suspend fun encryptPgpMessage(plainText: String, publicKeyPath: String): Outcome<String> {
         encryptCalls += plainText to publicKeyPath
@@ -75,7 +87,10 @@ class FakePgpRepository(
         algorithm: PgpKeyAlgorithm,
         length: Int,
         expiration: Long,
-    ): Outcome<String> = unsupported("createPgpKey")
+    ): Outcome<String> {
+        keyCreateCalls += name
+        return keyCreate(name)
+    }
 
     override suspend fun clearSign(plainText: String, privateKeyPath: String, keyPassword: String): Outcome<String> =
         unsupported("clearSign")
@@ -136,7 +151,10 @@ class FakePgpRepository(
         password: String,
         userId: UserId,
         userIdAction: UserIdAction,
-    ): Outcome<Unit> = unsupported("modifyUserId")
+    ): Outcome<Unit> {
+        userIdModifyCalls += userId to userIdAction
+        return userIdModify(userIdAction)
+    }
 
     override suspend fun addSubKey(
         keyPair: PgpKeyPair,
@@ -144,14 +162,20 @@ class FakePgpRepository(
         algorithm: PgpKeyAlgorithm,
         length: Int,
         expiration: Long,
-    ): Outcome<Unit> = unsupported("addSubKey")
+    ): Outcome<Unit> {
+        subKeyAddCalls += algorithm
+        return subKeyAdd(algorithm)
+    }
 
     override suspend fun modifySubKey(
         keyPair: PgpKeyPair,
         password: String,
         subKeyId: String,
         action: SubKeyAction,
-    ): Outcome<Unit> = unsupported("modifySubKey")
+    ): Outcome<Unit> {
+        subKeyModifyCalls += subKeyId to action
+        return subKeyModify(action)
+    }
 
     override suspend fun changeKeyExpiry(keyPair: PgpKeyPair, password: String, newExpiry: Long) =
         unsupported("changeKeyExpiry")
@@ -163,9 +187,15 @@ class FakePgpRepository(
         keyPair: PgpKeyPair,
         oldPassword: String,
         newPassword: String,
-    ): Outcome<Unit> = unsupported("changeKeyPassword")
+    ): Outcome<Unit> {
+        passwordChangeCalls += oldPassword to newPassword
+        return passwordChange(oldPassword)
+    }
 
-    override suspend fun importPgpFile(path: String): Outcome<Unit> = unsupported("importPgpFile")
+    override suspend fun importPgpFile(path: String): Outcome<Unit> {
+        keyImportCalls += path
+        return keyImport(path)
+    }
     override suspend fun importBundledDeveloperKey(force: Boolean): Outcome<Boolean> {
         importDeveloperKeyCalls += force
         return importDeveloperKey(force)

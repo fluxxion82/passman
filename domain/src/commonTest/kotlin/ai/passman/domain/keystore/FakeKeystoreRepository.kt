@@ -21,12 +21,18 @@ class FakeKeystoreRepository(
         { unsupported("createKeyStore") },
     private val delete: (path: String, name: String, password: String) -> Boolean =
         { _, _, _ -> unsupported("deleteKeystore") },
+    private val deleteKey: (keyAlias: String) -> Boolean = { unsupported("deleteKeystoreKey") },
+    private val import: (filepath: String) -> Outcome<Unit> = { unsupported("importKeystoreFile") },
+    private val update: (newKeyAlias: String?) -> Outcome<Unit> = { unsupported("updateKeystore") },
     private val push: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pushKeystores") },
     private val pull: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pullKeystores") },
 ) : KeystoreRepository {
 
     val createRequests = mutableListOf<CreateKeyStore.CreateRequest>()
     val deleteCalls = mutableListOf<Triple<String, String, String>>()
+    val deleteKeyCalls = mutableListOf<String>()
+    val importCalls = mutableListOf<String>()
+    val updateCalls = mutableListOf<String?>()
     var keyStoreClears = 0
         private set
 
@@ -42,7 +48,11 @@ class FakeKeystoreRepository(
         return delete(path, name, password)
     }
 
-    override suspend fun importKeystoreFile(filepath: String): Outcome<Unit> = unsupported("importKeystoreFile")
+    override suspend fun importKeystoreFile(filepath: String): Outcome<Unit> {
+        importCalls += filepath
+        return import(filepath)
+    }
+
     override suspend fun loadKeystore(path: String, name: String): KeystoreLookup = load(path, name)
     override suspend fun getAliases(path: String, keystoreName: String, password: String): Outcome<List<KeystoreKey>> =
         unsupported("getAliases")
@@ -55,9 +65,16 @@ class FakeKeystoreRepository(
         newKeyAlias: String?,
         newKeyPassword: String?,
         newKeyAlgo: KeystoreKeyAlgorithm?,
-    ): Outcome<Unit> = unsupported("updateKeystore")
-    override suspend fun deleteKeystoreKey(path: String, name: String, password: String, keyAlias: String): Boolean =
-        unsupported("deleteKeystoreKey")
+    ): Outcome<Unit> {
+        updateCalls += newKeyAlias
+        return update(newKeyAlias)
+    }
+
+    override suspend fun deleteKeystoreKey(path: String, name: String, password: String, keyAlias: String): Boolean {
+        deleteKeyCalls += keyAlias
+        return deleteKey(keyAlias)
+    }
+
     override suspend fun encryptText(
         keystorePath: String,
         keystoreName: String,

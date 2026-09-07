@@ -2,6 +2,7 @@ package ai.passman.domain.pgp
 
 import ai.passman.domain.base.Usecase
 import ai.passman.domain.base.model.Outcome
+import ai.passman.domain.base.model.isSuccessful
 import ai.passman.domain.pgp.model.PgpEvent
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.UserId
@@ -20,8 +21,8 @@ class UpdateUserId(
         val userIdAction: UserIdAction,
     )
     override suspend fun invoke(param: UpdateUserIdRequest): Outcome<Unit> {
-        return pgpRepository.modifyUserId(param.keyPair, param.password, param.userId, param.userIdAction).also {
-            pgpEventPersistence.update(PgpEvent.UserIdModification)
+        return pgpRepository.modifyUserId(param.keyPair, param.password, param.userId, param.userIdAction).also { outcome ->
+            if (outcome.isSuccessful()) pgpEventPersistence.update(PgpEvent.UserIdModification)
         }
     }
 }

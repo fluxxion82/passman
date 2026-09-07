@@ -2,6 +2,7 @@ package ai.passman.domain.keystore
 
 import ai.passman.domain.base.Usecase
 import ai.passman.domain.base.model.Outcome
+import ai.passman.domain.base.model.isSuccessful
 import ai.passman.domain.keystore.model.KeystoreEvent
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
 import ai.passman.domain.keystore.persistence.KeystoreEventPersistence
@@ -27,8 +28,8 @@ class AddKeystoreKey(
             newKeyAlias = param.newKeyAlias,
             newKeyPassword = param.newKeyPassword,
             newKeyAlgo = param.newKeyAlgo,
-        ).also {
-            keystoreEventPersistence.update(KeystoreEvent.Updated)
+        ).also { outcome ->
+            if (outcome.isSuccessful()) keystoreEventPersistence.update(KeystoreEvent.Updated)
         }
     }
 }
