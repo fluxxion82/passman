@@ -663,15 +663,13 @@ class HybridKeyManagerTest {
                 "a caller may lose the claim and get null, but must never hold a key the disk does not",
             )
         }
-        // Split in two on purpose. `listFiles()` returns null when the path is not a directory, and
-        // `.orEmpty()` used to collapse that into the same "[]" as a genuinely empty directory — which
-        // is exactly the shape this test failed with once, on 2026-08-21, in a full `projectTest` run
-        // and never since (not in ~10 subsequent full and isolated runs). The message could not say
-        // which of the two had happened, so the cause is still unknown.
-        //
-        // Reading `hybrid.key` two lines above had just succeeded, so the directory existed then. If
-        // this fires again, the first assertion says whether it stopped being a directory rather than
-        // leaving the next person to re-derive that from a bare "[]".
+        // Split in two on purpose. `listFiles()` returns null both when the path is not a directory
+        // and when it cannot be traversed, and `.orEmpty()` collapsed either into the same "[]" as a
+        // genuinely empty one — the shape this test failed with on 2026-08-21. It was the second: both
+        // racers persist through `SecureFiles.ownerOnlyDir`, which approximated 0700 with six
+        // `File.setX` calls and so passed through a moment with no permissions at all. `1c1829d`
+        // measured 530 null `listFiles()` in three seconds of that helper and replaced it with one
+        // `setPosixFilePermissions`, so the window is gone; the split stays because it names the cause.
         val accountDir = keyFile().parentFile
         val listing = accountDir.listFiles()
         assertNotNull(
