@@ -5,15 +5,18 @@ import ai.passman.crypto.CryptoKey
 import ai.passman.crypto.CryptoService
 import ai.passman.crypto.EnvelopeCodec
 import ai.passman.crypto.JvmCryptoService
+import ai.passman.crypto.ProviderOrder
+import ai.passman.crypto.TestRsaKeys
 import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.crypto.keyring.KeyringEnvelope
 import ai.passman.crypto.keyring.KeyringSubkeys
 import java.security.GeneralSecurityException
-import java.security.KeyPairGenerator
 import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -51,9 +54,16 @@ class PasswordVaultCipherTest {
     private val cryptoService = RecordingCryptoService()
     private val cipher = PasswordVaultCipher(cryptoService)
 
-    private val rsa = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+    private val rsa = TestRsaKeys.primary
     private val rsaPublic = CryptoKey(rsa.public)
     private val rsaPrivate = CryptoKey(rsa.private)
+
+    // Production's order, established per test and handed straight back — see [ProviderOrder].
+    @BeforeTest
+    fun pinTheProductionProviderOrder() = ProviderOrder.pinBouncyCastleFirst()
+
+    @AfterTest
+    fun restoreTheProviderOrder() = ProviderOrder.restore()
 
     private fun sessionKey(material: ByteArray = ByteArray(32).also { random.nextBytes(it) }) =
         VaultSessionKey(material)
@@ -426,24 +436,20 @@ class PasswordVaultCipherTest {
         // bytes are a perfectly well-formed envelope, and — as VaultFailure.Tampered now says — it is
         // the key that is wrong here, not the vault.
         val legacy = CryptoEnvelope.encrypt("secret".encodeToByteArray(), rsa.public)
-        val other = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
-        assertFailsWith<VaultFailure.Tampered> {
-            cipher.decryptVault(legacy, sessionKey(), legacyPrivateKey = { CryptoKey(other.private) })
+        assertFailsWith<VaultFailure.Tampered> { openWithTheOtherAccountsKey(legacy) }
+        BouncyCastleRegistry.demoted {
+            assertFailsWith<VaultFailure.Tampered> { openWithTheOtherAccountsKey(legacy) }
         }
     }
 
     @Test
     fun aWrappedKeyAtOrAboveTheReadersModulusIsReportedAsTampered() {
-        // The other half of the same restore. BouncyCastle, which production installs at provider
-        // slot 1, refuses this input unchecked, and Malformed told the user to restore an intact vault.
-        BouncyCastleRegistry.ensureRegistered()
-        val error = assertFailsWith<VaultFailure.Tampered> {
-            cipher.decryptVault(wrappedKeyAboveAnyModulus(), sessionKey(), legacyPrivateKey = { rsaPrivate })
+        // The other half of the same restore, and the branch the two provider orders disagree on.
+        val envelope = wrappedKeyAboveAnyModulus()
+        assertIs<RuntimeCryptoException>(tamperedCauseOf(envelope), "BouncyCastle at slot 1")
+        BouncyCastleRegistry.demoted {
+            assertIs<GeneralSecurityException>(tamperedCauseOf(envelope), "the JDK providers alone")
         }
-        assertIs<RuntimeCryptoException>(
-            error.cause,
-            "the unchecked branch is the one under test; a checked cause means it never ran",
-        )
     }
 
     @Test
@@ -686,6 +692,18 @@ class PasswordVaultCipherTest {
     }
 
     // --- Helpers --------------------------------------------------------------------------------
+
+    private fun openWithTheOtherAccountsKey(envelope: ByteArray) =
+        cipher.decryptVault(
+            envelope,
+            sessionKey(),
+            legacyPrivateKey = { CryptoKey(TestRsaKeys.other.private) },
+        )
+
+    private fun tamperedCauseOf(envelope: ByteArray): Throwable? =
+        assertFailsWith<VaultFailure.Tampered> {
+            cipher.decryptVault(envelope, sessionKey(), legacyPrivateKey = { rsaPrivate })
+        }.cause
 
     // Wrapped key 2^2048-1, above every 2048-bit modulus: what a wrong identity store produces.
     private fun wrappedKeyAboveAnyModulus(): ByteArray {

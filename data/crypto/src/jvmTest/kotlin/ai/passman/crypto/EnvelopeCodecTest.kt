@@ -1,6 +1,5 @@
 package ai.passman.crypto
 
-import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.AEADBadTagException
@@ -23,7 +22,7 @@ import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters
 
 class EnvelopeCodecTest {
-    private val rsa = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+    private val rsa = TestRsaKeys.primary
     private val hybrid = HybridKem.generateKeyPair()
 
     @Test

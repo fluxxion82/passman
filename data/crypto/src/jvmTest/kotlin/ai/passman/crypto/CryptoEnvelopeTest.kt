@@ -1,20 +1,30 @@
 package ai.passman.crypto
 
-import java.security.KeyPairGenerator
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import javax.crypto.AEADBadTagException
 import javax.crypto.BadPaddingException
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.bouncycastle.crypto.DataLengthException
 
 class CryptoEnvelopeTest {
 
-    private val keyPair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+    private val keyPair = TestRsaKeys.primary
     private val pub = keyPair.public
     private val priv = keyPair.private
+
+    // Production's order, established per test and handed straight back — see [ProviderOrder].
+    @BeforeTest
+    fun pinTheProductionProviderOrder() = ProviderOrder.pinBouncyCastleFirst()
+
+    @AfterTest
+    fun restoreTheProviderOrder() = ProviderOrder.restore()
 
     @Test
     fun v2_roundTrips() {
@@ -70,11 +80,22 @@ class CryptoEnvelopeTest {
 
     @Test
     fun wrongKey_failsToDecrypt() {
-        val other = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
         val env = CryptoEnvelope.encrypt("secret".encodeToByteArray(), pub)
-        // The wrong RSA key fails the OAEP unwrap before AES-GCM ever runs; AEADBadTagException is a
-        // subclass, so this also holds if a provider surfaces the failure at the tag instead.
-        assertFailsWith<BadPaddingException> { CryptoEnvelope.decrypt(env, other.private) }
+        // The wrong RSA key fails the OAEP unwrap before AES-GCM ever runs, and AEADBadTagException is
+        // a subclass. Demoted: BouncyCastle refuses part of this population unchecked - sibling below.
+        BouncyCastleRegistry.demoted {
+            assertFailsWith<BadPaddingException> {
+                CryptoEnvelope.decrypt(env, TestRsaKeys.other.private)
+            }
+        }
+    }
+
+    @Test
+    fun wrongKeyAtOrAboveTheModulus_failsUncheckedUnderBouncyCastle() {
+        val env = CryptoEnvelope.encrypt("secret".encodeToByteArray(), pub)
+        val wrappedKeyLength = ((env[6].toInt() and 0xFF) shl 8) or (env[7].toInt() and 0xFF)
+        val overModulus = env.copyOf().also { it.fill(0xFF.toByte(), 8, 8 + wrappedKeyLength) }
+        assertFailsWith<DataLengthException> { CryptoEnvelope.decrypt(overModulus, priv) }
     }
 
     @Test
