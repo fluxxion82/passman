@@ -4,10 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 
-/**
- * Stands in for the foreground activity [ActivityProvider] hands the chooser to, and keeps the
- * Intent instead of launching it — the share sheet is a system UI no test can dismiss reliably.
- */
+/** Stands in for the foreground activity, keeping the chooser Intent instead of launching it. */
 class ShareCaptureActivity : Activity() {
 
     @Volatile

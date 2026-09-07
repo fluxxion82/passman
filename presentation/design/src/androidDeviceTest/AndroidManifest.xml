@@ -6,5 +6,8 @@
             android:authorities="${applicationId}.stubdocs"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <activity
+            android:name="ai.passman.design.core.PickerHostActivity"
+            android:exported="false" />
     </application>
 </manifest>

@@ -38,14 +38,8 @@ import org.junit.runner.RunWith
 
 private const val PAYLOAD = "decrypted-plaintext"
 
-/**
- * The Save affordance on a crypt output, end to end: filesDir/crypt through the real
- * [AndroidSettingsService] to a content URI another process reads.
- *
- * Only a device can answer any of it. The authority is a manifest merge result, the roots come
- * from a packaged resource, and "another process" means a second uid — the shell's — actually
- * being let through by a grant.
- */
+// The Save affordance end to end. Only a device answers it: the authority is a manifest merge
+// result, and "another process" means the shell's uid being let through by a grant.
 @RunWith(AndroidJUnit4::class)
 class CryptOutputShareTest {
 
