@@ -338,7 +338,7 @@ fun NavGraphBuilder.pgpGraph(
         }
         val route: PgpChangePassword = backStackEntry.toRoute()
         val presenter: ChangePasswordViewModel = koinViewModel(parameters = { parametersOf(route.keyId.toLong()) })
-        ChangePasswordScreen(navController, presenter)
+        ChangePasswordScreen(navController, presenter, snackbarHostState)
     }
 
     dialog<PgpConfirmDelete> { backStackEntry ->

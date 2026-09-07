@@ -1,8 +1,10 @@
 package ai.passman.viewmodel.pgp.keys
 
-import ai.passman.domain.base.model.isSuccessful
+import ai.passman.logging.KLogger
+import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.ChangePgpKeyPassword
 import ai.passman.domain.pgp.GetPgpKey
+import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.viewmodel.base.BaseViewModel
 import ai.passman.viewvo.navigation.Back
@@ -19,6 +21,7 @@ class ChangePasswordViewModel(
     private val changePassword: ChangePgpKeyPassword,
 ): BaseViewModel() {
     val navigation = Channel<PgpChangePasswordNavigation>(Channel.RENDEZVOUS)
+    val userMessages = Channel<String>(Channel.BUFFERED)
 
     val oldPasswordState = MutableStateFlow("")
     val newPasswordState = MutableStateFlow("")
@@ -54,8 +57,19 @@ class ChangePasswordViewModel(
                 )
             )
 
-            if (outcome.isSuccessful()) {
-                navigation.send(Back)
+            when (outcome) {
+                is Outcome.Success -> navigation.send(Back)
+                is Outcome.Error -> {
+                    KLogger.e { "passphrase change refused: ${outcome.message}" }
+                    // A damaged ring reaches BouncyCastle as the same WrongPassword a typo does.
+                    userMessages.send(
+                        if (outcome.cause == PgpFailure.WrongPassword) {
+                            "That passphrase did not unlock this key — the password was not changed"
+                        } else {
+                            "Couldn't change the password: ${outcome.message}"
+                        }
+                    )
+                }
             }
         }
     }

@@ -3,6 +3,7 @@ package ai.passman.screens.ui.pgp.keys
 import ai.passman.design.pgp.ChangePasswordContent
 import ai.passman.viewvo.navigation.Back
 import ai.passman.viewmodel.pgp.keys.ChangePasswordViewModel
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -11,7 +12,11 @@ import androidx.navigation.NavController
 import kotlinx.coroutines.flow.receiveAsFlow
 
 @Composable
-fun ChangePasswordScreen(navController: NavController, presenter: ChangePasswordViewModel) {
+fun ChangePasswordScreen(
+    navController: NavController,
+    presenter: ChangePasswordViewModel,
+    snackbarHostState: SnackbarHostState,
+) {
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(scope) {
@@ -19,6 +24,12 @@ fun ChangePasswordScreen(navController: NavController, presenter: ChangePassword
             when (event) {
                 Back -> navController.navigateUp()
             }
+        }
+    }
+
+    LaunchedEffect(presenter) {
+        presenter.userMessages.receiveAsFlow().collect { message ->
+            snackbarHostState.showSnackbar(message)
         }
     }
 

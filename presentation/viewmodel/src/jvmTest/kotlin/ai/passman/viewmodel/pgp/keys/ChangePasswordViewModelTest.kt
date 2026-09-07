@@ -95,6 +95,11 @@ class ChangePasswordViewModelTest {
             vm.onActionClick()
 
             assertNull(vm.navigation.tryReceive().getOrNull(), "closing on: $message")
+            assertEquals(
+                "That passphrase did not unlock this key — the password was not changed",
+                vm.userMessages.tryReceive().getOrNull(),
+                "silent on: $message",
+            )
         }
     }
 
@@ -108,6 +113,21 @@ class ChangePasswordViewModelTest {
         vm.onActionClick()
 
         assertNull(vm.navigation.tryReceive().getOrNull())
+        assertEquals(
+            "Couldn't change the password: the ring could not be rewritten",
+            vm.userMessages.tryReceive().getOrNull(),
+        )
+    }
+
+    @Test
+    fun `a change that worked says nothing`() = runTest {
+        coEvery { changePassword.invoke(any()) } returns Outcome.Success(Unit)
+        val vm = newVm()
+        runCurrent()
+
+        vm.onActionClick()
+
+        assertNull(vm.userMessages.tryReceive().getOrNull())
     }
 
     @Test
