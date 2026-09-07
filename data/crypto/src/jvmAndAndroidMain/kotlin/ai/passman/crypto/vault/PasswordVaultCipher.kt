@@ -10,6 +10,7 @@ import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import org.bouncycastle.crypto.RuntimeCryptoException
 
 /**
  * JVM/Android [VaultCipher]: suite-5 vault envelopes plus the keyring operations that gate them.
@@ -171,12 +172,13 @@ class PasswordVaultCipher(
      * Everything that is not suite 5: the legacy v1 JSON blobs and v2 RSA-OAEP envelopes the
      * [CryptoService] path still reads — and nothing else.
      *
-     * Every exit is a [VaultFailure]. `CryptoService.decryptBytes` throws three different untyped
+     * Every exit is a [VaultFailure]. `CryptoService.decryptBytes` throws four different untyped
      * things at this boundary, all of them reachable in production and none of them nameable from
      * `commonMain`: `AEADBadTagException` for a corrupt v2 envelope, `BadPaddingException` for the
      * wrong legacy RSA key, and `JsonDecodingException` for a file that is not a legacy envelope at
      * all. Task 5 runs this on every migration read, so leaving any of them untranslated means a
-     * corrupt or mispaired legacy vault crashes the migration.
+     * corrupt or mispaired legacy vault crashes the migration. The fourth is BouncyCastle's unchecked
+     * `DataLengthException`, for a wrapped key at or above the wrong RSA key's own modulus.
      */
     private fun decryptLegacy(ciphertext: ByteArray, legacyPrivateKey: () -> CryptoKey?): UnlockedVault {
         // A "PMNV" header carrying version 1 and a suite this build does not know is a *forward*
@@ -211,9 +213,14 @@ class PasswordVaultCipher(
             // mismatch!", "Decryption error") that carries no file content, so keeping the cause is
             // safe and preserves the stack trace.
             throw VaultFailure.Tampered("the legacy vault envelope failed authentication", e)
+        } catch (e: RuntimeCryptoException) {
+            throw VaultFailure.Tampered("the legacy vault envelope failed authentication", e)
         } catch (e: Exception) {
-            // Not an envelope at all: JSON that does not parse, a truncated v2 header, a bad wrapped-
-            // key length. The cause is deliberately dropped and none of its text is reused —
+            // Not an envelope at all: JSON that does not parse, a truncated v2 header. A wrapped key wider
+            // than the reader's own modulus is the one member that splits by provider — a bare
+            // ArrayIndexOutOfBoundsException here, IllegalBlockSizeException (so Tampered) under the JDK.
+            // Unreachable either way: no build writes an identity key above 2048 bits.
+            // The cause is deliberately dropped and none of its text is reused —
             // JsonDecodingException's message embeds the input it failed on, which here is raw vault
             // file content, and anything attached as `cause` is printed by every stack trace and by
             // any logger handed the exception. A crash report must not carry vault bytes. `e` is

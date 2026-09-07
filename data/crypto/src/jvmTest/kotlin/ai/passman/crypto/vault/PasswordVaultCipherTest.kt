@@ -5,6 +5,7 @@ import ai.passman.crypto.CryptoKey
 import ai.passman.crypto.CryptoService
 import ai.passman.crypto.EnvelopeCodec
 import ai.passman.crypto.JvmCryptoService
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.crypto.keyring.KeyringEnvelope
 import ai.passman.crypto.keyring.KeyringSubkeys
 import java.security.GeneralSecurityException
@@ -18,8 +19,10 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import org.bouncycastle.crypto.RuntimeCryptoException
 
 /**
  * Rules this file keeps, carried over from [ai.passman.crypto.keyring.KeyringEnvelopeTest]:
@@ -430,6 +433,20 @@ class PasswordVaultCipherTest {
     }
 
     @Test
+    fun aWrappedKeyAtOrAboveTheReadersModulusIsReportedAsTampered() {
+        // The other half of the same restore. BouncyCastle, which production installs at provider
+        // slot 1, refuses this input unchecked, and Malformed told the user to restore an intact vault.
+        BouncyCastleRegistry.ensureRegistered()
+        val error = assertFailsWith<VaultFailure.Tampered> {
+            cipher.decryptVault(wrappedKeyAboveAnyModulus(), sessionKey(), legacyPrivateKey = { rsaPrivate })
+        }
+        assertIs<RuntimeCryptoException>(
+            error.cause,
+            "the unchecked branch is the one under test; a checked cause means it never ran",
+        )
+    }
+
+    @Test
     fun garbageBytesWithALegacyKeyAvailableAreReportedAsMalformed() {
         // No magic, so it reaches the legacy reader, which tries to parse it as v1 JSON and throws
         // kotlinx.serialization's JsonDecodingException. Untranslated that is an uncaught crash in
@@ -669,6 +686,13 @@ class PasswordVaultCipherTest {
     }
 
     // --- Helpers --------------------------------------------------------------------------------
+
+    // Wrapped key 2^2048-1, above every 2048-bit modulus: what a wrong identity store produces.
+    private fun wrappedKeyAboveAnyModulus(): ByteArray {
+        val envelope = CryptoEnvelope.encrypt("secret".encodeToByteArray(), rsa.public)
+        val wrappedKeyLength = ((envelope[6].toInt() and 0xFF) shl 8) or (envelope[7].toInt() and 0xFF)
+        return envelope.copyOf().also { it.fill(0xFF.toByte(), 8, 8 + wrappedKeyLength) }
+    }
 
     /** A provider that fails the test if the v5 path ever reaches for the PKCS#12-backed RSA key. */
     private fun failIfCalled(): () -> CryptoKey? = { throw AssertionError("legacy key must not be resolved") }
