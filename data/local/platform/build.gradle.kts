@@ -4,6 +4,13 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+// D8 cannot desugar the Java records in org.web3j:utils without a global-synthetics
+// consumer, which the KMP library plugin's device-test dexing does not configure. No
+// instrumented test touches BIP-39, so keep it off that classpath only.
+configurations.matching { it.name == "androidDeviceTestRuntimeClasspath" }.configureEach {
+    exclude(group = "org.web3j")
+}
+
 kotlin {
     applyDefaultHierarchyTemplate()
     android {
