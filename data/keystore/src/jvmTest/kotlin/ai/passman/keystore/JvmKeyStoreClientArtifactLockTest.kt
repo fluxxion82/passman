@@ -11,12 +11,16 @@ import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -27,10 +31,10 @@ import kotlin.test.assertTrue
  * it — a future edit that restructures one of these methods can drop the wrap without breaking any
  * behavioural test, because the race it reopens needs a concurrent sync to show.
  *
- * Asserted by holding the lock and watching the call fail to finish. That is a real observation
- * rather than a timing guess: every operation here is milliseconds on a temp directory, so a second
- * without completing means it is waiting for something, and the only thing it can be waiting for is
- * the lock this thread holds.
+ * Asserted by taking the lock from the test thread and catching the call parked on it, with the
+ * directory unchanged while it parks — that second half is what says the lock it is waiting on is
+ * this one. Not "did not finish within N seconds", which an RSA keygen satisfies whether or not it
+ * ever asked for the lock.
  */
 class JvmKeyStoreClientArtifactLockTest {
     private val client = JvmKeyStoreClient()
@@ -50,16 +54,11 @@ class JvmKeyStoreClientArtifactLockTest {
 
     @Test
     fun createKeyStoreTakesTheArtifactLock() {
-        // A fresh name per attempt. Create refuses a name that already exists, so retrying the same
-        // one would have every attempt after the first take the lock and then fail at that refusal -
-        // and the probe would happily observe a *failed* attempt holding the lock, passing without
-        // ever proving the durable write is inside it.
-        var attempt = 0
-        assertHoldsArtifactLockWhileRunning("createKeyStore") {
+        assertParksOnTheArtifactLock("createKeyStore") {
             client.createKeyStore(
                 keystoreType = KeyStoreType.PKCS12,
                 keystorePath = keystoreDir.absolutePath,
-                keystoreName = "work${attempt++}.pfx",
+                keystoreName = "work.pfx",
                 keystorePassword = PASSWORD,
                 initialKey = null,
             ).getOrThrow()
@@ -69,7 +68,7 @@ class JvmKeyStoreClientArtifactLockTest {
     @Test
     fun addKeystoreKeyTakesTheArtifactLock() {
         val keystore = existingKeystore()
-        assertHoldsArtifactLockWhileRunning("addKeystoreKey") {
+        assertParksOnTheArtifactLock("addKeystoreKey") {
             client.addKeystoreKey(keystore, "added", PASSWORD, KeystoreKeyAlgorithm.AES)
         }
     }
@@ -77,7 +76,7 @@ class JvmKeyStoreClientArtifactLockTest {
     @Test
     fun deleteKeyStoreKeyTakesTheArtifactLock() {
         val keystore = existingKeystore(initialKey = KeystoreKey("main", PASSWORD, KeystoreKeyAlgorithm.AES))
-        assertHoldsArtifactLockWhileRunning("deleteKeyStoreKey") {
+        assertParksOnTheArtifactLock("deleteKeyStoreKey") {
             client.deleteKeyStoreKey(keystore, "main")
         }
     }
@@ -85,13 +84,13 @@ class JvmKeyStoreClientArtifactLockTest {
     @Test
     fun deleteKeystoreTakesTheArtifactLock() {
         val keystore = existingKeystore()
-        assertHoldsArtifactLockWhileRunning("deleteKeystore") { client.deleteKeystore(keystore) }
+        assertParksOnTheArtifactLock("deleteKeystore") { client.deleteKeystore(keystore) }
     }
 
     @Test
     fun changeKeystorePasswordTakesTheArtifactLock() {
         existingKeystore(initialKey = KeystoreKey("main", PASSWORD, KeystoreKeyAlgorithm.AES))
-        assertHoldsArtifactLockWhileRunning("changeKeystorePassword") {
+        assertParksOnTheArtifactLock("changeKeystorePassword") {
             client.changeKeystorePassword(
                 keystorePath = keystoreDir.absolutePath,
                 keystoreName = "work.pfx",
@@ -113,7 +112,7 @@ class JvmKeyStoreClientArtifactLockTest {
      */
     @Test
     fun createIdentityKeyStoreTakesTheArtifactLock() =
-        assertHoldsArtifactLockWhileRunning("createIdentityKeyStore") {
+        assertParksOnTheArtifactLock("createIdentityKeyStore") {
             client.createIdentityKeyStore(
                 keystorePath = keystoreDir.absolutePath,
                 keystoreName = KeystoreClient.identityStoreName("alice"),
@@ -176,87 +175,57 @@ class JvmKeyStoreClientArtifactLockTest {
             initialKey = initialKey,
         ).getOrThrow()
 
-    /**
-     * Assert [call] actually **holds** the artifact-directory lock while it runs.
-     *
-     * Not "assert it fails to finish within a second". That was the first version of this helper and
-     * it was worthless for exactly the calls that matter: a key-password change or an RSA keygen
-     * takes longer than a second on its own, so the assertion passed whether or not the lock was
-     * ever taken. Mutation caught it — deleting the wrap from `changeKeyPassword` left the test
-     * green.
-     *
-     * This observes the lock itself instead, which is independent of how long the call takes. While
-     * the worker runs, the probe repeatedly asks the OS for the same file lock. Within one JVM a
-     * request that collides with an existing lock raises [OverlappingFileLockException] rather than
-     * waiting, so one such observation is proof the call was holding it at that instant. A call that
-     * never takes the lock produces no observation however long it runs.
-     */
-    private fun assertHoldsArtifactLockWhileRunning(name: String, call: () -> Unit) {
-        val lockFile = File(keystoreDir.parentFile, "${keystoreDir.name}.lock")
-        var observed = false
-        // Retried, because a miss is not a failure. The probe samples while the call runs, so an
-        // operation that holds the lock only for microseconds - `deleteKeystore` is a single
-        // `File.delete` - can finish between two samples and be missed entirely. That produced a real
-        // spurious failure on 2026-08-21 ("the probe never once collided with it") on a call site
-        // whose lock was present and correct.
-        //
-        // Missing N times in a row is what stops being plausible; a call that never takes the lock
-        // produces no observation however many times it runs.
-        //
-        // Every operation probed here must be safe to repeat *and still do the work*, or the probe
-        // can observe a no-op holding the lock and prove nothing. Rewriting the same store and
-        // deleting an already-deleted file both qualify. Creating the same keystore twice does not,
-        // since the second is refused before the write - see how that call site varies its name.
-        repeat(PROBE_ATTEMPTS) {
-            if (observed) return@repeat
-            val running = java.util.concurrent.atomic.AtomicBoolean(true)
-            val worker = kotlin.concurrent.thread {
-                try {
-                    runCatching { call() }
-                } finally {
-                    running.set(false)
-                }
+    private fun assertParksOnTheArtifactLock(name: String, call: () -> Unit) {
+        val holderHasIt = CountDownLatch(1)
+        val holderMayRelease = CountDownLatch(1)
+        val holder = thread {
+            ArtifactDirectoryLock.withLock(keystoreDir) {
+                holderHasIt.countDown()
+                holderMayRelease.await(2, TimeUnit.MINUTES)
             }
-            while (running.get() && !observed) {
-                observed = artifactLockIsHeld(lockFile)
-                Thread.onSpinWait()
-            }
-            worker.join(java.util.concurrent.TimeUnit.SECONDS.toMillis(120))
         }
+        assertTrue(holderHasIt.await(30, TimeUnit.SECONDS), "the holder must get the lock first")
+
+        val before = artifactDirectoryContents()
+        val failure = AtomicReference<Throwable?>(null)
+        val worker = thread { runCatching { call() }.onFailure { failure.set(it) } }
+        val parked = awaitParkedOnTheArtifactLock(worker)
+        // An ArtifactDirectoryLock frame is also on the stack of a call that took some *other*
+        // directory's lock - keystore/ rather than keystore/alice/ - and is running its block.
+        val whileParked = artifactDirectoryContents()
+        holderMayRelease.countDown()
+        holder.join(TimeUnit.SECONDS.toMillis(60))
+        worker.join(TimeUnit.SECONDS.toMillis(60))
 
         assertTrue(
-            observed,
-            "$name must hold the artifact-directory lock while it writes; the probe never collided " +
-                "with it across $PROBE_ATTEMPTS attempts",
+            parked,
+            "$name must wait for the artifact-directory lock before it writes; the worker never " +
+                "entered ArtifactDirectoryLock while this thread held it",
         )
+        assertEquals(before, whileParked, "$name wrote into keystore/alice/ while this thread held it")
+        // Without this half the test is satisfied by a call that parks and then never comes back.
+        assertFalse(worker.isAlive, "$name must complete once the lock is released")
+        assertNull(failure.get(), "$name failed after the lock was released: ${failure.get()}")
     }
 
-    /** True when some code in this JVM currently holds the OS lock on [lockFile]. */
-    private fun artifactLockIsHeld(lockFile: File): Boolean {
-        if (!lockFile.isFile) return false
-        return try {
-            java.nio.channels.FileChannel.open(
-                lockFile.toPath(),
-                java.nio.file.StandardOpenOption.WRITE,
-            ).use { channel ->
-                val lock = channel.tryLock()
-                if (lock == null) {
-                    true // held by another process; cannot happen in a test, but it is still "held"
-                } else {
-                    lock.release()
-                    false
-                }
+    private fun artifactDirectoryContents(): Map<String, List<Byte>> =
+        keystoreDir.listFiles().orEmpty().associate { it.name to it.readBytes().toList() }
+
+    private fun awaitParkedOnTheArtifactLock(worker: Thread): Boolean {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(PARK_OBSERVATION_SECONDS)
+        while (System.nanoTime() < deadline) {
+            if (worker.stackTrace.any { it.className == ArtifactDirectoryLock::class.java.name }) {
+                return true
             }
-        } catch (_: java.nio.channels.OverlappingFileLockException) {
-            true // held elsewhere in this JVM - the worker
-        } catch (_: java.io.IOException) {
-            false
+            if (!worker.isAlive) return false
+            Thread.sleep(PARK_POLL_MS)
         }
+        return false
     }
 
     private companion object {
-        /** Enough that missing a short lock hold every time stops being plausible. */
-        const val PROBE_ATTEMPTS = 8
+        const val PARK_OBSERVATION_SECONDS = 30L
+        const val PARK_POLL_MS = 5L
 
         const val PASSWORD = "artifact-lock-test-password"
     }
