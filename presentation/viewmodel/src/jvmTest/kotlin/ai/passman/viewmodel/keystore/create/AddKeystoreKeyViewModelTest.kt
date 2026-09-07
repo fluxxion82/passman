@@ -4,16 +4,21 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.keystore.AddKeystoreKey
 import ai.passman.domain.keystore.GetKeystore
 import ai.passman.domain.password.AddPassword
+import ai.passman.domain.keystore.model.KeystoreLookup
 import ai.passman.domain.user.exception.AuthFailure
+import ai.passman.viewvo.navigation.Back
+import ai.passman.viewvo.navigation.ErrorCreation
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -36,6 +41,38 @@ class AddKeystoreKeyViewModelTest {
     fun tearDown() {
         Dispatchers.resetMain()
     }
+
+    @Test
+    fun `a keystore deleted under the screen navigates back`() = runTest {
+        coEvery { getKeystore.invoke(any()) } returns flowOf(KeystoreLookup.Absent)
+
+        val vm = newVm()
+        runCurrent()
+
+        assertEquals(Back, vm.navigation.tryReceive().getOrNull())
+    }
+
+    /** An unreadable directory is not a deleted keystore, so it says so instead of popping. */
+    @Test
+    fun `a keystore directory that cannot be read reports the error instead of navigating`() = runTest {
+        coEvery { getKeystore.invoke(any()) } returns flowOf(KeystoreLookup.Unavailable)
+
+        val vm = newVm()
+        runCurrent()
+
+        assertEquals(
+            ErrorCreation("the keystore could not be read"),
+            vm.navigation.tryReceive().getOrNull(),
+        )
+    }
+
+    private fun newVm() = AddKeystoreKeyViewModel(
+        keystorePath = "/tmp/store.pfx",
+        keystoreName = "store",
+        getKeystore = getKeystore,
+        addKeystoreKey = addKeystoreKey,
+        addPassword = addPassword,
+    )
 
     /** Adding a key runs a slow keygen; a double-tap must not mint two keys. */
     @Test

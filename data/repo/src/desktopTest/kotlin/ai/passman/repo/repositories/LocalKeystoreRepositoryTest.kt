@@ -14,6 +14,7 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.keystore.model.KeyStoreType
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
+import ai.passman.domain.keystore.model.KeystoreLookup
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
@@ -827,8 +828,53 @@ class LocalKeystoreRepositoryTest {
         )
     }
 
+    @Test
+    fun loadKeystore_reportsAKeystoreTheDirectoryNoLongerListsAsAbsent() = runBlocking {
+        assertTrue(File(keystoreDir, keystoreName).delete())
+
+        assertEquals(
+            KeystoreLookup.Absent,
+            repository.loadKeystore(keystoreDir.absolutePath, keystoreName),
+        )
+    }
+
+    /** A directory that was never created lists null too, and that one really is "nothing there". */
+    @Test
+    fun loadKeystore_reportsAMissingKeystoreDirectoryAsAbsent() = runBlocking {
+        assertTrue(keystoreDir.deleteRecursively())
+
+        assertEquals(
+            KeystoreLookup.Absent,
+            repository.loadKeystore(keystoreDir.absolutePath, keystoreName),
+        )
+    }
+
+    /**
+     * `listFiles` answers null for a directory it cannot open just as it does for one that is not
+     * there, and this repo has measured that happening — 530 null listings in three seconds from an
+     * untraversable directory, in the sequence 1c1829d replaced. Folding it into "the keystore is
+     * gone" is what would pop a user off a screen whose keystore is still on disk.
+     */
+    @Test
+    fun loadKeystore_reportsAnUnreadableDirectoryAsUnavailableRatherThanAbsent() = runBlocking {
+        keystoreDir.setReadable(false, false)
+        try {
+            // A host that runs the tests as root will not honour the mode; nothing to assert there.
+            if (keystoreDir.listFiles() != null) return@runBlocking
+
+            assertEquals(
+                KeystoreLookup.Unavailable,
+                repository.loadKeystore(keystoreDir.absolutePath, keystoreName),
+            )
+        } finally {
+            keystoreDir.setReadable(true, true)
+        }
+    }
+
     private suspend fun loadAliases() =
-        repository.loadKeystore(keystoreDir.absolutePath, keystoreName).also { check(it != null) }.let {
+        repository.loadKeystore(keystoreDir.absolutePath, keystoreName).also {
+            assertIs<KeystoreLookup.Found>(it)
+        }.let {
             assertIs<Outcome.Success<List<ai.passman.domain.keystore.model.KeystoreKey>>>(
                 repository.getAliases(keystoreDir.absolutePath, keystoreName, keystorePassword),
             ).value

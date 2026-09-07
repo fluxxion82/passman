@@ -31,6 +31,7 @@ import ai.passman.domain.keystore.model.KeyStoreInfo
 import ai.passman.domain.keystore.model.KeyStoreType
 import ai.passman.domain.keystore.model.KeystoreKey
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
+import ai.passman.domain.keystore.model.KeystoreLookup
 import ai.passman.domain.keystore.repository.KeystoreRepository
 import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.settings.exception.TransferFailure
@@ -296,28 +297,42 @@ class LocalKeystoreRepository(
         }
     }
 
-    override suspend fun loadKeystore(path: String, name: String): KeyStoreInfo? = withContext(coroutinesContextFacade.io) {
-        val stores = getAllKeystores()
-        stores.find {
-            it.path == path && it.name == name
-        }.also {
-            if (it != null) {
-                keystoreSession = UUID.randomUUID().toString()
-            }
-        }
+    override suspend fun loadKeystore(path: String, name: String): KeystoreLookup = withContext(coroutinesContextFacade.io) {
+        val stores = listKeystores() ?: return@withContext KeystoreLookup.Unavailable
+        val found = stores.find { it.path == path && it.name == name }
+            ?: return@withContext KeystoreLookup.Absent
+
+        keystoreSession = UUID.randomUUID().toString()
+        KeystoreLookup.Found(found)
     }
 
     override suspend fun getAllKeystores(): List<KeyStoreInfo> = withContext(coroutinesContextFacade.io) {
+        listKeystores().orEmpty()
+    }
+
+    /**
+     * The user's keystores, or null when the directory refused to list.
+     *
+     * `listFiles` answers null for a directory it cannot open as well as for one that is not
+     * there, and a keystore sync is a window where the difference matters: `preserveDisplaced`
+     * renames the live file into the conflict store before `DurableFiles.replace` renames the
+     * inbound one in, and a read landing in between must not be reported as a deletion. The
+     * not-there case is separated out here so it still reads as an empty directory.
+     */
+    private suspend fun listKeystores(): List<KeyStoreInfo>? {
         val user = userPreferences.getUser() as AppUser.LoggedIn
         val keysPath = "$keystoreDir${user.userName}"
         clearKeyStore()
 
-        val keyFiles = File(keysPath).listFiles { file ->
+        val directory = File(keysPath)
+        val keyFiles = directory.listFiles { file ->
             file.isFile &&
                 file.name != "${user.userName}.pfx" &&
                 file.name != DirectoryBundler.portableRecoveryP12Name(user.userName) &&
                 file.extension in listOf("pfx", "jks", "bks", "p12", "pem", "kdb", "udb", "ss12", "keystore")
-        }?.map {
+        } ?: return if (directory.isDirectory) null else emptyList()
+
+        return keyFiles.map {
             KeyStoreInfo(
                 path = it.path.split(File.separator).dropLast(1).joinToString(File.separator.toString()),
                 name = it.name,
@@ -326,8 +341,6 @@ class LocalKeystoreRepository(
                 type = KeyStoreType.PKCS12, // only working with this format for now
             )
         }
-
-        keyFiles.orEmpty()
     }
 
     override suspend fun getAliases(path: String, keystoreName: String, password: String): Outcome<List<KeystoreKey>> =

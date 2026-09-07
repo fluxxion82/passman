@@ -6,8 +6,10 @@ import ai.passman.domain.keystore.AddKeystoreKey
 import ai.passman.domain.keystore.GetKeystore
 import ai.passman.domain.keystore.model.KeyStoreType
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
+import ai.passman.domain.keystore.model.KeystoreLookup
 import ai.passman.domain.password.AddPassword
 import ai.passman.viewvo.navigation.AddKeyStorKeyNavigation
+import ai.passman.viewvo.navigation.Back
 import ai.passman.viewvo.navigation.ErrorCreation
 import ai.passman.viewvo.navigation.SuccessCreation
 import ai.passman.viewmodel.passphrase.PasswordViewModel
@@ -46,13 +48,23 @@ class AddKeystoreKeyViewModel(
         viewModelScope.launch {
             keyStorePath.emit(keystorePath)
 
-            getKeystore(GetKeystore.GetKeystoreRequest(keystorePath, keystoreName)).collect {
-                KLogger.d {
-                    "init keystore found: ${it.name}"
-                }
+            getKeystore(GetKeystore.GetKeystoreRequest(keystorePath, keystoreName)).collect { lookup ->
+                when (lookup) {
+                    is KeystoreLookup.Found -> {
+                        KLogger.d {
+                            "init keystore found: ${lookup.keystore.name}"
+                        }
 
-                keyStoreType.emit(it.type)
-                keyStoreName.emit(it.name)
+                        keyStoreType.emit(lookup.keystore.type)
+                        keyStoreName.emit(lookup.keystore.name)
+                    }
+                    // Nothing left to add a key to.
+                    KeystoreLookup.Absent -> navigation.send(Back)
+                    // Still there for all we know, so say why the form is not filling in rather
+                    // than dropping the user out of the screen they asked for.
+                    KeystoreLookup.Unavailable ->
+                        navigation.send(ErrorCreation(message = "the keystore could not be read"))
+                }
             }
         }
     }

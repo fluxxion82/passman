@@ -2,6 +2,7 @@ package ai.passman.screens.ui.keystore.create
 
 import ai.passman.design.keystore.AddKeystoreKeyContent
 import ai.passman.viewmodel.keystore.create.AddKeystoreKeyViewModel
+import ai.passman.viewvo.navigation.Back
 import ai.passman.viewvo.navigation.ErrorCreation
 import ai.passman.viewvo.navigation.SuccessCreation
 import androidx.compose.material3.SnackbarHostState
@@ -15,6 +16,7 @@ fun AddKeystoreKeyScreen(navController: NavController, snackbarHostState: Snackb
     LaunchedEffect(scope) {
         presenter.navigation.receiveAsFlow().collect { navEvent ->
             when (navEvent) {
+                Back -> navController.navigateUp()
                 is ErrorCreation -> snackbarHostState.showSnackbar("Error adding key: ${navEvent.message}")
                 SuccessCreation -> navController.navigateUp()
             }

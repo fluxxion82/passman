@@ -6,6 +6,7 @@ import ai.passman.domain.crypto.model.EncryptedData
 import ai.passman.domain.keystore.model.KeyStoreInfo
 import ai.passman.domain.keystore.model.KeystoreKey
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
+import ai.passman.domain.keystore.model.KeystoreLookup
 import ai.passman.domain.keystore.repository.KeystoreRepository
 
 /**
@@ -14,7 +15,7 @@ import ai.passman.domain.keystore.repository.KeystoreRepository
  */
 class FakeKeystoreRepository(
     private val allKeystores: suspend () -> List<KeyStoreInfo> = { unsupported("getAllKeystores") },
-    private val load: suspend (path: String, name: String) -> KeyStoreInfo? =
+    private val load: suspend (path: String, name: String) -> KeystoreLookup =
         { _, _ -> unsupported("loadKeystore") },
     private val create: suspend (CreateKeyStore.CreateRequest) -> Outcome<KeyStoreInfo> =
         { unsupported("createKeyStore") },
@@ -42,7 +43,7 @@ class FakeKeystoreRepository(
     }
 
     override suspend fun importKeystoreFile(filepath: String): Outcome<Unit> = unsupported("importKeystoreFile")
-    override suspend fun loadKeystore(path: String, name: String): KeyStoreInfo? = load(path, name)
+    override suspend fun loadKeystore(path: String, name: String): KeystoreLookup = load(path, name)
     override suspend fun getAliases(path: String, keystoreName: String, password: String): Outcome<List<KeystoreKey>> =
         unsupported("getAliases")
     override suspend fun getKeystoreKey(keystorePath: String, keystoreName: String, alias: String): KeystoreKey =

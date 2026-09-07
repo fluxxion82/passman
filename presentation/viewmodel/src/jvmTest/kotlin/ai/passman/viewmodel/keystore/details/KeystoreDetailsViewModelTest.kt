@@ -1,21 +1,33 @@
 package ai.passman.viewmodel.keystore.details
 
+import ai.passman.domain.base.CoroutinesContextFacade
+import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.keystore.DeleteKeystore
 import ai.passman.domain.keystore.DeleteKeystoreKey
 import ai.passman.domain.keystore.GetKeystore
 import ai.passman.domain.keystore.GetKeystoreAliases
+import ai.passman.domain.keystore.model.KeyStoreInfo
+import ai.passman.domain.keystore.model.KeyStoreType
+import ai.passman.domain.keystore.model.KeystoreLookup
+import ai.passman.domain.keystore.persistence.InMemoryKeystoreEventPersistence
+import ai.passman.domain.keystore.repository.KeystoreRepository
 import ai.passman.domain.settings.ShareFile
 import ai.passman.domain.settings.model.ShareFileKind
+import ai.passman.viewvo.navigation.Back
+import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -68,6 +80,73 @@ class KeystoreDetailsViewModelTest {
         assertNull(vm.pendingShare.value)
     }
 
+    /** The screen renders the password prompt on a null keystoreInfo, so absence must navigate. */
+    @Test
+    fun `a keystore deleted under the screen navigates back rather than re-prompting`() = runTest {
+        coEvery { getKeystore.invoke(any()) } returns flowOf(KeystoreLookup.Found(info), KeystoreLookup.Absent)
+        coEvery { getKeystoreAliases.invoke(any()) } returns Outcome.Success(emptyList())
+        val vm = newVm()
+
+        vm.onPasswordEntered()
+
+        assertEquals(Back, vm.navigation.tryReceive().getOrNull())
+        assertEquals(info, vm.keystoreInfo.value)
+    }
+
+    /**
+     * A directory that will not list reads exactly like a deleted keystore, and the screen is a
+     * legitimate one to be on — so it gets the error state, not a pop.
+     */
+    @Test
+    fun `a keystore directory that cannot be read shows an error and stays put`() = runTest {
+        coEvery { getKeystore.invoke(any()) } returns
+            flowOf(KeystoreLookup.Found(info), KeystoreLookup.Unavailable)
+        coEvery { getKeystoreAliases.invoke(any()) } returns Outcome.Success(emptyList())
+        val vm = newVm()
+
+        vm.onPasswordEntered()
+
+        assertNull(vm.navigation.tryReceive().getOrNull())
+        assertTrue(vm.isError.value)
+        assertEquals(info, vm.keystoreInfo.value)
+    }
+
+    /**
+     * Deleting from this screen navigates back once. The delete raises the KeystoreEvent that
+     * GetKeystore reloads on, so the real use cases hand the view model a second reason to leave;
+     * the screen pops per event, and a second pop lands past KeystoreHome. The mocked-use-case
+     * tests above cannot see that, which is why this one wires the real ones.
+     */
+    @Test
+    fun `deleting the keystore from this screen navigates back exactly once`() = runTest {
+        val repository: KeystoreRepository = mockk()
+        var present = true
+        coEvery { repository.loadKeystore(any(), any()) } answers {
+            if (present) KeystoreLookup.Found(info) else KeystoreLookup.Absent
+        }
+        coEvery { repository.deleteKeystore(any(), any(), any()) } answers {
+            present = false
+            true
+        }
+        coEvery { getKeystoreAliases.invoke(any()) } returns Outcome.Success(emptyList())
+        val events = InMemoryKeystoreEventPersistence(UnconfinedContexts)
+        val vm = KeystoreDetailsViewModel(
+            keystorePath = "/stores",
+            keystoreName = "default.pfx",
+            getKeystore = GetKeystore(repository, events),
+            getKeystoreAliases = getKeystoreAliases,
+            deleteKeystore = DeleteKeystore(repository, events),
+            deleteKeystoreKey = deleteKeystoreKey,
+            shareFile = shareFile,
+        )
+
+        vm.onPasswordEntered()
+        vm.onDeleteKeystoreClicked()
+
+        assertEquals(Back, vm.navigation.tryReceive().getOrNull())
+        assertNull(vm.navigation.tryReceive().getOrNull())
+    }
+
     @Test
     fun `dismissing the confirmation shares nothing`() = runTest {
         val vm = newVm()
@@ -77,5 +156,21 @@ class KeystoreDetailsViewModelTest {
 
         assertNull(vm.pendingShare.value)
         coVerify(exactly = 0) { shareFile.invoke(any()) }
+    }
+
+    private val info = KeyStoreInfo(
+        path = "/stores",
+        name = "default.pfx",
+        keystorePassword = "pw",
+        keyList = emptyList(),
+        type = KeyStoreType.PKCS12,
+    )
+
+    private object UnconfinedContexts : CoroutinesContextFacade {
+        override val io: CoroutineContext = Dispatchers.Unconfined
+        override val main: CoroutineContext = Dispatchers.Unconfined
+        override val default: CoroutineContext = Dispatchers.Unconfined
+        override val unconfined: CoroutineContext = Dispatchers.Unconfined
+        override val errorHandler: CoroutineContext = Dispatchers.Unconfined
     }
 }

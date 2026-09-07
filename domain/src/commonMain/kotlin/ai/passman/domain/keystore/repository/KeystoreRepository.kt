@@ -7,11 +7,16 @@ import ai.passman.domain.keystore.CreateKeyStore
 import ai.passman.domain.keystore.model.KeyStoreInfo
 import ai.passman.domain.keystore.model.KeystoreKey
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
+import ai.passman.domain.keystore.model.KeystoreLookup
 
 interface KeystoreRepository {
     suspend fun createKeyStore(request: CreateKeyStore.CreateRequest): Outcome<KeyStoreInfo>
     suspend fun importKeystoreFile(filepath: String): Outcome<Unit>
-    suspend fun loadKeystore(path: String, name: String): KeyStoreInfo?
+    /**
+     * Three-state on purpose: a directory that lists without [name] means the keystore is gone,
+     * while a directory that will not list at all says nothing about whether it is.
+     */
+    suspend fun loadKeystore(path: String, name: String): KeystoreLookup
     suspend fun getAllKeystores(): List<KeyStoreInfo>
     suspend fun getAliases(path: String, keystoreName: String, password: String): Outcome<List<KeystoreKey>>
     suspend fun getKeystoreKey(keystorePath: String, keystoreName: String, alias: String): KeystoreKey

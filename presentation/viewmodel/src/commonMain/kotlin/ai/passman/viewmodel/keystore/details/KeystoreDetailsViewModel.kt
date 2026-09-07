@@ -8,6 +8,7 @@ import ai.passman.domain.keystore.GetKeystore
 import ai.passman.domain.keystore.GetKeystoreAliases
 import ai.passman.domain.keystore.model.KeyStoreInfo
 import ai.passman.domain.keystore.model.KeystoreKey
+import ai.passman.domain.keystore.model.KeystoreLookup
 import ai.passman.domain.settings.ShareFile
 import ai.passman.domain.settings.model.ShareFileKind
 import ai.passman.domain.settings.model.ShareFileRequest
@@ -43,6 +44,8 @@ open class KeystoreDetailsViewModel(
     /** One-shot user-facing notices (share failures); collected into the screen's snackbar. */
     val userMessages = Channel<String>(Channel.BUFFERED)
 
+    private var leaving = false
+
     init {
         KLogger.d {
             "keystore path: $keystorePath"
@@ -68,11 +71,24 @@ open class KeystoreDetailsViewModel(
             )
 
             if (success) {
-                navigation.send(Back)
+                leave()
             } else {
                 navigation.send(UpdateKeystoreError)
             }
         }
+    }
+
+    /**
+     * The only [Back] this view model sends, and it sends it once.
+     *
+     * A self-delete reaches it twice: the delete click, and then the reload the delete's own
+     * KeystoreEvent triggers, which finds the keystore [KeystoreLookup.Absent]. The screen calls
+     * navigateUp per event, so the second would pop past KeystoreHome.
+     */
+    private suspend fun leave() {
+        if (leaving) return
+        leaving = true
+        navigation.send(Back)
     }
 
     fun onPasswordChanged(password: String) {
@@ -91,11 +107,25 @@ open class KeystoreDetailsViewModel(
 
     fun onPasswordEntered() {
         viewModelScope.launch {
-            getKeystore(GetKeystore.GetKeystoreRequest(keystorePath, keystoreName)).collect {
-                KLogger.d { "init keystore found: ${it.name}" }
-                keystoreInfo.emit(it)
+            getKeystore(GetKeystore.GetKeystoreRequest(keystorePath, keystoreName)).collect { lookup ->
+                val info = when (lookup) {
+                    is KeystoreLookup.Found -> lookup.keystore
+                    KeystoreLookup.Absent -> {
+                        leave()
+                        return@collect
+                    }
+                    // The keystore may well still be there; only the directory read failed, so
+                    // say so on the screen instead of popping the user off it.
+                    KeystoreLookup.Unavailable -> {
+                        isError.emit(true)
+                        return@collect
+                    }
+                }
 
-                if (it.name.isEmpty()) {
+                KLogger.d { "init keystore found: ${info.name}" }
+                keystoreInfo.emit(info)
+
+                if (info.name.isEmpty()) {
                     isError.emit(true)
                     return@collect
                 }

@@ -9,6 +9,7 @@ data object Back : TransferNavigation,
     PgpChangePasswordNavigation,
     PgpDeleteKeyNavigation,
     KeystoreNavigation,
-    KeystoreDetailsNavigation
+    KeystoreDetailsNavigation,
+    AddKeyStorKeyNavigation
 
 data class ErrorMessage(val message: String): PgpAddSubkeyNavigation, PgpCreateKeyNavigation
