@@ -25,7 +25,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -48,7 +48,7 @@ class PgpKeyDetailsViewModelTest {
     fun setup() {
         Dispatchers.setMain(UnconfinedTestDispatcher())
         coEvery { getPgpKey.invoke(any()) } returns keyPair()
-        every { pgpEventPersistence.events() } returns emptyFlow()
+        every { pgpEventPersistence.events() } returns MutableSharedFlow()
     }
 
     @AfterTest

@@ -15,6 +15,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.runTest
 
@@ -131,7 +133,7 @@ class SignUpUserTest {
     }
 
     private class SilentPgpEvents : PgpEventPersistence {
-        override fun events(): Flow<PgpEvent> = emptyFlow()
+        override fun events(): SharedFlow<PgpEvent> = MutableSharedFlow()
         override suspend fun update(event: PgpEvent) = Unit
     }
 

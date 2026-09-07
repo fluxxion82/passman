@@ -10,7 +10,7 @@ import ai.passman.domain.password.repository.PasswordRepository
  * style: only the methods a test configures get behaviour, everything else fails loudly.
  */
 class FakePasswordRepository(
-    private val entries: () -> List<PasswordEntry> = { unsupported("getPasswordEntries") },
+    private val entries: suspend () -> List<PasswordEntry> = { unsupported("getPasswordEntries") },
     private val add: suspend (AddPassword.EntryData) -> Boolean = { unsupported("addPasswordEntry") },
     private val push: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pushPasswordDatabase") },
     private val pull: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pullPasswordDatabase") },

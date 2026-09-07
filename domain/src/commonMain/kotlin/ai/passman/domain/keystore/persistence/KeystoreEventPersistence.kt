@@ -1,9 +1,9 @@
 package ai.passman.domain.keystore.persistence
 
 import ai.passman.domain.keystore.model.KeystoreEvent
-import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
 
 interface KeystoreEventPersistence {
-    fun events(): Flow<KeystoreEvent>
+    fun events(): SharedFlow<KeystoreEvent>
     suspend fun update(event: KeystoreEvent)
 }

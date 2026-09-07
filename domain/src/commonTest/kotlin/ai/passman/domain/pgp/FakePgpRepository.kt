@@ -26,7 +26,7 @@ class FakePgpRepository(
     private val decrypt: (encryptedText: String) -> Outcome<String> = { unsupported("decryptPgpMessage") },
     private val decryptFile: (path: String) -> Outcome<String> = { unsupported("decryptPgpFile") },
     private val importDeveloperKey: (force: Boolean) -> Outcome<Boolean> = { unsupported("importBundledDeveloperKey") },
-    private val keys: () -> List<PgpKeyPair> = { unsupported("getKeys") },
+    private val keys: suspend () -> List<PgpKeyPair> = { unsupported("getKeys") },
     private val push: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pushPgpKeys") },
     private val pull: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pullPgpKeys") },
 ) : PgpRepository {

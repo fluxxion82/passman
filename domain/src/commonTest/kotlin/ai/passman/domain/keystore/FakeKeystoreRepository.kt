@@ -13,7 +13,9 @@ import ai.passman.domain.keystore.repository.KeystoreRepository
  * style: only the methods a test configures get behaviour, everything else fails loudly.
  */
 class FakeKeystoreRepository(
-    private val allKeystores: () -> List<KeyStoreInfo> = { unsupported("getAllKeystores") },
+    private val allKeystores: suspend () -> List<KeyStoreInfo> = { unsupported("getAllKeystores") },
+    private val load: suspend (path: String, name: String) -> KeyStoreInfo? =
+        { _, _ -> unsupported("loadKeystore") },
     private val create: suspend (CreateKeyStore.CreateRequest) -> Outcome<KeyStoreInfo> =
         { unsupported("createKeyStore") },
     private val delete: (path: String, name: String, password: String) -> Boolean =
@@ -40,7 +42,7 @@ class FakeKeystoreRepository(
     }
 
     override suspend fun importKeystoreFile(filepath: String): Outcome<Unit> = unsupported("importKeystoreFile")
-    override suspend fun loadKeystore(path: String, name: String): KeyStoreInfo? = unsupported("loadKeystore")
+    override suspend fun loadKeystore(path: String, name: String): KeyStoreInfo? = load(path, name)
     override suspend fun getAliases(path: String, keystoreName: String, password: String): Outcome<List<KeystoreKey>> =
         unsupported("getAliases")
     override suspend fun getKeystoreKey(keystorePath: String, keystoreName: String, alias: String): KeystoreKey =

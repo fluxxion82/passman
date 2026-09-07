@@ -10,8 +10,8 @@ import io.mockk.impl.annotations.MockK
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertTrue
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 
 class GetPasswordEntriesTest {
@@ -34,7 +34,7 @@ class GetPasswordEntriesTest {
 
     @Test
     fun get_password_entries_sorted_by_name() = runTest {
-        coEvery { passwordEventPersistence.events() } returns flowOf()
+        coEvery { passwordEventPersistence.events() } returns MutableSharedFlow()
         coEvery {
             passwordRepository.getPasswordEntries()
         } returns listOf(

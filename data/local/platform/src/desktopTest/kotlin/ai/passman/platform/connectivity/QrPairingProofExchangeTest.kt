@@ -62,6 +62,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.launch
@@ -390,17 +392,17 @@ class QrPairingProofExchangeTest {
     }
 
     private object NoopPasswordEvents : PasswordEventPersistence {
-        override fun events(): Flow<PasswordEvent> = emptyFlow()
+        override fun events(): SharedFlow<PasswordEvent> = MutableSharedFlow()
         override suspend fun update(event: PasswordEvent) = Unit
     }
 
     private object NoopPgpEvents : PgpEventPersistence {
-        override fun events(): Flow<PgpEvent> = emptyFlow()
+        override fun events(): SharedFlow<PgpEvent> = MutableSharedFlow()
         override suspend fun update(event: PgpEvent) = Unit
     }
 
     private object NoopKeystoreEvents : KeystoreEventPersistence {
-        override fun events(): Flow<KeystoreEvent> = emptyFlow()
+        override fun events(): SharedFlow<KeystoreEvent> = MutableSharedFlow()
         override suspend fun update(event: KeystoreEvent) = Unit
     }
 

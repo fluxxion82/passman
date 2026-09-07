@@ -19,8 +19,8 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -410,7 +410,7 @@ private class FakePasswordRepository : PasswordRepository {
 private class FakePasswordEventPersistence : PasswordEventPersistence {
     private val events = MutableSharedFlow<PasswordEvent>(extraBufferCapacity = 8)
 
-    override fun events(): Flow<PasswordEvent> = events
+    override fun events(): SharedFlow<PasswordEvent> = events
 
     override suspend fun update(event: PasswordEvent) {
         events.emit(event)
