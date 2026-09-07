@@ -9,6 +9,13 @@ kotlin {
         namespace = "ai.passman.design"
         // Android resource/asset processing is enabled for every Compose module by the
         // `passman.compose` convention plugin - this module's composeResources depend on it.
+        // The file picker talks to a ContentResolver, so the only way to drive a hostile
+        // provider through it is on a device.
+        withDeviceTestBuilder {
+            sourceSetTreeName = "test"
+        }.configure {
+            instrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        }
     }
     jvm("desktop")
     iosArm64()
@@ -71,6 +78,14 @@ kotlin {
                 implementation(libs.androidx.camera.camera2)
                 implementation(libs.androidx.camera.lifecycle)
                 implementation(libs.androidx.camera.view)
+            }
+        }
+        getByName("androidDeviceTest") {
+            dependencies {
+                implementation(libs.kotlin.test)
+                implementation(libs.androidx.test.core)
+                implementation(libs.androidx.test.runner)
+                implementation(libs.androidx.test.ext.junit)
             }
         }
     }
