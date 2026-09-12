@@ -7,8 +7,12 @@ import java.security.NoSuchAlgorithmException
 import java.security.ProviderException
 import org.bouncycastle.openpgp.PGPException
 
-/** Raised by [unlocking] alone. Limit: a damaged ring, or one declaring an algorithm OpenPGP does not define, reads the same. */
-class WrongPassphraseException(cause: PGPException) : PGPException(cause.message, cause)
+/**
+ * Raised by [unlocking] alone. Carries [UNLOCK_FAILED_MESSAGE] rather than the cause's text, so a
+ * damaged ring, or one declaring an algorithm OpenPGP does not define, reads the same as a mistyped
+ * passphrase instead of naming the corruption site. BouncyCastle's own wording stays on the cause.
+ */
+class WrongPassphraseException(cause: PGPException) : PGPException(UNLOCK_FAILED_MESSAGE, cause)
 
 internal inline fun <T> unlocking(block: () -> T): T =
     try {

@@ -1,6 +1,7 @@
 package ai.passman.pgp.service
 
 import ai.passman.pgp.BaseTest
+import ai.passman.pgp.UNLOCK_FAILED_MESSAGE
 import ai.passman.pgp.WrongPassphraseException
 import ai.passman.pgp.toPgpOutcome
 import ai.passman.pgp.unlocking
@@ -338,8 +339,8 @@ class PgpClientTest : BaseTest() {
         assertEquals(PgpFailure.DecryptFailure, cause)
     }
 
-    // Characterisation, not endorsement: some corruption is reported exactly as a mistyped
-    // passphrase, so the verdict cannot tell a user which one happened.
+    // Characterisation, not endorsement: BouncyCastle itself raises the same failure for some
+    // corruption as for a mistyped passphrase, so no verdict could tell a user which one happened.
     @Test
     fun `a damaged secret ring can be indistinguishable from a wrong passphrase`() = runTest {
         val keys = generateKeyRingFiles("Damaged Test <damaged@example.com>", "right-password")
@@ -349,25 +350,33 @@ class PgpClientTest : BaseTest() {
             PgpKeys.getSecretKeyRing(good, "wrong-password")
         }
         val damaged = assertFailsWith<WrongPassphraseException> {
-            PgpKeys.getSecretKeyRing(ringDamagedAsIfMistyped(good, mistyped.message), "right-password")
+            PgpKeys.getSecretKeyRing(ringDamagedLike(good, mistyped.cause?.message), "right-password")
         }
 
-        assertEquals(mistyped.message, damaged.message)
+        assertEquals(mistyped.cause?.message, damaged.cause?.message)
+        assertEquals(UNLOCK_FAILED_MESSAGE, damaged.message)
     }
 
-    /**
-     * A single-byte flip that still parses, no longer unlocks, and fails with exactly [message].
-     * Other flips report a distinguishable cause, so the whole ring is swept rather than
-     * stopping at the first failure.
-     */
-    private fun ringDamagedAsIfMistyped(good: ByteArray, message: String?): ByteArray {
+    // The wording has to come from this module, or a log would say which corruption site was hit.
+    @Test
+    fun `the unlock failure does not repeat what BouncyCastle called the corruption`() {
+        val thrown = assertFailsWith<WrongPassphraseException> {
+            unlocking { throw PGPException("checksum mismatch in checksum of 20 bytes") }
+        }
+
+        assertEquals(UNLOCK_FAILED_MESSAGE, thrown.message)
+        assertEquals("checksum mismatch in checksum of 20 bytes", thrown.cause?.message)
+    }
+
+    /** A single-byte flip whose unlock fails with BouncyCastle's [causeMessage]; other flips word it differently. */
+    private fun ringDamagedLike(good: ByteArray, causeMessage: String?): ByteArray {
         for (i in good.indices) {
             val candidate = good.copyOf()
             candidate[i] = (candidate[i].toInt() xor 0xFF).toByte()
-            val cause = runCatching { PgpKeys.getSecretKeyRing(candidate, "right-password") }.exceptionOrNull()
-            if (cause is WrongPassphraseException && cause.message == message) return candidate
+            val thrown = runCatching { PgpKeys.getSecretKeyRing(candidate, "right-password") }.exceptionOrNull()
+            if (thrown is WrongPassphraseException && thrown.cause?.message == causeMessage) return candidate
         }
-        error("no single-byte flip reported the ring as a mistyped passphrase")
+        error("no single-byte flip failed the unlock the way a mistyped passphrase does")
     }
 
     @Test
