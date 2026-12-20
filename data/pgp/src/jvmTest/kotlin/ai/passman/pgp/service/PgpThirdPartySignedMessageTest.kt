@@ -46,7 +46,7 @@ class PgpThirdPartySignedMessageTest {
         client.verifyAndDecryptFile(input.absolutePath, output, recipient.secretPath.singleKeyRef(), recipient.password, paths)
 
     private fun assertDecryption(outcome: Outcome<PgpDecryption>, expected: String, signature: PgpSignatureStatus) {
-        val result = assertIs<Outcome.Success<PgpDecryption>>(outcome).value
+        val result = assertIs<Outcome.Success<PgpDecryption>>(outcome, (outcome as? Outcome.Error)?.message).value
         assertEquals(expected, result.output)
         assertEquals(signature, result.signature)
     }
@@ -176,6 +176,188 @@ class PgpThirdPartySignedMessageTest {
         val ring = fixtures.ring("Signer", signingSubkey = true)
         val message = fixtures.message(text, signers = listOf(ring))
         assertDecryption(verify(message, listOf(ring.publicPath)), text, ring.verified)
+    }
+
+    @Test
+    fun `verify accepts an old subkey signature after replacing the binding and self-certification`() {
+        verifyAfterRenewal(withSubkey = true)
+    }
+
+    @Test
+    fun `verify accepts an old primary signature after replacing its only self-certification`() {
+        verifyAfterRenewal(withSubkey = false)
+    }
+
+    private fun verifyAfterRenewal(withSubkey: Boolean) {
+        val primary = fixtures.datedKey()
+        val created = primary.publicKey.creationTime
+        val subkey = if (withSubkey) fixtures.datedKey(created = created) else null
+        val original = fixtures.historicalSigner(lifetimeSeconds = 6 * DAY, key = primary, signingSubkey = subkey)
+        val signedAt = Date(created.time + 2 * DAY * 1000)
+        val message = fixtures.message(text, signers = listOf(original), created = signedAt)
+        assertDecryption(verify(message, listOf(original.publicPath)), text, original.verified)
+
+        val renewedAt = Date(created.time + 4 * DAY * 1000)
+        val renewed = fixtures.historicalSigner(
+            lifetimeSeconds = 14 * DAY, key = primary, signingSubkey = subkey, certifiedAt = renewedAt,
+        )
+        val certificate = PgpKeys.loadPublicKeyRing(renewed.publicPath)
+        val key = certificate.publicKey
+        val id = key.userIDs.asSequence().single()
+        val certification = key.getSignaturesForID(id).asSequence().single()
+        assertEquals(renewedAt, certification.creationTime)
+        certification.init(JcaPGPContentVerifierBuilderProvider().setProvider(PgpHelper.BOUNCY_PROVIDER), key)
+        check(certification.verifyCertification(id, key))
+        if (subkey != null) {
+            val signer = certificate.getPublicKey(original.signingId)
+            val binding = signer.getSignaturesOfType(PGPSignature.SUBKEY_BINDING).asSequence().single()
+            assertEquals(renewedAt, binding.creationTime)
+            check(fixtures.verifiesBinding(binding, key, signer))
+            val back = binding.hashedSubPackets.embeddedSignatures.single()
+            assertEquals(PGPSignature.PRIMARYKEY_BINDING, back.signatureType)
+            assertEquals(renewedAt, back.creationTime)
+            back.init(JcaPGPContentVerifierBuilderProvider().setProvider(PgpHelper.BOUNCY_PROVIDER), signer)
+            check(back.verifyCertification(key, signer))
+        }
+        assertDecryption(verify(message, listOf(renewed.publicPath)), text, original.verified)
+    }
+
+    @Test
+    fun `a renewed binding cannot cover a gap after the previous binding expired`() {
+        val primary = fixtures.datedKey()
+        val created = primary.publicKey.creationTime
+        val subkey = fixtures.datedKey(created = created)
+        val original = fixtures.historicalSigner(key = primary, signingSubkey = subkey, bindingLifetimeSeconds = DAY)
+        val old = File(directory, "old.pgp").apply { writeBytes(original.certificate.encoded) }
+        val message = fixtures.message(text, signers = listOf(original), created = Date(created.time + 2 * DAY * 1000))
+        val renewed = fixtures.historicalSigner(
+            key = primary, signingSubkey = subkey, certifiedAt = Date(created.time + 4 * DAY * 1000),
+        )
+
+        assertInvalid(verify(message, listOf(old.path, renewed.publicPath)), invalidBinding)
+    }
+
+    @Test
+    fun `a replacement binding and its back signature must both be live at verification`() {
+        val primary = fixtures.datedKey()
+        val created = primary.publicKey.creationTime
+        val subkey = fixtures.datedKey(created = created)
+        val original = fixtures.historicalSigner(key = primary, signingSubkey = subkey)
+        val message = fixtures.message(text, signers = listOf(original), created = Date(created.time + 2 * DAY * 1000))
+
+        fun checkReplacement(day: Long, bindingLifetime: Long = 0, backLifetime: Long = 0) {
+            val renewed = fixtures.historicalSigner(
+                key = primary, signingSubkey = subkey, certifiedAt = Date(created.time + day * DAY * 1000),
+                bindingLifetimeSeconds = bindingLifetime, backSignatureLifetimeSeconds = backLifetime,
+            )
+            assertInvalid(verify(message, listOf(renewed.publicPath)), invalidBinding)
+        }
+
+        // The key was created seven days ago. Only the replacement is available.
+        checkReplacement(day = 4, bindingLifetime = DAY)
+        checkReplacement(day = 4, backLifetime = DAY)
+        checkReplacement(day = 8)
+    }
+
+    @Test
+    fun `verify respects a later certificate stating the key expired before signing`() {
+        val primary = fixtures.datedKey()
+        val created = primary.publicKey.creationTime.time
+        val original = fixtures.historicalSigner(key = primary)
+        val message = fixtures.message(text, signers = listOf(original), created = Date(created + 2 * DAY * 1000))
+        // Keep the older, permissive copy so a historical-only lookup would accept the message.
+        val old = File(directory, "old.pgp").apply { writeBytes(original.certificate.encoded) }
+        val current = fixtures.historicalSigner(key = primary, certifiedAt = Date(created + 4 * DAY * 1000), lifetimeSeconds = DAY)
+        assertInvalid(verify(message, listOf(old.path, current.publicPath)), expiredKey)
+    }
+
+    @Test
+    fun `a lapsed newest certification cannot lift the current expiry cutoff`() {
+        val primary = fixtures.datedKey()
+        val created = primary.publicKey.creationTime.time
+        val original = fixtures.historicalSigner(key = primary)
+        val message = fixtures.message(text, signers = listOf(original), created = Date(created + 2 * DAY * 1000))
+        val old = File(directory, "old.pgp").apply { writeBytes(original.certificate.encoded) }
+        // Still live: the key expired one day after creation, before the document was signed.
+        val cutoff = fixtures.historicalSigner(key = primary, certifiedAt = Date(created + 3 * DAY * 1000), lifetimeSeconds = DAY)
+        val cutoffFile = File(directory, "cutoff.pgp").apply { writeBytes(cutoff.certificate.encoded) }
+        // Newest, without the cutoff, but its own signature lapsed on day 5.
+        val lapsed = fixtures.historicalSigner(
+            key = primary, certifiedAt = Date(created + 4 * DAY * 1000), certificationLifetimeSeconds = DAY,
+        )
+        assertInvalid(verify(message, listOf(old.path, cutoffFile.path, lapsed.publicPath)), expiredKey)
+    }
+
+    @Test
+    fun `a lapsed newest certification cannot impose its expiry cutoff`() {
+        val primary = fixtures.datedKey()
+        val created = primary.publicKey.creationTime.time
+        val original = fixtures.historicalSigner(key = primary)
+        val message = fixtures.message(text, signers = listOf(original), created = Date(created + 2 * DAY * 1000))
+        val old = File(directory, "old.pgp").apply { writeBytes(original.certificate.encoded) }
+        val lapsed = fixtures.historicalSigner(
+            key = primary, certifiedAt = Date(created + 4 * DAY * 1000), lifetimeSeconds = DAY,
+            certificationLifetimeSeconds = DAY,
+        )
+        assertDecryption(verify(message, listOf(old.path, lapsed.publicPath)), text, original.verified)
+    }
+
+    @Test
+    fun `a signer whose primary has no verified self-certification is not verified`() {
+        val primary = fixtures.datedKey()
+        val subkey = fixtures.datedKey(created = primary.publicKey.creationTime)
+        for (signingSubkey in listOf(null, subkey)) {
+            val ring = fixtures.historicalSigner(key = primary, signingSubkey = signingSubkey)
+            val message = fixtures.message(text, signers = listOf(ring))
+            assertDecryption(verify(message, listOf(ring.publicPath)), text, ring.verified)
+            val broken = fixtures.withoutValidSelfCertification(ring)
+            assertEquals(0, with(PgpHelper) { broken.certificate.publicKey.selfCertifications().count() })
+            assertInvalid(verify(message, listOf(broken.publicPath)), invalidBinding)
+        }
+    }
+
+    @Test
+    fun `a revoked user id's old expiry does not invalidate a signer renewed on another id`() {
+        val ring = fixtures.renewedAfterRevokedUserId()
+        val message = fixtures.message(text, signers = listOf(ring))
+        assertDecryption(verify(message, listOf(ring.publicPath)), text, ring.verified)
+    }
+
+    @Test
+    fun `a revoked public-only subkey in a secret copy invalidates the signer`() {
+        val ring = fixtures.ring("Signer", signingSubkey = true)
+        val message = fixtures.message(text, signers = listOf(ring))
+        val copy = fixtures.secretCopyWithPublicOnly(ring, ring.candidate.key)
+        assertInvalid(verify(message, listOf(ring.publicPath, copy)), revoked)
+    }
+
+    @Test
+    fun `a public-only subkey in a secret ring is not itself a signer candidate`() {
+        val ring = fixtures.ring("Signer", signingSubkey = true)
+        val message = fixtures.message(text, signers = listOf(ring))
+        val copy = fixtures.secretCopyWithPublicOnly(ring, ring.candidate.key, revoked = false)
+        val error = assertIs<Outcome.Error>(verify(message, listOf(copy)))
+        assertEquals(ring.signingId, assertIs<PgpFailure.SignerKeyNotFound>(error.cause).keyId)
+    }
+
+    @Test
+    fun `a later self-certification cannot validate a signature made before key creation`() {
+        val primary = fixtures.datedKey()
+        val signer = fixtures.historicalSigner(key = primary)
+        val before = Date(primary.publicKey.creationTime.time - 60_000)
+        val message = fixtures.message(text, signers = listOf(signer), created = before)
+        val renewed = fixtures.historicalSigner(key = primary, certifiedAt = Date())
+        assertInvalid(verify(message, listOf(renewed.publicPath)), "The signature is dated before the key that made it.")
+    }
+
+    @Test
+    fun `a later self-certification cannot override a verified primary revocation`() {
+        val primary = fixtures.datedKey()
+        val signer = fixtures.historicalSigner(key = primary)
+        val signedAt = Date(primary.publicKey.creationTime.time + DAY * 1000)
+        val message = fixtures.message(text, signers = listOf(signer), created = signedAt)
+        val renewed = fixtures.historicalSigner(key = primary, certifiedAt = Date())
+        assertInvalid(verify(message, listOf(fixtures.withRevocation(renewed))), revoked)
     }
 
     @Test
@@ -367,5 +549,9 @@ class PgpThirdPartySignedMessageTest {
     fun `both paths reject a tampered message`() {
         assertIs<Outcome.Error>(decrypt(fixtures.tampered(fixtures.unsigned(text))))
         assertIs<Outcome.Error>(verify(fixtures.tampered(fixtures.signed(text))))
+    }
+
+    private companion object {
+        const val DAY = 86_400L
     }
 }

@@ -1,5 +1,7 @@
 package ai.passman.pgp.service
 
+import ai.passman.logging.KLogger
+import ai.passman.logging.Logger
 import ai.passman.pgp.BaseTest
 import ai.passman.pgp.TestContextFacade
 import ai.passman.pgp.utils.PgpHelper
@@ -34,7 +36,7 @@ class PgpTest : BaseTest() {
 
     @Test
     fun testEncrypt() = runTest {
-        val plainText = File("src/jvmTest/resources/plaintext.txt").apply {
+        val plainText = temporaryFolder.newFile("plaintext.txt").apply {
             writeText("hello text encrypt.\n")
         }
         val cryptedText = ByteArrayOutputStream()
@@ -44,9 +46,6 @@ class PgpTest : BaseTest() {
         val pubKey = PgpKeys.readPublicKey(pubKeyIn.absolutePath)
         pubKey.let { PgpHelper.encryptFile(cryptedText, plainText, it, armor = true, withIntegrityCheck = true) }
         val encrypted = cryptedText.toString()
-
-        println("encrypted:")
-        println(encrypted)
 
         assertTrue {
             encrypted.startsWith("-----BEGIN PGP MESSAGE-----")
@@ -72,7 +71,7 @@ class PgpTest : BaseTest() {
 
     @Test
     fun testSignEncryptAndVerifyDecrypt() {
-        val plainText = File("src/jvmTest/resources/plaintext.txt").apply {
+        val plainText = temporaryFolder.newFile("plaintext.txt").apply {
             writeText("hello text to sign and encrypt.\n")
         }
 
@@ -85,9 +84,6 @@ class PgpTest : BaseTest() {
 
         val signed = PgpHelper.signAndEncrypt(plainText.readBytes(), privateKey, signer.password, publicKey, true)
 
-        println("signed:")
-        println(signed.decodeToString())
-
         val secretRing = PgpKeys.loadSecretKeyRing(priKeyIn.absolutePath)
         val orig = PgpHelper.decryptAndVerify(signed, secretRing, "password") { keyId ->
             listOfNotNull(PgpKeys.findSignerById(signer.publicPath, keyId))
@@ -98,7 +94,7 @@ class PgpTest : BaseTest() {
 
     @Test
     fun testClearSignAndVerify() {
-        val plainText = File("src/jvmTest/resources/plaintext.txt").apply {
+        val plainText = temporaryFolder.newFile("plaintext.txt").apply {
             writeText("hello text to clear sign.\n")
         }
 
@@ -108,17 +104,54 @@ class PgpTest : BaseTest() {
 
         val signed = PgpHelper.clearSign(plainText.readBytes(), privateKey, signer.password.toCharArray(), "SHA512")
 
-        println("signed:")
-        println(signed.decodeToString())
-
         val verified = PgpHelper.verifyClearSign(signed, signer.publicPath)
-        println("verified: $verified")
         assertTrue(verified)
     }
 
     @Test
+    fun `clear signature verification never logs the text or its line bytes`() {
+        val signer = PgpMessageFixtures(temporaryFolder.root).sender
+        val text = "probe\nQ\nZ\nX\nV\n"
+        val signed = PgpHelper.clearSign(text.toByteArray(), signer.signingKey, signer.password.toCharArray(), "SHA512")
+        // Every argument a logger receives, including throwables and their causes.
+        val captured = mutableListOf<String>()
+        val capture = object : Logger {
+            override fun log(
+                priority: Logger.Priority,
+                explicitTag: String?,
+                inferredTag: String,
+                message: String?,
+                throwable: Throwable?,
+                properties: Map<String, String>?,
+            ) {
+                captured += listOfNotNull(explicitTag, inferredTag, message)
+                generateSequence(throwable) { it.cause }.take(8).forEach { captured += it.stackTraceToString() }
+                properties?.forEach { (key, value) -> captured += key; captured += value }
+            }
+        }
+        KLogger.registerLoggers(capture)
+        try {
+            assertTrue(PgpHelper.verifyClearSign(signed, signer.publicPath))
+        } finally {
+            KLogger.unregisterLoggers(capture)
+        }
+
+        // A one-character line can be recovered from the preceding line's decimal lookahead.
+        val logged = captured.joinToString("\n")
+        assertTrue("probe" !in logged)
+        val recovered = Regex("""\b[0-9]{2,3}\b""").findAll(logged)
+            .map { it.value.toInt().toChar() }
+            .filter { it in "QZXV" }
+            .joinToString("")
+        // Any two consecutive lookahead bytes, not only all four. A lone number may be a line number in a tag.
+        for (pair in listOf("QZ", "ZX", "XV")) {
+            assertTrue(pair !in recovered, "the signed lines can be reconstructed from logged byte values")
+        }
+    }
+
+    @Test
     fun testSignAndVerify() {
-        val plainText = File("src/jvmTest/resources/plaintext.txt").apply {
+        val plainText = temporaryFolder.newFile("plaintext.txt").apply {
             writeText("hello text to sign.\n")
         }
 
@@ -129,11 +162,8 @@ class PgpTest : BaseTest() {
 
         // val signed = pgpHelper.createDetachedSignature(privKey, "password".toCharArray(), plainText.readBytes())
         val signed = PgpHelper.sign(plainText.readBytes(), privateKey, "password", true)
-        println("signed:")
-        println(String(signed))
 
         val verified = PgpHelper.verifySignature(signed, pubKeyIn.absolutePath)
-        println("verified: $verified")
         assertTrue(verified)
     }
 
@@ -147,34 +177,15 @@ class PgpTest : BaseTest() {
         kpg.initialize(1024)
 
         val kp: KeyPair = kpg.generateKeyPair()
-        val out1 = FileOutputStream("src/jvmTest/resources/gen_private.asc")
-        val out2 = FileOutputStream("src/jvmTest/resources/gen_public.asc")
-
-        rkpg.exportKeyPair(out1, out2, kp.public, kp.private, "sterling", "password".toCharArray(), true)
-
-        var contentBuilder = StringBuilder()
-        var fin = FileInputStream("src/jvmTest/resources/gen_public.asc")
-        BufferedReader(InputStreamReader(fin)).use { br ->
-            var line: String?
-            while (br.readLine().also { line = it } != null) {
-                contentBuilder.append(line).append("\n")
+        val secret = temporaryFolder.newFile("gen_private.asc")
+        val public = temporaryFolder.newFile("gen_public.asc")
+        secret.outputStream().use { secretOut ->
+            public.outputStream().use { publicOut ->
+                rkpg.exportKeyPair(secretOut, publicOut, kp.public, kp.private, "Test", "password".toCharArray(), true)
             }
         }
-        println("pub:")
-        println(contentBuilder.toString())
-        File("src/jvmTest/resources/gen_public.asc").deleteOnExit()
-
-        contentBuilder = StringBuilder()
-        fin = FileInputStream("src/jvmTest/resources/gen_private.asc")
-        BufferedReader(InputStreamReader(fin)).use { br ->
-            var line: String?
-            while (br.readLine().also { line = it } != null) {
-                contentBuilder.append(line).append("\n")
-            }
-        }
-        println("secret:")
-        println(contentBuilder.toString())
-        File("src/jvmTest/resources/gen_private.asc").deleteOnExit()
+        val exported = PgpKeys.getSecretKeyRing(secret.readBytes(), "password")
+        assertTrue(PgpKeys.loadPublicKeyRing(public.path).publicKey.hasFingerprint(exported.publicKey.fingerprint))
     }
 
     fun exportAscii(pgpKey: PGPPublicKey): String {

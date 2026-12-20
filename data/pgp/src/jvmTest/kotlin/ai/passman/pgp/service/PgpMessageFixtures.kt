@@ -29,6 +29,7 @@ import org.bouncycastle.bcpg.sig.KeyFlags
 import org.bouncycastle.openpgp.PGPCompressedDataGenerator
 import org.bouncycastle.openpgp.PGPEncryptedDataGenerator
 import org.bouncycastle.openpgp.PGPEncryptedDataList
+import org.bouncycastle.openpgp.PGPKeyPair
 import org.bouncycastle.openpgp.PGPKeyRingGenerator
 import org.bouncycastle.openpgp.PGPLiteralData
 import org.bouncycastle.openpgp.PGPLiteralDataGenerator
@@ -36,10 +37,12 @@ import org.bouncycastle.openpgp.PGPPublicKey
 import org.bouncycastle.openpgp.PGPPublicKeyEncryptedData
 import org.bouncycastle.openpgp.PGPPublicKeyRing
 import org.bouncycastle.openpgp.PGPSecretKey
+import org.bouncycastle.openpgp.PGPSecretKeyRing
 import org.bouncycastle.openpgp.PGPSignature
 import org.bouncycastle.openpgp.PGPSignatureGenerator
 import org.bouncycastle.openpgp.PGPSignatureSubpacketGenerator
 import org.bouncycastle.openpgp.PGPUtil
+import org.bouncycastle.openpgp.operator.bc.BcKeyFingerprintCalculator
 import org.bouncycastle.openpgp.operator.bc.BcPGPDigestCalculatorProvider
 import org.bouncycastle.openpgp.operator.jcajce.JcaPGPContentSignerBuilder
 import org.bouncycastle.openpgp.operator.jcajce.JcaPGPContentVerifierBuilderProvider
@@ -75,8 +78,8 @@ internal class PgpMessageFixtures(private val directory: File) {
         signingSubkey: Boolean = false,
         backSignature: Boolean = true,
         subkeyLifetimeSeconds: Long = 0,
+        password: String = "$name-password",
     ): Ring {
-        val password = "$name-password"
         val generator = PgpKeys.createPgpKeyRingGenerator(
             userId = "$name <$name@example.com>",
             algorithm = EDDSA,
@@ -152,27 +155,72 @@ internal class PgpMessageFixtures(private val directory: File) {
         return binding.verifyCertification(primary, subkey)
     }
 
-    // Both the key and its self-certification predate the test signatures. This keeps expiration
-    // independent of a sleep, a future document timestamp or the pre-creation rejection.
-    fun historicalSigner(lifetimeSeconds: Long = 0, rsa: Boolean = false): Ring {
-        val created = Date(System.currentTimeMillis() - 7 * 86_400_000L)
-        val key = JcaPGPKeyPair(
+    fun datedKey(rsa: Boolean = false, created: Date = Date(System.currentTimeMillis() - 7 * 86_400_000L)) =
+        JcaPGPKeyPair(
             PublicKeyPacket.VERSION_4,
             if (rsa) PublicKeyAlgorithmTags.RSA_GENERAL else PublicKeyAlgorithmTags.EDDSA_LEGACY,
             KeyPairGenerator.getInstance(if (rsa) "RSA" else "Ed25519", PgpHelper.BOUNCY_PROVIDER)
                 .apply { if (rsa) initialize(2048) }.generateKeyPair(), created,
         )
+
+    // Reuse the bare key pairs with a fresh generator to replace all self-signatures on renewal.
+    fun historicalSigner(
+        lifetimeSeconds: Long = 0,
+        rsa: Boolean = false,
+        key: PGPKeyPair = datedKey(rsa),
+        signingSubkey: PGPKeyPair? = null,
+        certifiedAt: Date = key.publicKey.creationTime,
+        bindingLifetimeSeconds: Long = 0,
+        backSignatureLifetimeSeconds: Long = 0,
+        certificationLifetimeSeconds: Long = 0,
+        primaryFlags: Int? = null,
+        userId: String = "Historical <historical@example.com>",
+        encryptionBinding: (PGPSignatureSubpacketGenerator.() -> Unit)? = null,
+    ): Ring {
         val packets = PGPSignatureSubpacketGenerator().apply {
-            setSignatureCreationTime(false, created)
+            setSignatureCreationTime(false, certifiedAt)
+            when {
+                primaryFlags != null -> setKeyFlags(true, primaryFlags)
+                encryptionBinding != null || signingSubkey != null -> setKeyFlags(true, KeyFlags.CERTIFY_OTHER)
+            }
             if (lifetimeSeconds > 0) setKeyExpirationTime(false, lifetimeSeconds)
+            if (certificationLifetimeSeconds > 0) setSignatureExpirationTime(false, certificationLifetimeSeconds)
         }
         val password = "historical-password"
         val generator = PGPKeyRingGenerator(
-            PGPSignature.POSITIVE_CERTIFICATION, key, "Historical <historical@example.com>",
+            PGPSignature.POSITIVE_CERTIFICATION, key, userId,
             BcPGPDigestCalculatorProvider()[HashAlgorithmTags.SHA1], packets.generate(), null,
             signerBuilder(key.publicKey), PgpKeys.createSecretKeyEncryptor(password.toCharArray(), 0x60),
         )
-        return saveRing("historical", password, generator, null)
+        if (signingSubkey != null) {
+            // BC's automatic back signature uses wall-clock time. Date both halves explicitly.
+            val subkey = signingSubkey.publicKey
+            val back = PGPSignatureGenerator(signerBuilder(subkey), subkey).apply {
+                init(PGPSignature.PRIMARYKEY_BINDING, signingSubkey.privateKey)
+                setHashedSubpackets(PGPSignatureSubpacketGenerator().apply {
+                    setSignatureCreationTime(false, certifiedAt)
+                    if (backSignatureLifetimeSeconds > 0) setSignatureExpirationTime(false, backSignatureLifetimeSeconds)
+                }.generate())
+            }.generateCertification(key.publicKey, subkey)
+            val binding = PGPSignatureSubpacketGenerator().apply {
+                setSignatureCreationTime(false, certifiedAt)
+                setKeyFlags(true, KeyFlags.SIGN_DATA)
+                if (lifetimeSeconds > 0) setKeyExpirationTime(false, lifetimeSeconds)
+                if (bindingLifetimeSeconds > 0) setSignatureExpirationTime(false, bindingLifetimeSeconds)
+                addEmbeddedSignature(false, back)
+            }
+            generator.addSubKey(signingSubkey, binding.generate(), null)
+        }
+        if (encryptionBinding != null) {
+            require(rsa)
+            val binding = PGPSignatureSubpacketGenerator().apply {
+                setSignatureCreationTime(false, certifiedAt)
+                setKeyFlags(true, KeyFlags.ENCRYPT_COMMS)
+                encryptionBinding()
+            }
+            generator.addSubKey(datedKey(rsa, key.publicKey.creationTime), binding.generate(), null)
+        }
+        return saveRing("historical", password, generator, signingSubkey?.keyID)
     }
 
     private fun saveRing(name: String, password: String, generator: PGPKeyRingGenerator, subkeyId: Long?): Ring {
@@ -187,6 +235,13 @@ internal class PgpMessageFixtures(private val directory: File) {
     }
 
     fun withRevocation(ring: Ring, revoker: Ring = ring, target: PGPPublicKey = ring.candidate.key): String {
+        val revoked = PGPPublicKey.addCertification(target, revocation(ring, target, revoker))
+        val path = File(directory, "with-revocation.asc").absolutePath
+        PgpKeys.savePublicKeyRingToFile(PGPPublicKeyRing.insertPublicKey(ring.certificate, revoked), path)
+        return path
+    }
+
+    fun revocation(ring: Ring, target: PGPPublicKey, revoker: Ring = ring): PGPSignature {
         val primary = ring.certificate.publicKey
         val secret = PgpKeys.loadSecretKeyRing(revoker.secretPath).secretKey
         val generator = PGPSignatureGenerator(signerBuilder(secret.publicKey), secret.publicKey)
@@ -208,10 +263,72 @@ internal class PgpMessageFixtures(private val directory: File) {
             revocation.verifyCertification(primary, target)
         }
         check(valid == (revoker === ring))
-        val revoked = PGPPublicKey.addCertification(target, revocation)
-        val path = File(directory, "with-revocation.asc").absolutePath
-        PgpKeys.savePublicKeyRingToFile(PGPPublicKeyRing.insertPublicKey(ring.certificate, revoked), path)
-        return path
+        return revocation
+    }
+
+    /** A secret copy of [ring] where [key] is a public-only packet, optionally with a verified revocation. */
+    fun secretCopyWithPublicOnly(ring: Ring, key: PGPPublicKey, revoked: Boolean = true): String {
+        val primary = PgpKeys.loadSecretKeyRing(ring.secretPath).secretKey
+        val subkey = if (revoked) PGPPublicKey.addCertification(key, revocation(ring, key)) else key
+        val bytes = primary.encoded + subkey.encoded
+        val parsed = PGPSecretKeyRing(bytes, BcKeyFingerprintCalculator())
+        check(parsed.secretKeys.asSequence().single().isMasterKey && parsed.publicKey.userIDs.hasNext())
+        val extra = parsed.extraPublicKeys.asSequence().single()
+        check(extra.hasFingerprint(key.fingerprint))
+        check(extra.getSignaturesOfType(PGPSignature.SUBKEY_REVOCATION).hasNext() == revoked)
+        return File(directory, "public-only-subkey.pgp").apply { writeBytes(bytes) }.absolutePath
+    }
+
+    /** [ring] with its only self-certification moved to another user ID, where it does not verify. */
+    fun withoutValidSelfCertification(ring: Ring): Ring {
+        val primary = ring.certificate.publicKey
+        val id = primary.userIDs.asSequence().single()
+        val certification = primary.getSignaturesForID(id).asSequence().single()
+        val moved = PGPPublicKey.addCertification(
+            PGPPublicKey.removeCertification(primary, id), "Moved <moved@example.com>", certification,
+        )
+        return replaceCertificate(ring, PGPPublicKeyRing.insertPublicKey(ring.certificate, moved), "uncertified")
+    }
+
+    /**
+     * As GnuPG leaves a certificate whose expiry was extended after one user ID was revoked:
+     * the revoked ID keeps its original certification with the old expiry.
+     */
+    fun renewedAfterRevokedUserId(): Ring {
+        val key = datedKey(rsa = true)
+        val created = key.publicKey.creationTime.time
+        val flags = KeyFlags.CERTIFY_OTHER or KeyFlags.SIGN_DATA or KeyFlags.ENCRYPT_COMMS or KeyFlags.ENCRYPT_STORAGE
+        val old = "Old <old@example.com>"
+        val ring = historicalSigner(rsa = true, key = key, primaryFlags = flags, lifetimeSeconds = 2 * DAY, userId = old)
+        val primary = ring.certificate.publicKey
+        val private = PgpKeys.getPrivateKey(ring.signingKey, ring.password)
+        fun selfSignature(type: Int, day: Long, id: String, hashed: PGPSignatureSubpacketGenerator.() -> Unit = {}) =
+            PGPSignatureGenerator(signerBuilder(primary), primary).apply {
+                init(type, private)
+                setHashedSubpackets(PGPSignatureSubpacketGenerator().apply {
+                    setSignatureCreationTime(false, Date(created + day * DAY * 1000))
+                    hashed()
+                }.generate())
+            }.generateCertification(id, primary)
+        val new = "New <new@example.com>"
+        val revoked = PGPPublicKey.addCertification(primary, old, selfSignature(PGPSignature.CERTIFICATION_REVOCATION, 3, old))
+        val renewed = PGPPublicKey.addCertification(
+            revoked, new,
+            selfSignature(PGPSignature.POSITIVE_CERTIFICATION, 4, new) {
+                setKeyFlags(true, flags)
+                setKeyExpirationTime(false, 30 * DAY)
+            },
+        )
+        return replaceCertificate(ring, PGPPublicKeyRing(listOf(renewed)), "renewed")
+    }
+
+    private fun replaceCertificate(ring: Ring, certificate: PGPPublicKeyRing, name: String): Ring {
+        val secret = PGPSecretKeyRing.replacePublicKeys(PgpKeys.loadSecretKeyRing(ring.secretPath), certificate)
+        val publicPath = File(directory, "$name-public.asc").absolutePath
+        val secretPath = File(directory, "$name-secret.asc").absolutePath
+        PgpKeys.savePublicKeyRingToFile(certificate, publicPath)
+        PgpKeys.saveSecretKeyRingToFile(secret, secretPath)
+        return Ring(publicPath, secretPath, ring.password, certificate, secret.getSecretKey(ring.signingId))
     }
 
     fun withoutBinding(ring: Ring): String {
@@ -365,4 +482,8 @@ internal class PgpMessageFixtures(private val directory: File) {
 
     fun signerBuilder(key: PGPPublicKey) =
         JcaPGPContentSignerBuilder(key.algorithm, HashAlgorithmTags.SHA512).setProvider(PgpHelper.BOUNCY_PROVIDER)
+
+    companion object {
+        const val DAY = 86_400L
+    }
 }

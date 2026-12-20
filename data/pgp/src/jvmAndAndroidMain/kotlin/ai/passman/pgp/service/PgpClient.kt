@@ -8,6 +8,7 @@ import ai.passman.pgp.toPgpOutcome
 import ai.passman.pgp.unlocking
 import ai.passman.domain.base.catchingCancellable
 import ai.passman.pgp.utils.PgpHelper
+import ai.passman.pgp.utils.changeSecretKeyPassword
 import ai.passman.crypto.io.DurableFiles
 import ai.passman.crypto.io.DurableWriter
 import ai.passman.pgp.utils.PgpKeys
@@ -62,11 +63,8 @@ class PgpClient(
      * Injectable only so a test can make a ring write fail part-way. Production always uses
      * [DurableFiles].
      *
-     * There is no other way to provoke it. Every writer below loads the ring first, and
-     * `PgpKeys.getSecretKeyRing` validates the passphrase at load, so a wrong passphrase throws
-     * before any stream opens; `encode` builds the whole ring in memory before the file is touched.
-     * A durability test with no failure to survive passes against the unfixed code and proves
-     * nothing.
+     * Passphrase failures occur before writing. Injecting a write failure also exercises
+     * preservation of the live file after the replacement has been staged.
      */
     private val durable: DurableWriter = DurableFiles,
 ) {
@@ -469,6 +467,14 @@ class PgpClient(
                 signatureGenerator.init(PGPSignature.CERTIFICATION_REVOCATION, pgpPrivateKey)
             } else {
                 signatureGenerator.init(PGPSignature.POSITIVE_CERTIFICATION, pgpPrivateKey)
+                // Carry the key's expiry, so the new ID's certification cannot read as "never expires"
+                // once the IDs that state it are revoked.
+                val lifetime = with(PgpHelper) { publicKey.keyLifetimeSeconds(System.currentTimeMillis()) }
+                if (lifetime > 0) {
+                    signatureGenerator.setHashedSubpackets(
+                        PGPSignatureSubpacketGenerator().apply { setKeyExpirationTime(false, lifetime) }.generate(),
+                    )
+                }
             }
 
             val updatedSignature = signatureGenerator.generateCertification(userId, publicKey)
@@ -635,28 +641,11 @@ class PgpClient(
         oldPassword: String,
         newPassword: String,
     ) {
-        val secretKeyRing = getSecretKeyRing(keyPair.secretKey!!.path, oldPassword)
-
-        val updatedKeys = mutableListOf<PGPSecretKey>()
-
-        for (secretKey in secretKeyRing.secretKeys) {
-            val oldKeyDecryptor = BcPBESecretKeyDecryptorBuilder(BcPGPDigestCalculatorProvider()).build(oldPassword.toCharArray())
-            val newPbe = PgpKeys.createSecretKeyEncryptor(newPassword.toCharArray())
-
-            // An imported ring may protect a subkey with a passphrase of its own, which the
-            // primary-key preflight in getSecretKeyRing never sees.
-            val newSecretKey = unlocking {
-                PGPSecretKey.copyWithNewPassword(
-                    secretKey,
-                    oldKeyDecryptor,
-                    newPbe,
-                )
-            }
-            updatedKeys.add(newSecretKey)
-        }
-
-        val updatedSecretKeyRing = PGPSecretKeyRing(updatedKeys)
-        writeRing(keyPair.secretKey!!.path) { updatedSecretKeyRing.encode(it) }
+        val selected = requireNotNull(keyPair.secretKey)
+        val file = File(selected.path)
+        val fingerprint = selected.fingerprint.ifEmpty { keyPair.publicKey.fingerprint }
+        val updated = changeSecretKeyPassword(file.readBytes(), fingerprint, oldPassword, newPassword)
+        durable.write(file) { it.write(updated) }
     }
 
     private fun updateKeyRingsWithNewKey(

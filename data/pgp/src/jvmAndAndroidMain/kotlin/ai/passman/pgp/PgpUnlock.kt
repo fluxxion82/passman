@@ -39,6 +39,7 @@ fun Throwable.toPgpOutcome(message: String, fallback: Failure): Outcome.Error {
         is EncryptionKeyUnavailableException -> PgpFailure.EncryptFailure
         is SigningKeyUnavailableException -> PgpFailure.SignFailure
         is UnsupportedRecipientKeyException -> PgpFailure.UnsupportedKeyAlgorithm(problem.algorithmId)
+        is UnsupportedSigningKeyException -> PgpFailure.UnsupportedKeyAlgorithm(problem.algorithmId)
         is SignerKeyNotFoundException -> PgpFailure.SignerKeyNotFound(problem.keyId)
         is SignerKeyInvalidException -> PgpFailure.SignerKeyInvalid
         is SignatureMismatchException -> PgpFailure.SignatureMismatch
