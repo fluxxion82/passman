@@ -408,22 +408,22 @@ internal class LocalPgpRepository(
         getKeys().singleOrNull { key -> key.publicKey.keyId == keyId }
     }
 
-    override suspend fun getPreferredSigningKeyId(): Long? = withContext(coroutinesContextFacade.io) {
+    override suspend fun getPreferredSigningKeyFingerprint(): String? = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
             val user = userPreferences.getUser() as AppUser.LoggedIn
-            pgpPreferences.getPreferredSigningKeyId(user.userName)
+            pgpPreferences.getPreferredSigningKeyFingerprint(user.userName)
         }.getOrElse {
             KLogger.w { "Failed to read the preferred signing key" }
             null
         }
     }
 
-    override suspend fun setPreferredSigningKeyId(keyId: Long) {
+    override suspend fun setPreferredSigningKeyFingerprint(fingerprint: String) {
         withContext(coroutinesContextFacade.io) {
             // A preference write must not turn a completed encryption into a failure.
             catchingCancellable {
                 val user = userPreferences.getUser() as AppUser.LoggedIn
-                pgpPreferences.setPreferredSigningKeyId(user.userName, keyId)
+                pgpPreferences.setPreferredSigningKeyFingerprint(user.userName, fingerprint)
             }.onFailure {
                 KLogger.w { "Failed to remember the preferred signing key" }
             }

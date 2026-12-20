@@ -61,6 +61,9 @@ open class PgpCryptViewModel(
     val isError = MutableStateFlow(false)
     val errorMessage = MutableStateFlow<String?>(null)
 
+    // Keep the identity through a disappearance. The same ID may now resolve to another certificate.
+    private var openedFingerprint: String? = null
+    private val openedKeyMissing get() = openedFingerprint != null && pgpKey.value == null
     private var requiresSignerChoice = false
 
     init {
@@ -74,28 +77,41 @@ open class PgpCryptViewModel(
         viewModelScope.launch {
             val key = getPgpKey(keyId)
             if (key == null) {
-                reportError("", "This key is unavailable. Open the key list to choose another.")
+                reportError("", KEY_UNAVAILABLE)
                 return@launch
             }
-            pgpKey.emit(key)
-            availableActions.value = actionsFor(key, hasSigners = false)
-            currentUserId.emit(key.publicKey.userIds.firstOrNull()?.wireForm().orEmpty())
-            val preferredId = catchingCancellable { getPreferredSigningKey() }.getOrNull()
+            openedFingerprint = key.publicKey.fingerprint
+            showOpenedKey(key)
 
             // The list may never emit. The opened key can sign in the meantime, but this
             // provisional selection must yield to the remembered signer on the first emission.
             val fallback = listOfNotNull(key.takeIf { it.canSign && it.secretKey != null })
-            if (fallback.isNotEmpty()) updateSigningKeys(key, preferredId, fallback)
+            updateSigningKeys(null, fallback)
+            val preferredFingerprint = catchingCancellable { getPreferredSigningKey() }.getOrNull()
             var firstEmission = true
             catchingCancellable {
                 getAllPgpKeys().collect { keys ->
-                    // Preferences and display labels still use IDs. Never resolve a collision
-                    // to whichever certificate happens to occur first in the list.
-                    val counts = keys.groupingBy { it.publicKey.keyId }.eachCount()
-                    val candidates = keys.filter {
+                    // A list can omit the opened key. Confirm a miss before discarding a result.
+                    val listed = keys.firstOrNull { it.publicKey.fingerprint == openedFingerprint }
+                    val refreshed = listed ?: catchingCancellable { getPgpKey(keyId) }.getOrElse {
+                        // A failed lookup says nothing about whether the key is still present.
+                        KLogger.w { "Failed to confirm the opened key" }
+                        return@collect
+                    }
+                    if (refreshed == null || refreshed.publicKey.fingerprint != openedFingerprint) {
+                        keyUnavailable()
+                        return@collect
+                    }
+                    showOpenedKey(refreshed)
+
+                    // Display labels still use IDs. A collision must never leave two
+                    // indistinguishable choices in the picker.
+                    val confirmed = if (listed == null) keys + refreshed else keys
+                    val counts = confirmed.groupingBy { it.publicKey.keyId }.eachCount()
+                    val candidates = confirmed.filter {
                         it.canSign && it.secretKey != null && counts[it.publicKey.keyId] == 1
                     }
-                    updateSigningKeys(key, preferredId, candidates, keepSelection = !firstEmission)
+                    updateSigningKeys(preferredFingerprint, candidates, keepSelection = !firstEmission)
                     firstEmission = false
                 }
             }.onFailure {
@@ -103,6 +119,40 @@ open class PgpCryptViewModel(
                 KLogger.w { "Failed to load signing keys" }
             }
         }
+    }
+
+    private fun showOpenedKey(key: PgpKeyPair) {
+        val previous = pgpKey.value
+        if (previous == null) {
+            isError.value = false
+            errorMessage.value = null
+        } else if (previous.secretKey != null && key.secretKey == null) {
+            // For encrypt-and-sign the passphrase can belong to a different certificate.
+            val signer = selectedSigningKey.value?.publicKey?.fingerprint
+            if (action.value != CryptAction.ENCRYPT_AND_SIGN || signer == null || signer == openedFingerprint) {
+                keyPassword.value = ""
+            }
+        }
+        pgpKey.value = key
+        val ids = key.publicKey.userIds
+        if (ids.none { it.wireForm() == currentUserId.value }) {
+            currentUserId.value = ids.firstOrNull()?.wireForm().orEmpty()
+        }
+    }
+
+    private fun keyUnavailable() {
+        if (openedKeyMissing) return
+        invalidateOutput()
+        keyPassword.value = ""
+        currentUserId.value = ""
+        pgpKey.value = null
+        availableActions.value = emptyList()
+        signingKeys.value = emptyList()
+        if (action.value == CryptAction.ENCRYPT_AND_SIGN && selectedSigningKey.value != null) {
+            requiresSignerChoice = true
+        }
+        selectedSigningKey.value = null
+        reportError("", KEY_UNAVAILABLE)
     }
 
     private fun actionsFor(opened: PgpKeyPair, hasSigners: Boolean): List<CryptAction> =
@@ -116,11 +166,11 @@ open class PgpCryptViewModel(
         }
 
     private fun updateSigningKeys(
-        opened: PgpKeyPair,
-        preferredId: Long?,
+        preferredFingerprint: String?,
         candidates: List<PgpKeyPair>,
         keepSelection: Boolean = true,
     ) {
+        val opened = pgpKey.value ?: return
         signingKeys.value = candidates
         availableActions.value = actionsFor(opened, candidates.isNotEmpty())
         val signing = action.value == CryptAction.ENCRYPT_AND_SIGN
@@ -130,13 +180,18 @@ open class PgpCryptViewModel(
             // Leave Also sign checked even if no candidates remain. The user must opt out
             // explicitly before a file prepared for signing can be sent unsigned.
             requiresSignerChoice = true
-            changeSigner(null)
+            if (current == openedFingerprint && opened.secretKey == null && activeJob == null) {
+                // The opened certificate is unchanged. Its completed result still belongs here.
+                selectedSigningKey.value = null
+            } else {
+                changeSigner(null)
+            }
             return
         }
         if (requiresSignerChoice) return
 
         val next = refreshed?.takeIf { keepSelection }
-            ?: candidates.singleOrNull { it.publicKey.keyId == preferredId }
+            ?: candidates.singleOrNull { it.publicKey.fingerprint == preferredFingerprint }
             ?: candidates.singleOrNull { it.publicKey.fingerprint == opened.publicKey.fingerprint }
             ?: candidates.singleOrNull()
         if (signing && current != next?.publicKey?.fingerprint) {
@@ -231,7 +286,7 @@ open class PgpCryptViewModel(
         }
         complete(encryptAndSignPgp(request), "Encryption and signing failed.") {
             showOutput(it)
-            rememberSigningKey(signer.publicKey.keyId)
+            rememberSigningKey(signer.publicKey.fingerprint)
         }
     }
 
@@ -244,16 +299,14 @@ open class PgpCryptViewModel(
 
     fun onUserIdSelected(userId: String) {
         viewModelScope.launch {
-            currentUserId.emit(userId)
+            if (!openedKeyMissing) currentUserId.emit(userId)
         }
     }
 
     fun onPasswordChanged(password: String) {
         viewModelScope.launch {
-            if (activeJob != null) invalidateOutput()
-            isError.value = false
-            errorMessage.value = null
-            keyPassword.value = password
+            invalidateOutput()
+            if (!openedKeyMissing) keyPassword.value = password
         }
     }
 
@@ -371,6 +424,8 @@ open class PgpCryptViewModel(
         signatureStatus.value = null
         outputFilePath.value = null
         pendingShare.value = null
+        // A late picker result cannot make a missing certificate usable again.
+        if (openedKeyMissing) return
         isError.value = false
         errorMessage.value = null
     }
@@ -393,5 +448,9 @@ open class PgpCryptViewModel(
     override fun onCleared() {
         keyPassword.value = ""
         super.onCleared()
+    }
+
+    private companion object {
+        const val KEY_UNAVAILABLE = "This key is unavailable. Open the key list to choose another."
     }
 }

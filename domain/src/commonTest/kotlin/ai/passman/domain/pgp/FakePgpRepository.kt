@@ -39,8 +39,8 @@ class FakePgpRepository(
     private val userIdModify: (action: UserIdAction) -> Outcome<Unit> = { unsupported("modifyUserId") },
     private val push: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pushPgpKeys") },
     private val pull: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pullPgpKeys") },
-    private val getPreferredSigningKey: () -> Long? = { unsupported("getPreferredSigningKeyId") },
-    private val setPreferredSigningKey: (Long) -> Unit = { unsupported("setPreferredSigningKeyId") },
+    private val getPreferredSigningKey: () -> String? = { unsupported("getPreferredSigningKeyFingerprint") },
+    private val setPreferredSigningKey: (String) -> Unit = { unsupported("setPreferredSigningKeyFingerprint") },
 ) : PgpRepository {
 
     val encryptCalls = mutableListOf<Pair<String, PgpKeyRef>>()
@@ -84,8 +84,8 @@ class FakePgpRepository(
 
     override suspend fun getKeys(): List<PgpKeyPair> = keys()
     override suspend fun getKey(keyId: Long): PgpKeyPair? = unsupported("getKey")
-    override suspend fun getPreferredSigningKeyId(): Long? = getPreferredSigningKey()
-    override suspend fun setPreferredSigningKeyId(keyId: Long) = setPreferredSigningKey(keyId)
+    override suspend fun getPreferredSigningKeyFingerprint(): String? = getPreferredSigningKey()
+    override suspend fun setPreferredSigningKeyFingerprint(fingerprint: String) = setPreferredSigningKey(fingerprint)
     override suspend fun exportPublicKey(keyId: Long): Outcome<String> = unsupported("exportPublicKey")
     override suspend fun getSecretKeyPath(keyId: Long, passphrase: String): Outcome<String> =
         unsupported("getSecretKeyPath")
