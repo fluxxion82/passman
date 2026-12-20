@@ -103,9 +103,19 @@ fun CryptoToolContent(
      * way in, exactly as before.
      */
     onUseSavedPassword: (() -> Unit)? = null,
+    /** Signer choices for Encrypt and sign. An empty list hides the picker. */
+    signingKeyLabels: List<String> = emptyList(),
+    /** Index in [signingKeyLabels], or -1 when no signer is selected. */
+    selectedSigningKeyIndex: Int = -1,
+    /** Receives the index of the signer chosen from [signingKeyLabels]. */
+    onSigningKeySelected: (Int) -> Unit = {},
+    /** Enables both the action button and keyboard submission when the tool is idle. */
+    actionEnabled: Boolean = true,
 ) {
     var passwordVisibility by remember { mutableStateOf(false) }
     val selectedBaseAction = action.baseAction()
+    val showSigner = action == CryptAction.ENCRYPT_AND_SIGN && signingKeyLabels.isNotEmpty()
+    val canExecute = actionEnabled && !isLoading
     val scrollState = rememberScrollState()
 
     LaunchedEffect(outputData.isNotEmpty(), outputNotice, errorMessage) {
@@ -123,11 +133,15 @@ fun CryptoToolContent(
             // Enter in the multiline message/signature fields still inserts a newline — those
             // fields consume the key before this post handler; only single-line fields submit.
             .formKeyboardNavigation(
-                onSubmit = { if (!isLoading) { onExecuteAction(); true } else false },
+                onSubmit = {
+                    if (canExecute) onExecuteAction()
+                    canExecute
+                },
             ),
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
         KeyIdentityHeader(
+            showRecipient = showSigner,
             toolSet = toolSet,
             keyAlgorithm = keyAlgorithm,
             keyName = keyName,
@@ -231,11 +245,22 @@ fun CryptoToolContent(
             }
 
             if (action.requiresPassword()) {
+                val signerLabel = if (showSigner) signingKeyLabels.getOrNull(selectedSigningKeyIndex) else null
+                if (showSigner) {
+                    DropdownField(
+                        modifier = Modifier.fillMaxWidth(),
+                        label = "Sign with",
+                        value = signerLabel.orEmpty(),
+                        items = signingKeyLabels,
+                        selectedIndex = selectedSigningKeyIndex,
+                        onItemSelected = { index, _ -> onSigningKeySelected(index) },
+                    )
+                }
                 OutlinedTextField(
                     value = password,
                     onValueChange = onPasswordChanged,
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Passphrase") },
+                    label = { Text(if (signerLabel == null) "Passphrase" else "Passphrase for $signerLabel") },
                     singleLine = true,
                     isError = isError,
                     colors = passmanTextFieldColors(),
@@ -268,7 +293,7 @@ fun CryptoToolContent(
             PassmanPrimaryButton(
                 onClick = onExecuteAction,
                 modifier = Modifier.fillMaxWidth(),
-                enabled = !isLoading,
+                enabled = canExecute,
             ) {
                 if (isLoading) {
                     CircularProgressIndicator(
@@ -376,6 +401,7 @@ fun CryptoToolContent(
 
 @Composable
 private fun KeyIdentityHeader(
+    showRecipient: Boolean,
     toolSet: ToolSet,
     keyAlgorithm: KeystoreKeyAlgorithm,
     keyName: String,
@@ -386,6 +412,9 @@ private fun KeyIdentityHeader(
     onUserIdSelected: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (showRecipient) {
+            Text(text = "Recipient", style = MaterialTheme.typography.labelLarge)
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
