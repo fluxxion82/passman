@@ -2,6 +2,7 @@ package ai.passman.pgp.service
 
 import ai.passman.pgp.singleKeyRef
 import ai.passman.pgp.BaseTest
+import ai.passman.pgp.EncryptionKeyUnavailableException
 import ai.passman.pgp.MessageNotSignedException
 import ai.passman.pgp.NotEncryptedToKeyException
 import ai.passman.pgp.SignatureMismatchException
@@ -12,6 +13,7 @@ import ai.passman.pgp.UNLOCK_FAILED_MESSAGE
 import ai.passman.pgp.WrongPassphraseException
 import ai.passman.pgp.toPgpOutcome
 import ai.passman.pgp.unlocking
+import ai.passman.pgp.utils.PgpHelper
 import ai.passman.pgp.utils.PgpKeys
 import ai.passman.keys.model.EDDSA
 import ai.passman.domain.base.model.Outcome
@@ -19,6 +21,7 @@ import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.PgpKeyType
+import ai.passman.domain.pgp.model.UserIdAction
 import java.io.File
 import java.nio.file.Files
 import java.security.NoSuchAlgorithmException
@@ -30,9 +33,14 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
+import org.bouncycastle.bcpg.ArmoredOutputStream
+import org.bouncycastle.bcpg.SignatureSubpacketTags
+import org.bouncycastle.bcpg.sig.KeyFlags
 import org.bouncycastle.openpgp.PGPException
 import org.bouncycastle.openpgp.PGPSecretKey
 import org.bouncycastle.openpgp.PGPSecretKeyRing
+import org.bouncycastle.openpgp.PGPUtil
+import org.bouncycastle.openpgp.jcajce.JcaPGPObjectFactory
 import org.bouncycastle.openpgp.operator.bc.BcPBESecretKeyDecryptorBuilder
 import org.bouncycastle.openpgp.operator.bc.BcPGPDigestCalculatorProvider
 import org.junit.Test
@@ -406,6 +414,166 @@ class PgpClientTest : BaseTest() {
     }
 
     @Test
+    fun `changePassword changes only the second secret ring in a binary collection`() =
+        changeSecondPassword()
+
+    @Test
+    fun `changePassword changes only the second secret ring in an armored collection`() =
+        changeSecondPassword(armored = true)
+
+    @Test
+    fun `changePassword preserves a public ring alongside two secret rings`() =
+        changeSecondPassword(includePublic = true)
+
+    @Test
+    fun `a wrong old passphrase leaves the entire collection untouched`() =
+        changeSecondPassword(wrongPassword = true)
+
+    @Test
+    fun `changePassword refuses an unseen second armor block or trailing data before writing`() {
+        val dir = Files.createTempDirectory("pgp-trailing").toFile()
+        try {
+            val fixtures = PgpMessageFixtures(dir)
+            val ring = fixtures.sender
+            val original = File(ring.secretPath).readBytes()
+            val file = File(dir, "collection.asc")
+            val selected = keyPairAt(file.path, ring)
+            for (tail in listOf(File(fixtures.other.secretPath).readBytes(), "trailing".toByteArray())) {
+                val bytes = original + tail
+                file.writeBytes(bytes)
+                val failure = assertFailsWith<PGPException> {
+                    pgpService.changePassword(selected, ring.password, "new")
+                }
+                assertEquals("Cannot change the passphrase safely. The key file was left unchanged.", failure.message)
+                assertTrue(bytes.contentEquals(file.readBytes()))
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `changePassword refuses a stale fingerprint even for a single secret ring`() {
+        val dir = Files.createTempDirectory("pgp-stale").toFile()
+        try {
+            val fixtures = PgpMessageFixtures(dir)
+            val file = File(fixtures.sender.secretPath)
+            val before = file.readBytes()
+            assertFailsWith<PGPException> {
+                pgpService.changePassword(keyPairAt(file.path, fixtures.other), fixtures.sender.password, "new")
+            }
+            assertTrue(before.contentEquals(file.readBytes()))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun changeSecondPassword(
+        armored: Boolean = false,
+        includePublic: Boolean = false,
+        wrongPassword: Boolean = false,
+    ) {
+        val dir = Files.createTempDirectory("pgp-password").toFile()
+        try {
+            val fixtures = PgpMessageFixtures(dir)
+            val a = fixtures.sender
+            val b = fixtures.ring("Second", password = a.password)
+            val first = PgpKeys.loadSecretKeyRing(a.secretPath)
+            val second = PgpKeys.loadSecretKeyRing(b.secretPath)
+            val extra = if (includePublic) fixtures.other.certificate.encoded else byteArrayOf()
+            val packets = first.encoded + second.encoded + extra
+            val file = File(dir, if (armored) "keys.asc" else "keys.pgp")
+            if (armored) {
+                file.outputStream().use { out -> ArmoredOutputStream(out).use { it.write(packets) } }
+            } else {
+                file.writeBytes(packets)
+            }
+            val selected = keyPairAt(file.path, b)
+            if (wrongPassword) {
+                val before = file.readBytes()
+                assertFailsWith<WrongPassphraseException> { pgpService.changePassword(selected, "wrong", "new") }
+                assertTrue(before.contentEquals(file.readBytes()), "failed edit changed the file")
+                return
+            }
+
+            pgpService.changePassword(selected, b.password, "new")
+
+            val result = file.inputStream().use { PGPUtil.getDecoderStream(it).readBytes() }
+            val rings = JcaPGPObjectFactory(result).asSequence().filterIsInstance<PGPSecretKeyRing>().toList()
+            assertEquals(2, rings.size)
+            val (unchanged, changed) = rings
+            assertTrue(changed.toCertificate().encoded.contentEquals(second.toCertificate().encoded))
+            // Compare the actual packets, including the unselected ring's original encoding.
+            assertTrue(result.contentEquals(first.encoded + changed.encoded + extra), "unselected packets changed")
+            for (key in unchanged.secretKeys) PgpKeys.getPrivateKey(key, a.password)
+            for (key in changed.secretKeys) {
+                PgpKeys.getPrivateKey(key, "new")
+                assertFailsWith<WrongPassphraseException> { PgpKeys.getPrivateKey(key, b.password) }
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `adding a user id leaves signing flags on the original identity in force`() {
+        val dir = Files.createTempDirectory("pgp-signing-id").toFile()
+        try {
+            // The original certification is a week old, so the added one is strictly newer.
+            val ring = PgpMessageFixtures(dir).historicalSigner(primaryFlags = KeyFlags.CERTIFY_OTHER or KeyFlags.SIGN_DATA)
+            val signer = ring.secretPath.singleKeyRef()
+            val original = ring.certificate.publicKey.signatures.asSequence().single()
+            val id = "Added <added@example.com>"
+            pgpService.modifyUserId(keyPairAt(ring.secretPath, ring), id, ring.password, UserIdAction.ADD)
+            for (primary in listOf(PgpKeys.loadSecretKeyRing(signer).publicKey, PgpKeys.loadPublicKeyRing(ring.publicPath).publicKey)) {
+                val added = primary.getSignaturesForID(id).asSequence().single()
+                assertTrue(added.creationTime.after(original.creationTime))
+                assertFalse(added.hashedSubPackets.hasSubpacket(SignatureSubpacketTags.KEY_FLAGS))
+                assertEquals(2, with(PgpHelper) { primary.selfCertifications().count() })
+            }
+            assertEquals(ring.signingId, PgpKeys.readSecretKey(signer).keyID)
+            assertTrue(PgpKeys.readSecretKey(signer).isMasterKey)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `an added user id carries the key's expiry`() {
+        val dir = Files.createTempDirectory("pgp-user-id-expiry").toFile()
+        try {
+            val lifetime = 30 * 86_400L
+            val ring = PgpMessageFixtures(dir).historicalSigner(lifetimeSeconds = lifetime, rsa = true)
+            val id = "Added <added@example.com>"
+            pgpService.modifyUserId(keyPairAt(ring.secretPath, ring), id, ring.password, UserIdAction.ADD)
+            for (primary in listOf(PgpKeys.loadSecretKeyRing(ring.secretPath).publicKey, PgpKeys.loadPublicKeyRing(ring.publicPath).publicKey)) {
+                val added = primary.getSignaturesForID(id).asSequence().single()
+                assertEquals(lifetime, added.hashedSubPackets.keyExpirationTime)
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `adding a user id cannot silently extend an expired primary`() {
+        val dir = Files.createTempDirectory("pgp-user-id").toFile()
+        try {
+            val ring = PgpMessageFixtures(dir).historicalSigner(lifetimeSeconds = 86_400, rsa = true)
+            val recipient = ring.publicPath.singleKeyRef()
+            assertFailsWith<EncryptionKeyUnavailableException> { PgpKeys.readPublicKey(recipient) }
+            val id = "Added <added@example.com>"
+            pgpService.modifyUserId(keyPairAt(ring.secretPath, ring), id, ring.password, UserIdAction.ADD)
+            val primary = PgpKeys.loadPublicKeyRing(ring.publicPath).publicKey
+            assertTrue(primary.userIDs.asSequence().contains(id))
+            assertEquals(2, with(PgpHelper) { primary.selfCertifications().count() })
+            assertFailsWith<EncryptionKeyUnavailableException> { PgpKeys.readPublicKey(recipient) }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun `an algorithm this build cannot load is not reported as a wrong passphrase`() {
         val stripped = PGPException("Exception decrypting key", NoSuchAlgorithmException("no such provider"))
 
@@ -448,23 +616,24 @@ class PgpClientTest : BaseTest() {
         assertEquals(Outcome.Error(UNLOCK_FAILED_MESSAGE, PgpFailure.WrongPassword), outcome)
     }
 
-    private fun keyPairAt(secretPath: String): PgpKeyPair {
+    private fun keyPairAt(secretPath: String, ring: PgpMessageFixtures.Ring? = null): PgpKeyPair {
         val key = PgpKey(
             fileName = File(secretPath).name,
             path = secretPath,
             type = PgpKeyType.Secret,
-            keyId = 0,
+            keyId = ring?.certificate?.publicKey?.keyID ?: 0,
             creationTime = 0,
             expirationTime = null,
             isRevoked = false,
             algorithm = "EDDSA",
             bitStrength = 256,
             userIds = emptyList(),
-            fingerprint = "",
+            fingerprint = ring?.verified?.primaryFingerprint.orEmpty(),
             isMaster = true,
             isSigningKey = true,
             isEncryptionKey = false,
         )
-        return PgpKeyPair(publicKey = key, secretKey = key)
+        val public = key.copy(type = PgpKeyType.Public, path = ring?.publicPath ?: secretPath)
+        return PgpKeyPair(publicKey = public, secretKey = key)
     }
 }

@@ -19,6 +19,10 @@ class UnsupportedRecipientKeyException(val algorithmId: Int) : PgpMessageExcepti
     "this key uses algorithm $algorithmId, which this version cannot read; refusing to encrypt to it",
 )
 
+class UnsupportedSigningKeyException(val algorithmId: Int) : PgpMessageException(
+    "This key uses algorithm $algorithmId, which this version cannot read. Signing was refused.",
+)
+
 class SignerKeyNotFoundException(val keyId: Long) : PgpMessageException(
     "No imported key matches the signature's key ID ${"%016X".format(keyId)}. " +
         "Import the sender's public key to verify, or use Decrypt to read it unverified.",

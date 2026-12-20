@@ -5,6 +5,7 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.domain.pgp.model.PgpSignatureStatus
+import ai.passman.pgp.utils.PgpKeys
 import ai.passman.pgp.utils.UNKNOWN_ALGORITHM_ID
 import ai.passman.pgp.utils.unknownAlgorithmSubkeyPacket
 import java.io.File
@@ -109,6 +110,18 @@ class PgpTwoRingRoundTripTest {
             "this key uses algorithm $UNKNOWN_ALGORITHM_ID, which this version cannot read; refusing to encrypt to it",
             error.message,
         )
+        assertEquals(UNKNOWN_ALGORITHM_ID, assertIs<PgpFailure.UnsupportedKeyAlgorithm>(error.cause).algorithmId)
+    }
+
+    @Test
+    fun `signing reports the unsupported algorithm on a secret ring`() {
+        val sender = fixtures.sender
+        val signer = sender.secretPath.singleKeyRef()
+        val secret = PgpKeys.loadSecretKeyRing(sender.secretPath)
+        File(sender.secretPath).writeBytes(secret.encoded + unknownAlgorithmSubkeyPacket())
+
+        val outcome = fixtures.client.clearSign(TEXT, signer, sender.password)
+        val error = assertIs<Outcome.Error>(outcome)
         assertEquals(UNKNOWN_ALGORITHM_ID, assertIs<PgpFailure.UnsupportedKeyAlgorithm>(error.cause).algorithmId)
     }
 

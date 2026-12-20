@@ -25,17 +25,15 @@ class PgpKeyRingSupportTest {
 
     @Test
     fun `a v4 primary with an unknown algorithm is reported by id`() {
-        val packets = keyPacket(tag = TAG_PUBLIC_KEY, version = 4, algorithm = ML_KEM)
-
-        assertEquals(PgpKeyRingSupport.UnsupportedAlgorithm(ML_KEM), inspectKeyRingSupport(packets))
+        assertUnsupported(101)
     }
 
     @Test
     fun `a v6 key with an unknown algorithm is reported rather than accepted`() {
         // The case BouncyCastle accepts outright, as an opaque blob with a nonsense bit strength.
-        val packets = keyPacket(tag = TAG_PUBLIC_KEY, version = 6, algorithm = ML_KEM)
+        val packets = keyPacket(tag = TAG_PUBLIC_KEY, version = 6, algorithm = PRIVATE_ALGORITHM)
 
-        assertEquals(PgpKeyRingSupport.UnsupportedAlgorithm(ML_KEM), inspectKeyRingSupport(packets))
+        assertEquals(PgpKeyRingSupport.UnsupportedAlgorithm(PRIVATE_ALGORITHM), inspectKeyRingSupport(packets))
     }
 
     @Test
@@ -57,17 +55,32 @@ class PgpKeyRingSupportTest {
     @Test
     fun `a supported subkey after an unsupported one does not mask it`() {
         val packets = developerRingBytes() +
-            keyPacket(tag = TAG_PUBLIC_SUBKEY, version = 4, algorithm = ML_DSA) +
+            keyPacket(tag = TAG_PUBLIC_SUBKEY, version = 4, algorithm = PRIVATE_ALGORITHM) +
             keyPacket(tag = TAG_PUBLIC_SUBKEY, version = 4, algorithm = RSA)
 
-        assertEquals(PgpKeyRingSupport.UnsupportedAlgorithm(ML_DSA), inspectKeyRingSupport(packets))
+        assertEquals(PgpKeyRingSupport.UnsupportedAlgorithm(PRIVATE_ALGORITHM), inspectKeyRingSupport(packets))
     }
 
     @Test
-    fun `the private experimental range is not treated as supported`() {
-        val packets = keyPacket(tag = TAG_PUBLIC_KEY, version = 4, algorithm = 100)
+    fun `the private experimental range is not treated as supported`() = assertUnsupported(PRIVATE_ALGORITHM)
 
-        assertEquals(PgpKeyRingSupport.UnsupportedAlgorithm(100), inspectKeyRingSupport(packets))
+    @Test
+    fun `algorithms with composite key parsers still need explicit application support`() {
+        for (id in listOf(30, 35)) assertUnsupported(id)
+    }
+
+    @Test
+    fun `inspection refuses Diffie-Hellman algorithm 21`() = assertUnsupported(21)
+
+    @Test
+    fun `inspection refuses AEDH algorithm 23`() = assertUnsupported(23)
+
+    @Test
+    fun `inspection refuses AEDSA algorithm 24`() = assertUnsupported(24)
+
+    private fun assertUnsupported(id: Int) {
+        val packets = keyPacket(tag = TAG_PUBLIC_KEY, version = 4, algorithm = id)
+        assertEquals(PgpKeyRingSupport.UnsupportedAlgorithm(id), inspectKeyRingSupport(packets))
     }
 
     @Test
@@ -99,10 +112,10 @@ class PgpKeyRingSupportTest {
     fun `an indeterminate-length packet cannot hide an unknown algorithm in the tail`() {
         // 0xBB: old format, tag 14 (public subkey), length type 3 — "runs to end of input". A
         // walker that treated that as a clean stop would vouch for the supported ring in front of
-        // it and never look at the v6 ML-KEM key behind it.
+        // it and never look at the v6 unknown key behind it.
         val hidden = developerRingBytes() +
             byteArrayOf(0xBB.toByte()) +
-            keyPacket(tag = TAG_PUBLIC_SUBKEY, version = 6, algorithm = ML_KEM)
+            keyPacket(tag = TAG_PUBLIC_SUBKEY, version = 6, algorithm = PRIVATE_ALGORITHM)
 
         assertEquals(PgpKeyRingSupport.NotAKeyRing, inspectKeyRingSupport(hidden))
     }
@@ -113,7 +126,7 @@ class PgpKeyRingSupportTest {
         // in chunks this walker deliberately does not follow.
         val hidden = developerRingBytes() +
             byteArrayOf(0xCE.toByte(), 0xE1.toByte()) +
-            keyPacket(tag = TAG_PUBLIC_SUBKEY, version = 4, algorithm = ML_KEM)
+            keyPacket(tag = TAG_PUBLIC_SUBKEY, version = 4, algorithm = PRIVATE_ALGORITHM)
 
         assertEquals(PgpKeyRingSupport.NotAKeyRing, inspectKeyRingSupport(hidden))
     }
@@ -159,8 +172,6 @@ class PgpKeyRingSupportTest {
     private companion object {
         const val PRIVATE_ALGORITHM = 100
         const val RSA = 1
-        const val ML_DSA = 30
-        const val ML_KEM = 35
         const val TAG_PUBLIC_KEY = 6
         const val TAG_PUBLIC_SUBKEY = 14
     }

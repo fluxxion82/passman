@@ -4,7 +4,8 @@ import ai.passman.keys.model.RSA
 import ai.passman.pgp.service.PgpClient
 import ai.passman.pgp.utils.PgpKeys
 import ai.passman.domain.base.model.Outcome
-import java.io.File
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 import kotlin.test.Test
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -12,6 +13,9 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Before
 
 class PGPKeysTest {
+    @get:Rule
+    val temporaryFolder = TemporaryFolder()
+
     private lateinit var pgpService: PgpClient
 
     @Before
@@ -27,7 +31,7 @@ class PGPKeysTest {
         val secretKey = PgpKeys.getSecretSignKeyFromRing(secretKeyRing)
         val publicKey = PgpKeys.getPublicEncryptKeyFromRing(secretKeyRing)
 
-        val publicKeyFile = File("src/jvmTest/resources/publicKey.asc").apply { writeBytes(publicKey!!.encoded) }
+        val publicKeyFile = temporaryFolder.newFile("publicKey.asc").apply { writeBytes(publicKey!!.encoded) }
 
         when (val outcomeSign = pgpService.encryptPgpMessage(original, publicKeyFile.absolutePath.singleKeyRef())) {
             is Outcome.Success -> {
@@ -36,7 +40,7 @@ class PGPKeysTest {
                     encrypted.startsWith("-----BEGIN PGP MESSAGE-----")
                 }
 
-                val privateKeyFile = File("src/jvmTest/resources/privateKey.asc").apply {
+                val privateKeyFile = temporaryFolder.newFile("privateKey.asc").apply {
                     writeBytes(secretKey!!.encoded)
                 }
 
@@ -44,13 +48,9 @@ class PGPKeysTest {
                 assertTrue {
                     verified is Outcome.Success && original == verified.value.output
                 }
-
-                privateKeyFile.delete()
             }
 
             is Outcome.Error -> assertTrue(false, outcomeSign.message)
         }
-
-        publicKeyFile.delete()
     }
 }
