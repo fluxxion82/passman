@@ -534,7 +534,7 @@ object PgpHelper {
         }
     }
 
-    private fun PGPPublicKey.selfCertifications(): Sequence<PGPSignature> = sequence {
+    internal fun PGPPublicKey.selfCertifications(): Sequence<PGPSignature> = sequence {
         val primary = this@selfCertifications
         // Raw ids preserve the exact bytes covered by the certification.
         for (id in primary.rawUserIDs) {
@@ -559,7 +559,7 @@ object PgpHelper {
         return lifetime > 0 && time > creationTime.time + lifetime * 1000L
     }
 
-    private inline fun verifyWith(key: PGPPublicKey, signature: PGPSignature, check: PGPSignature.() -> Boolean): Boolean =
+    internal inline fun verifyWith(key: PGPPublicKey, signature: PGPSignature, check: PGPSignature.() -> Boolean): Boolean =
         try {
             signature.init(JcaPGPContentVerifierBuilderProvider().setProvider(BOUNCY_PROVIDER), key)
             signature.check()

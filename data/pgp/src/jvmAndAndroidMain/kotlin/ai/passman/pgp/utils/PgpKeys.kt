@@ -1,5 +1,7 @@
 package ai.passman.pgp.utils
 
+import ai.passman.pgp.SigningKeyUnavailableException
+import ai.passman.pgp.UnsupportedRecipientKeyException
 import ai.passman.pgp.unlocking
 import ai.passman.crypto.io.DurableFiles
 import ai.passman.crypto.io.DurableWriter
@@ -146,9 +148,8 @@ object PgpKeys {
         // the user's own key material and stop two devices converging. Holding the ring is safe.
         // Using it is not.
         val support = inspectKeyRingSupport(bakey)
-        require(support !is PgpKeyRingSupport.UnsupportedAlgorithm) {
-            "this key uses algorithm ${(support as PgpKeyRingSupport.UnsupportedAlgorithm).algorithmId}, " +
-                "which this version cannot read; refusing to encrypt to it"
+        if (support is PgpKeyRingSupport.UnsupportedAlgorithm) {
+            throw UnsupportedRecipientKeyException(support.algorithmId)
         }
 
         val objectFactory = PGPObjectFactory(bakey, BcKeyFingerprintCalculator())
@@ -186,20 +187,68 @@ object PgpKeys {
             )
         }
 
-        // we just loop through the collection till we find a key suitable for encryption, in the real
-        // world you would probably want to be a bit smarter about this.
-        val keyRingIter: Iterator<*> = pgpSec.keyRings
-        while (keyRingIter.hasNext()) {
-            val keyRing: PGPSecretKeyRing = keyRingIter.next() as PGPSecretKeyRing
-            val keyIter: Iterator<*> = keyRing.secretKeys
-            while (keyIter.hasNext()) {
-                val key: PGPSecretKey = keyIter.next() as PGPSecretKey
-                if (key.isSigningKey) {
+        var sawFlags = false
+        for (ring in pgpSec.keyRings) {
+            val hasFlags = ring.carriesKeyFlags()
+            if (hasFlags) sawFlags = true
+            for (key in ring.secretKeys) {
+                if (!key.isSigningKey || key.isPrivateKeyEmpty) continue
+                if (!hasFlags || key.publicKey.verifiedKeyFlags(ring.publicKey) and KeyFlags.SIGN_DATA != 0) {
                     return key
                 }
             }
         }
+        if (sawFlags) throw SigningKeyUnavailableException()
         throw IllegalArgumentException("Can't find signing key in key ring.")
+    }
+
+    /**
+     * Hashed flags on any primary certification, direct-key signature or subkey binding
+     * disable legacy fallback regardless of issuer or validity. Only verified self-signatures
+     * and bindings grant usage in [verifiedKeyFlags], so damaged or foreign signatures can
+     * cause refusal but can never enable fallback.
+     */
+    private fun PGPSecretKeyRing.carriesKeyFlags(): Boolean {
+        for (key in publicKeys) {
+            if (!key.isMasterKey) {
+                val bindings = key.getSignaturesOfType(PGPSignature.SUBKEY_BINDING)
+                if (bindings.asSequence().any { it.hasKeyFlags() }) return true
+                continue
+            }
+            for (signature in key.signatures) {
+                if (!signature.isCertification() && signature.signatureType != PGPSignature.DIRECT_KEY) continue
+                if (signature.hasKeyFlags()) return true
+            }
+        }
+        return false
+    }
+
+    private fun PGPSignature.hasKeyFlags(): Boolean =
+        hashedSubPackets?.hasSubpacket(SignatureSubpacketTags.KEY_FLAGS) == true
+
+    private fun PGPPublicKey.verifiedKeyFlags(primary: PGPPublicKey): Int {
+        val key = this
+        val verified = if (isMasterKey) {
+            with(PgpHelper) { key.selfCertifications() }
+        } else {
+            getSignaturesOfType(PGPSignature.SUBKEY_BINDING).asSequence().filter { binding ->
+                PgpHelper.verifyWith(primary, binding) { verifyCertification(primary, key) }
+            }
+        }
+        var latest = Long.MIN_VALUE
+        var flags = 0
+        for (signature in verified) {
+            if (!signature.hasKeyFlags()) continue
+            val hashed = signature.hashedSubPackets
+            val time = signature.creationTime.time
+            if (time > latest) {
+                latest = time
+                flags = hashed.keyFlags
+            } else if (time == latest) {
+                flags = flags or hashed.keyFlags
+            }
+        }
+        return flags
     }
 
     private fun checkKeyFlagsForEncryption(key: PGPPublicKey): Boolean {

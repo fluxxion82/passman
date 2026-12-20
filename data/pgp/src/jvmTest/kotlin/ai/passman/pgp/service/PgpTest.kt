@@ -17,10 +17,15 @@ import org.bouncycastle.bcpg.ArmoredOutputStream
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.bouncycastle.openpgp.PGPPublicKey
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class PgpTest : BaseTest() {
     private lateinit var coroutinesContextFacade: CoroutinesContextFacade
+
+    @get:Rule
+    val temporaryFolder = TemporaryFolder()
 
     @Before
     fun setUp() {
@@ -73,18 +78,19 @@ class PgpTest : BaseTest() {
 
         val pubKeyIn = File("src/jvmTest/resources/pgpTestPublicKey.asc")
         val priKeyIn = File("src/jvmTest/resources/pgpTestPrivateKey.asc")
+        val signer = PgpMessageFixtures(temporaryFolder.root).rsaRing("Sender")
 
-        val privateKey = PgpKeys.readSecretKey(priKeyIn.absolutePath)
+        val privateKey = PgpKeys.readSecretKey(signer.secretPath)
         val publicKey = PgpKeys.readPublicKey(pubKeyIn.absolutePath)
 
-        val signed = PgpHelper.signAndEncrypt(plainText.readBytes(), privateKey, "password", publicKey, true)
+        val signed = PgpHelper.signAndEncrypt(plainText.readBytes(), privateKey, signer.password, publicKey, true)
 
         println("signed:")
         println(signed.decodeToString())
 
         val secretRing = PgpKeys.loadSecretKeyRing(priKeyIn.absolutePath)
         val orig = PgpHelper.decryptAndVerify(signed, secretRing, "password") { keyId ->
-            listOfNotNull(PgpKeys.findSignerById(pubKeyIn.absolutePath, keyId))
+            listOfNotNull(PgpKeys.findSignerById(signer.publicPath, keyId))
         }
 
         assertContentEquals(plainText.readBytes(), orig.bytes)
@@ -96,17 +102,16 @@ class PgpTest : BaseTest() {
             writeText("hello text to clear sign.\n")
         }
 
-        val pubKeyIn = File("src/jvmTest/resources/pgpTestPublicKey.asc")
-        val priKeyIn = File("src/jvmTest/resources/pgpTestPrivateKey.asc")
+        val signer = PgpMessageFixtures(temporaryFolder.root).rsaRing("Sender")
 
-        val privateKey = PgpKeys.readSecretKey(priKeyIn.absolutePath)
+        val privateKey = PgpKeys.readSecretKey(signer.secretPath)
 
-        val signed = PgpHelper.clearSign(plainText.readBytes(), privateKey, "password".toCharArray(), "SHA512")
+        val signed = PgpHelper.clearSign(plainText.readBytes(), privateKey, signer.password.toCharArray(), "SHA512")
 
         println("signed:")
         println(signed.decodeToString())
 
-        val verified = PgpHelper.verifyClearSign(signed, pubKeyIn.absolutePath)
+        val verified = PgpHelper.verifyClearSign(signed, signer.publicPath)
         println("verified: $verified")
         assertTrue(verified)
     }

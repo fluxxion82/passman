@@ -5,6 +5,12 @@ import org.bouncycastle.openpgp.PGPException
 /** Only app-authored text can cross the boundary into a decrypt error shown on screen. */
 sealed class PgpMessageException(val userMessage: String) : PGPException(userMessage)
 
+class SigningKeyUnavailableException : PgpMessageException("This key cannot sign.")
+
+class UnsupportedRecipientKeyException(val algorithmId: Int) : PgpMessageException(
+    "this key uses algorithm $algorithmId, which this version cannot read; refusing to encrypt to it",
+)
+
 class SignerKeyNotFoundException(val keyId: Long) : PgpMessageException(
     "No imported key matches the signature's key ID ${"%016X".format(keyId)}. " +
         "Import the sender's public key to verify, or use Decrypt to read it unverified.",
