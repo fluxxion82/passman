@@ -53,6 +53,7 @@ class LocalPgpRepositoryTest {
     private lateinit var pgpUserDir: File
     private lateinit var repository: LocalPgpRepository
     private lateinit var pgpPreferences: FakePgpPreferences
+    private lateinit var userPreferences: FakePreferences
     private lateinit var publicRing: PGPPublicKeyRing
     private lateinit var secretRing: PGPSecretKeyRing
 
@@ -67,7 +68,8 @@ class LocalPgpRepositoryTest {
     }
 
     private class FakePreferences : UserPreferences {
-        override suspend fun getUser(): AppUser = AppUser.LoggedIn("alice", Password("password", "salt"))
+        var userName = "alice"
+        override suspend fun getUser(): AppUser = AppUser.LoggedIn(userName, Password("password", "salt"))
         override suspend fun upsert(user: AppUser) = Unit
         override suspend fun getStoredCredentials(username: String): Password? = null
         override suspend fun getUserState(): UserState? = null
@@ -78,9 +80,18 @@ class LocalPgpRepositoryTest {
 
     private class FakePgpPreferences : PgpPreferences {
         val developerKeyImportedFor = mutableSetOf<String>()
+        private val preferredSigningKeys = mutableMapOf<String, Long>()
+        var failPreferredSigningKeyRead = false
         override suspend fun getPgpKeyList(): List<PgpKey> = emptyList()
         override suspend fun addPgpKey(pgpKey: PgpKey) = Unit
         override suspend fun addPgpKeys(pgpKeys: List<PgpKey>) = Unit
+        override suspend fun getPreferredSigningKeyId(userName: String): Long? {
+            if (failPreferredSigningKeyRead) error("Preference unavailable")
+            return preferredSigningKeys[userName]
+        }
+        override suspend fun setPreferredSigningKeyId(userName: String, keyId: Long) {
+            preferredSigningKeys[userName] = keyId
+        }
         override suspend fun isDeveloperKeyImported(userName: String): Boolean =
             userName in developerKeyImportedFor
         override suspend fun setDeveloperKeyImported(userName: String) {
@@ -121,11 +132,12 @@ class LocalPgpRepositoryTest {
         PgpKeys.savePublicKeyRingToFile(publicRing, publicRingFile.absolutePath)
 
         pgpPreferences = FakePgpPreferences()
+        userPreferences = FakePreferences()
         repository = LocalPgpRepository(
             platform = FakePlatform(localDir),
             coroutinesContextFacade = DefaultContextFacade(),
             pgpClient = PgpClient(),
-            userPreferences = FakePreferences(),
+            userPreferences = userPreferences,
             pgpTransferService = FakeTransferService(),
             pgpPreferences = pgpPreferences,
         )
@@ -134,6 +146,24 @@ class LocalPgpRepositoryTest {
     @AfterTest
     fun tearDown() {
         localDir.deleteRecursively()
+    }
+
+    @Test
+    fun preferredSigningKeyRoundTripsForTheLoggedInAccount() = runBlocking {
+        val keyId = publicRing.publicKey.keyID
+
+        repository.setPreferredSigningKeyId(keyId)
+
+        assertEquals(keyId, repository.getPreferredSigningKeyId())
+        userPreferences.userName = "bob"
+        assertNull(repository.getPreferredSigningKeyId())
+    }
+
+    @Test
+    fun preferredSigningKeyReturnsNullWhenTheStoreThrowsOnRead() = runBlocking {
+        pgpPreferences.failPreferredSigningKeyRead = true
+
+        assertNull(repository.getPreferredSigningKeyId())
     }
 
     // Neither half of the sender's ring belongs to Alice until the test imports it.

@@ -10,6 +10,7 @@ class EncryptAndSignPgp(
 
     sealed interface EncryptAndSignPgpData
 
+    /** [publicKeyPath] belongs to the recipient. [privateKeyPath] and [password] belong to the signer. */
     data class EncryptAndSignPgpText(
         val plainText: String,
         val publicKeyPath: String,
@@ -18,6 +19,7 @@ class EncryptAndSignPgp(
         val armor: Boolean
     ): EncryptAndSignPgpData
 
+    /** [publicKeyPath] belongs to the recipient. [privateKeyPath] and [password] belong to the signer. */
     data class EncryptAndSignPgpFile(
         val filePath: String,
         val publicKeyPath: String,

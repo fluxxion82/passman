@@ -6,6 +6,8 @@ interface PgpPreferences {
     suspend fun getPgpKeyList(): List<PgpKey>
     suspend fun addPgpKey(pgpKey: PgpKey)
     suspend fun addPgpKeys(pgpKeys: List<PgpKey>)
+    suspend fun getPreferredSigningKeyId(userName: String): Long?
+    suspend fun setPreferredSigningKeyId(userName: String, keyId: Long)
 
     /**
      * Whether the bundled developer key's once-per-account auto-import already ran for

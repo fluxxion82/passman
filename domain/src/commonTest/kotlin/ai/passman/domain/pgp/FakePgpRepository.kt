@@ -38,6 +38,8 @@ class FakePgpRepository(
     private val userIdModify: (action: UserIdAction) -> Outcome<Unit> = { unsupported("modifyUserId") },
     private val push: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pushPgpKeys") },
     private val pull: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pullPgpKeys") },
+    private val getPreferredSigningKey: () -> Long? = { unsupported("getPreferredSigningKeyId") },
+    private val setPreferredSigningKey: (Long) -> Unit = { unsupported("setPreferredSigningKeyId") },
 ) : PgpRepository {
 
     val encryptCalls = mutableListOf<Pair<String, String>>()
@@ -81,6 +83,8 @@ class FakePgpRepository(
 
     override suspend fun getKeys(): List<PgpKeyPair> = keys()
     override suspend fun getKey(keyId: Long): PgpKeyPair? = unsupported("getKey")
+    override suspend fun getPreferredSigningKeyId(): Long? = getPreferredSigningKey()
+    override suspend fun setPreferredSigningKeyId(keyId: Long) = setPreferredSigningKey(keyId)
     override suspend fun getPublicKeyPath(keyId: Long): Outcome<String> = unsupported("getPublicKeyPath")
     override suspend fun getSecretKeyPath(keyId: Long, passphrase: String): Outcome<String> =
         unsupported("getSecretKeyPath")

@@ -73,9 +73,11 @@ import ai.passman.domain.pgp.ExportPgpPrivateKey
 import ai.passman.domain.pgp.GetAllPgpKeys
 import ai.passman.domain.pgp.GetPgpKey
 import ai.passman.domain.pgp.GetPgpPublicKeyPath
+import ai.passman.domain.pgp.GetPreferredSigningKey
 import ai.passman.domain.pgp.ImportDeveloperKey
 import ai.passman.domain.pgp.ImportPgpKey
 import ai.passman.domain.pgp.ModifySubKey
+import ai.passman.domain.pgp.RememberSigningKey
 import ai.passman.domain.pgp.SignPgp
 import ai.passman.domain.pgp.UpdateUserId
 import ai.passman.domain.pgp.VerifyClearSignature
@@ -197,6 +199,8 @@ val domainModule = module {
     single { DecryptAndVerify(pgpRepository = get()) }
     single { GetAllPgpKeys(pgpRepository = get(), pgpEventPersistence = get()) }
     single { GetPgpKey(pgpRepository = get()) }
+    single { GetPreferredSigningKey(pgpRepository = get()) }
+    single { RememberSigningKey(pgpRepository = get()) }
     single { GetPgpPublicKeyPath(pgpRepository = get()) }
     single { ExportPgpPrivateKey(pgpRepository = get()) }
     single { AddSubKey(pgpRepository = get(), pgpEventPersistence = get()) }
