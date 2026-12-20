@@ -305,10 +305,8 @@ class PgpClient(
             val privateKeyIn = PgpKeys.readSecretKey(privateKeyPath)
             val publicKeyIn = PgpKeys.readPublicKey(publicKeyPath)
 
-            val text = StringBuilder(plainText).append("\n").toString()
-
             Outcome.Success(
-                String(PgpHelper.signAndEncrypt(text.toByteArray(), privateKeyIn, keyPassword, publicKeyIn, true))
+                String(PgpHelper.signAndEncrypt(plainText.encodeToByteArray(), privateKeyIn, keyPassword, publicKeyIn, true))
             )
         }.getOrElse {
             KLogger.e(it) { "failed to sign and encrypt" }
@@ -333,7 +331,7 @@ class PgpClient(
             // In memory, like the clear-sign path: the document being encrypted is not this
             // method's to rewrite.
             val resultBytes = PgpHelper.signAndEncrypt(
-                plainFile.readBytes().withTrailingNewline(),
+                plainFile.readBytes(),
                 privateKeyIn,
                 keyPassword,
                 publicKeyIn,

@@ -52,7 +52,7 @@ class PgpThirdPartySignedMessageTest {
 
     @Test
     fun `plain decrypt reports the claimed sender without verifying`() {
-        assertDecryption(decrypt(fixtures.signed(text)), "$text\n", PgpSignatureStatus.Unchecked(listOf(sender.signingId)))
+        assertDecryption(decrypt(fixtures.signed(text)), text, PgpSignatureStatus.Unchecked(listOf(sender.signingId)))
     }
 
     @Test
@@ -123,13 +123,13 @@ class PgpThirdPartySignedMessageTest {
     fun `verify finds the sender after unrelated and corrupt files`() {
         val corrupt = File(directory, "corrupt.asc").apply { writeText("not a key") }
         val paths = listOf(other.publicPath, corrupt.absolutePath, sender.publicPath)
-        assertDecryption(verify(fixtures.signed(text), paths), "$text\n", sender.verified)
+        assertDecryption(verify(fixtures.signed(text), paths), text, sender.verified)
     }
 
     @Test
     fun `verify uses the public certificate of a locked secret ring`() {
         val result = verify(fixtures.signed(text), listOf(sender.secretPath))
-        assertDecryption(result, "$text\n", sender.verified)
+        assertDecryption(result, text, sender.verified)
     }
 
     @Test
@@ -338,7 +338,7 @@ class PgpThirdPartySignedMessageTest {
             listOf(other.candidate, sender.candidate)
         }
 
-        assertEquals("$text\n", result.bytes.decodeToString())
+        assertEquals(text, result.bytes.decodeToString())
         assertEquals(sender.verified, result.signature)
     }
 

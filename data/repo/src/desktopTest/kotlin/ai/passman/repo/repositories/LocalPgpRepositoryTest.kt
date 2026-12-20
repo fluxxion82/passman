@@ -197,10 +197,10 @@ class LocalPgpRepositoryTest {
             sender.keyID,
             sender.userIDs.next(),
         )
-        assertEquals(PgpDecryption("hello\n", expected), assertIs<Outcome.Success<PgpDecryption>>(result).value)
+        assertEquals(PgpDecryption("hello", expected), assertIs<Outcome.Success<PgpDecryption>>(result).value)
         val saved = assertIs<Outcome.Success<PgpDecryption>>(file).value
         assertEquals(expected, saved.signature)
-        assertEquals("hello\n", File(saved.output).readText())
+        assertEquals("hello", File(saved.output).readText())
     }
 
     @Test

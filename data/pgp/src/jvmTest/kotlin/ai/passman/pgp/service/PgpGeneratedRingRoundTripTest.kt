@@ -23,7 +23,7 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
         when (val encrypted = client.signAndEncrypt(original, publicKeyPath, privateKeyPath, password)) {
             is Outcome.Success -> {
                 when (val decrypted = client.verifyAndDecrypt(encrypted.value, privateKeyPath, password, listOf(publicKeyPath))) {
-                    is Outcome.Success -> assertEquals("$original\n", decrypted.value.output)
+                    is Outcome.Success -> assertEquals(original, decrypted.value.output)
                     is Outcome.Error -> assertTrue(false, decrypted.message)
                 }
             }
@@ -139,7 +139,7 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
                     password,
                     listOf(publicKeyPath),
                 )) {
-                    is Outcome.Success -> assertEquals("$original\n", File(decrypted.value.output).readText())
+                    is Outcome.Success -> assertEquals(original, File(decrypted.value.output).readText())
                     is Outcome.Error -> assertTrue(false, decrypted.message)
                 }
             }

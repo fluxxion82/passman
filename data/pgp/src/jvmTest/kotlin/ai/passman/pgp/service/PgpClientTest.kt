@@ -213,7 +213,7 @@ class PgpClientTest : BaseTest() {
 
                 val verified = pgpService.verifyAndDecrypt(signed, privateFilepath, "password", listOf(publicFilePath))
                 assertTrue(verified is Outcome.Success)
-                assertEquals("$original\n", verified.value.output)
+                assertEquals(original, verified.value.output)
             }
 
             is Outcome.Error -> assertTrue(false, "Failed to clear sign")

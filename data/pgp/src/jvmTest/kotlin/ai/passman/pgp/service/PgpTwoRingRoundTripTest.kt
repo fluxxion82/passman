@@ -11,6 +11,7 @@ import java.nio.file.Files
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 
@@ -33,14 +34,17 @@ class PgpTwoRingRoundTripTest {
     fun `text decrypts with the recipient and verifies as the sender signing subkey`() {
         val recipient = fixtures.rsaRing("Recipient")
         val sender = fixtures.rsaRing("Sender")
-        val message = signedText(recipient, sender)
+        for (text in listOf(TEXT, "$TEXT\n", "", "ü\r\n二\nend")) {
+            val message = assertIs<Outcome.Success<String>>(
+                fixtures.client.signAndEncrypt(text, recipient.publicPath, sender.secretPath, sender.password),
+            ).value
+            val decrypted = assertIs<Outcome.Success<PgpDecryption>>(
+                fixtures.client.verifyAndDecrypt(message, recipient.secretPath, recipient.password, listOf(sender.publicPath)),
+            ).value
 
-        val decrypted = assertIs<Outcome.Success<PgpDecryption>>(
-            fixtures.client.verifyAndDecrypt(message, recipient.secretPath, recipient.password, listOf(sender.publicPath)),
-        ).value
-
-        assertEquals("$TEXT\n", decrypted.output)
-        assertVerifiedSender(sender, decrypted)
+            assertEquals(text, decrypted.output)
+            assertVerifiedSender(sender, decrypted)
+        }
     }
 
     @Test
@@ -59,23 +63,33 @@ class PgpTwoRingRoundTripTest {
     fun `a file decrypts with the recipient and verifies as the sender signing subkey`() {
         val recipient = fixtures.rsaRing("Recipient")
         val sender = fixtures.rsaRing("Sender")
-        val input = File(directory, "input.txt").apply { writeText("$TEXT\n") }
+        val input = File(directory, "input.bin")
         val encrypted = File(directory, "encrypted.asc")
-        val output = File(directory, "output.txt")
+        val output = File(directory, "output.bin")
+        for (bytes in listOf(
+            byteArrayOf(0, 0xff.toByte(), 0x41),
+            byteArrayOf(),
+            TEXT.encodeToByteArray(),
+            "$TEXT\n".encodeToByteArray(),
+            "$TEXT\r\n".encodeToByteArray(),
+            "ü\r\n二\nend".encodeToByteArray(),
+        )) {
+            input.writeBytes(bytes)
+            val encryptedPath = assertIs<Outcome.Success<String>>(
+                fixtures.client.signAndEncryptFile(
+                    input.absolutePath, encrypted.absolutePath, recipient.publicPath, sender.secretPath, sender.password,
+                ),
+            ).value
+            val decrypted = assertIs<Outcome.Success<PgpDecryption>>(
+                fixtures.client.verifyAndDecryptFile(
+                    encryptedPath, output, recipient.secretPath, recipient.password, listOf(sender.publicPath),
+                ),
+            ).value
 
-        val encryptedPath = assertIs<Outcome.Success<String>>(
-            fixtures.client.signAndEncryptFile(
-                input.absolutePath, encrypted.absolutePath, recipient.publicPath, sender.secretPath, sender.password,
-            ),
-        ).value
-        val decrypted = assertIs<Outcome.Success<PgpDecryption>>(
-            fixtures.client.verifyAndDecryptFile(
-                encryptedPath, output, recipient.secretPath, recipient.password, listOf(sender.publicPath),
-            ),
-        ).value
-
-        assertEquals(input.readText(), File(decrypted.output).readText())
-        assertVerifiedSender(sender, decrypted)
+            assertContentEquals(bytes, input.readBytes())
+            assertContentEquals(bytes, File(decrypted.output).readBytes())
+            assertVerifiedSender(sender, decrypted)
+        }
     }
 
     @Test
