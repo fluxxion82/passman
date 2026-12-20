@@ -60,9 +60,6 @@ class PgpTest : BaseTest() {
             "password"
         )
 
-        println("decrypted:")
-        println(plainText.toString())
-
         assertTrue {
             plainText.toString().startsWith("hello text encrypt.")
         }
@@ -86,11 +83,11 @@ class PgpTest : BaseTest() {
         println(signed.decodeToString())
 
         val secretRing = PgpKeys.loadSecretKeyRing(priKeyIn.absolutePath)
-        val orig = PgpHelper.decryptAndVerify(signed, secretRing, "password", pubKeyIn.absolutePath)
-        println("signed orig:")
-        println(orig.decodeToString())
+        val orig = PgpHelper.decryptAndVerify(signed, secretRing, "password") { keyId ->
+            listOfNotNull(PgpKeys.findSignerById(pubKeyIn.absolutePath, keyId))
+        }
 
-        assertContentEquals(plainText.readBytes(), orig)
+        assertContentEquals(plainText.readBytes(), orig.bytes)
     }
 
     @Test

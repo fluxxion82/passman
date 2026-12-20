@@ -1,6 +1,12 @@
 package ai.passman.pgp.service
 
 import ai.passman.pgp.BaseTest
+import ai.passman.pgp.MessageNotSignedException
+import ai.passman.pgp.NotEncryptedToKeyException
+import ai.passman.pgp.SignatureMismatchException
+import ai.passman.pgp.SignerKeyNotFoundException
+import ai.passman.pgp.UnprotectedMessageException
+import ai.passman.pgp.UnsupportedMessageException
 import ai.passman.pgp.UNLOCK_FAILED_MESSAGE
 import ai.passman.pgp.WrongPassphraseException
 import ai.passman.pgp.toPgpOutcome
@@ -92,9 +98,8 @@ class PgpClientTest : BaseTest() {
                 val privateKey = keys.secretPath
 
                 val verified = pgpService.decryptPgpMessage(signed, privateKey, "encrypt-password")
-                println("decrypt: $verified")
                 assertTrue(verified is Outcome.Success)
-                // assertEquals(original, verified)
+                assertEquals(original, verified.value.output)
             }
 
             is Outcome.Error -> assertTrue(false, outcomeSign.message)
@@ -120,7 +125,7 @@ class PgpClientTest : BaseTest() {
             assertTrue(decrypted is Outcome.Success, "decrypt failed for ${original.replace("\n", "\\n")}")
             assertEquals(
                 original,
-                decrypted.value,
+                decrypted.value.output,
                 "round trip changed the message ${original.replace("\n", "\\n")}",
             )
         }
@@ -206,9 +211,9 @@ class PgpClientTest : BaseTest() {
                 println("signed:")
                 println(signed)
 
-                val verified = pgpService.verifyAndDecrypt(signed, privateFilepath, "password", publicFilePath)
-                println("verified: $verified")
+                val verified = pgpService.verifyAndDecrypt(signed, privateFilepath, "password", listOf(publicFilePath))
                 assertTrue(verified is Outcome.Success)
+                assertEquals("$original\n", verified.value.output)
             }
 
             is Outcome.Error -> assertTrue(false, "Failed to clear sign")
@@ -253,6 +258,7 @@ class PgpClientTest : BaseTest() {
         val outcome = pgpService.decryptPgpFile(encrypted.absolutePath, decrypted.absolutePath, keys.secretPath, "file-password")
 
         assertTrue(outcome is Outcome.Success, "decrypt failed: $outcome")
+        assertEquals(decrypted.absolutePath, outcome.value.output)
         assertEquals(source.readText(), decrypted.readText())
         directory.deleteRecursively()
     }
@@ -407,6 +413,38 @@ class PgpClientTest : BaseTest() {
         assertFalse(thrown is WrongPassphraseException)
         val outcome = thrown.toPgpOutcome("failed to decrypt message", PgpFailure.DecryptFailure)
         assertEquals(PgpFailure.DecryptFailure, outcome.cause)
+    }
+
+    @Test
+    fun `wrapped decrypt failures keep their app messages and typed causes`() {
+        val fallback = PgpFailure.DecryptAndVerifyFailure
+        val missing = SignerKeyNotFoundException(42L).toPgpOutcome("fallback", fallback)
+        assertEquals(42L, assertIs<PgpFailure.SignerKeyNotFound>(missing.cause).keyId)
+        assertEquals(
+            "No imported key matches the signature's key ID 000000000000002A. " +
+                "Import the sender's public key to verify, or use Decrypt to read it unverified.",
+            missing.message,
+        )
+
+        val cases = listOf(
+            SignatureMismatchException() to PgpFailure.SignatureMismatch,
+            MessageNotSignedException() to PgpFailure.MessageNotSigned,
+            NotEncryptedToKeyException() to PgpFailure.NotEncryptedToKey,
+            UnprotectedMessageException() to fallback,
+            UnsupportedMessageException(UnsupportedMessageException.Reason.MULTIPLE_SIGNATURES) to fallback,
+            UnsupportedMessageException(UnsupportedMessageException.Reason.UNSUPPORTED_FORMAT) to fallback,
+        )
+        for ((problem, cause) in cases) {
+            val wrapped = PGPException("provider detail", problem)
+            assertEquals(Outcome.Error(problem.userMessage, cause), wrapped.toPgpOutcome("fallback", fallback))
+        }
+    }
+
+    @Test
+    fun `unlock failure takes priority over a nested message failure`() {
+        val thrown = WrongPassphraseException(SignatureMismatchException())
+        val outcome = thrown.toPgpOutcome("fallback", PgpFailure.DecryptAndVerifyFailure)
+        assertEquals(Outcome.Error(UNLOCK_FAILED_MESSAGE, PgpFailure.WrongPassword), outcome)
     }
 
     private fun keyPairAt(secretPath: String): PgpKeyPair {

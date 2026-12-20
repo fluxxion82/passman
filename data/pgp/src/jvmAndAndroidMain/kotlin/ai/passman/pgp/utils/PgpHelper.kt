@@ -1,15 +1,20 @@
 package ai.passman.pgp.utils
 
+import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.pgp.unlocking
-import ai.passman.crypto.jca.BouncyCastleRegistry
+import ai.passman.pgp.MessageNotSignedException
+import ai.passman.pgp.SignatureMismatchException
+import ai.passman.pgp.SignerKeyNotFoundException
+import ai.passman.pgp.UnsupportedMessageException
+import ai.passman.pgp.UnsupportedMessageException.Reason.MULTIPLE_SIGNATURES
+import ai.passman.pgp.UnsupportedMessageException.Reason.UNSUPPORTED_FORMAT
 import ai.passman.pgp.utils.TextUtils.processLine
 import ai.passman.pgp.utils.TextUtils.readInputLine
 import ai.passman.logging.KLogger
 import java.io.*
 import java.security.SecureRandom
-import java.security.Security
-import java.security.SignatureException
 import java.util.*
+import kotlin.coroutines.cancellation.CancellationException
 import org.bouncycastle.bcpg.*
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.bouncycastle.openpgp.*
@@ -54,69 +59,24 @@ object PgpHelper {
         out.close()
     }
 
-    fun decryptFile(inputStream: InputStream, out: OutputStream, secretKeyIn: PGPSecretKeyRing, passphrase: String) {
-        // Every builder below is handed [BOUNCY_PROVIDER] explicitly, so this needs BouncyCastle to
-        // exist, not to occupy slot 1. It used to remove and reinsert the provider on every call —
-        // a global mutation, per decrypt, that a keystore write on another thread could land in the
-        // middle of.
-        BouncyCastleRegistry.ensureRegistered()
+    fun decryptFile(
+        inputStream: InputStream,
+        out: OutputStream,
+        secretKeyIn: PGPSecretKeyRing,
+        passphrase: String,
+    ): PgpSignatureStatus {
+        val signatures = readPgpMessage(inputStream, out, secretKeyIn, passphrase, allowPbe = true)
+        val packets = signatures.leading + signatures.trailing
+        if (signatures.onePass.isEmpty() && packets.isEmpty()) return PgpSignatureStatus.Unsigned
 
-        val decoderStream = PGPUtil.getDecoderStream(inputStream)
-        var pgpObjectFactory = PGPObjectFactory(decoderStream, BcKeyFingerprintCalculator())
-        val encryptedDataList: PGPEncryptedDataList
-        val nextObject = pgpObjectFactory.nextObject()
-
-        encryptedDataList = if (nextObject is PGPEncryptedDataList) {
-            nextObject
-        } else {
-            pgpObjectFactory.nextObject() as PGPEncryptedDataList
+        // The issuer id is optional. Its absence says nothing about whether a signature was present.
+        val claims = linkedSetOf<Long>()
+        for (header in signatures.onePass) claims.add(header.keyID)
+        for (signature in packets) {
+            for (issuer in signature.keyIdentifiers) claims.add(issuer.keyId)
         }
-
-        encryptedDataList.encryptedDataObjects.forEach { encryptedData ->
-            val messageInputStream = when (encryptedData) {
-                is PGPPBEEncryptedData -> {
-                    val dataDecryptorFactoryBuilder = JcePBEDataDecryptorFactoryBuilder()
-                        .setProvider(BOUNCY_PROVIDER).build(passphrase.toCharArray())
-                    encryptedData.getDataStream(dataDecryptorFactoryBuilder)
-                }
-                is PGPPublicKeyEncryptedData -> {
-                    val sKeyID = encryptedData.keyIdentifier.keyId
-                    val sKey = PgpKeys.findSecretKey(secretKeyIn, sKeyID, passphrase)
-                    val dataDecryptorFactoryBuilder = JcePublicKeyDataDecryptorFactoryBuilder()
-                        .setProvider(BOUNCY_PROVIDER).setContentProvider(BOUNCY_PROVIDER).build(sKey)
-                    encryptedData.getDataStream(dataDecryptorFactoryBuilder)
-                }
-                else -> throw PGPException("message unknown message type.")
-            }
-
-            pgpObjectFactory = PGPObjectFactory(messageInputStream, BcKeyFingerprintCalculator())
-            var messageObject: Any = pgpObjectFactory.nextObject()
-            if (messageObject is PGPCompressedData) {
-                val compressedData = messageObject
-                messageObject = PGPObjectFactory(compressedData.dataStream, BcKeyFingerprintCalculator()).nextObject()
-            }
-            when (messageObject) {
-                is PGPLiteralData -> {
-                    val unc = messageObject.inputStream
-                    var ch: Int
-                    while (unc.read().also { ch = it } >= 0) {
-                        out.write(ch)
-                    }
-                }
-                is PGPOnePassSignatureList -> {
-                    throw PGPException("Encrypted message contains a signed message - not literal data.")
-                }
-                else -> {
-                    throw PGPException("Message is not a simple encrypted file - type unknown.")
-                }
-            }
-
-            if (encryptedData.isIntegrityProtected) {
-                if (!encryptedData.verify()) {
-                    throw PGPException("Message failed integrity check")
-                }
-            }
-        }
+        claims.remove(0L)
+        return PgpSignatureStatus.Unchecked(claims.toList())
     }
 
     fun clearSign(message: ByteArray, pgpSecKey: PGPSecretKey, pass: CharArray, digestName: String = "SHA256"): ByteArray {
@@ -403,80 +363,123 @@ object PgpHelper {
         }
     }
 
+    class SignerCandidate(val ring: PGPPublicKeyRing, val key: PGPPublicKey)
+
+    class DecryptedMessage(val bytes: ByteArray, val signature: PgpSignatureStatus)
+
     fun decryptAndVerify(
         encryptedMessage: ByteArray,
         secretKeyRing: PGPSecretKeyRing,
         secretPwd: String,
-        publicKeyPath: String,
-    ): ByteArray {
-        return try {
-            val factory = PGPObjectFactory(
-                PGPUtil.getDecoderStream(ByteArrayInputStream(encryptedMessage)),
-                JcaKeyFingerprintCalculator()
-            )
-            val first = factory.nextObject()
-            val list = first as? PGPEncryptedDataList ?: factory.nextObject()
-            val encryptedDataList = list as PGPEncryptedDataList
-            var matchingEntry: Pair<PGPPublicKeyEncryptedData, PGPPrivateKey>? = null
-            for (encryptedData in encryptedDataList.encryptedDataObjects) {
-                if (encryptedData is PGPPublicKeyEncryptedData) {
-                    val secretKey = PgpKeys.findSecretKey(secretKeyRing, encryptedData.keyIdentifier.keyId, secretPwd)
-                    if (secretKey != null) {
-                        matchingEntry = encryptedData to secretKey
-                        break
-                    }
-                }
-            }
-            val (pbe, sKey) = matchingEntry
-                ?: throw PGPException("no matching secret key found for encrypted message")
-            val clear = pbe.getDataStream(JcePublicKeyDataDecryptorFactoryBuilder().setProvider(BOUNCY_PROVIDER).build(sKey))
-            var plainFact = PGPObjectFactory(clear, JcaKeyFingerprintCalculator())
-            var message: Any?
-            var onePassSignatureList: PGPOnePassSignatureList? = null
-            var signatureList: PGPSignatureList? = null
-            var compressedData: PGPCompressedData
-            message = plainFact.nextObject()
-            val actualOutput = ByteArrayOutputStream()
-            while (message != null) {
-                if (message is PGPCompressedData) {
-                    compressedData = message
-                    plainFact = PGPObjectFactory(compressedData.dataStream, JcaKeyFingerprintCalculator())
-                    message = plainFact.nextObject()
-                }
-                when (message) {
-                    is PGPLiteralData -> Streams.pipeAll(message.inputStream, actualOutput)
-                    is PGPOnePassSignatureList -> onePassSignatureList = message
-                    is PGPSignatureList -> signatureList = message
-                    else -> throw PGPException("message unknown message type.")
-                }
-                message = plainFact.nextObject()
-            }
-            actualOutput.close()
-            val output = actualOutput.toByteArray()
+        signerLookup: (Long) -> List<SignerCandidate>,
+    ): DecryptedMessage {
+        val buffer = ByteArrayOutputStream()
+        val packets = readPgpMessage(encryptedMessage.inputStream(), buffer, secretKeyRing, secretPwd, allowPbe = false)
+        val signature = packets.documentSignature()
+        val issuer = signature.hashedSubPackets?.issuerFingerprint
+        val keyId = issuer?.keyID ?: signature.keyID.takeUnless { it == 0L } ?: packets.onePass.singleOrNull()?.keyID
+            ?: throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
 
-            // verify signature
-            if (onePassSignatureList == null || signatureList == null) {
-                throw PGPException("Poor PGP. Signatures not found.")
-            } else {
-                for (i in 0 until onePassSignatureList.size()) {
-                    val ops = onePassSignatureList[i]
-                    val publicKey = PgpKeys.findPublicKeyById(publicKeyPath, ops.keyID)
-                        ?: throw SignatureException("No public key found for signature key ID ${ops.keyID}")
-                    ops.init(JcaPGPContentVerifierBuilderProvider().setProvider(BOUNCY_PROVIDER), publicKey)
-                    ops.update(output)
-                    val signature = signatureList[i]
-                    if (!ops.verify(signature)) {
-                        throw SignatureException("Signature verification failed")
-                    }
-                }
+        // A stale copy of a certificate can lack a binding that another copy contains. Check
+        // eligibility before deduplicating so file order cannot hide the usable certificate.
+        val candidates = signerLookup(keyId)
+            .filter { issuer == null || it.key.hasFingerprint(issuer.fingerprint) }
+            .filter { it.hasValidBinding() }
+            .distinctBy { it.ring.publicKey.fingerprint.toHex() }
+        if (candidates.isEmpty()) throw SignerKeyNotFoundException(keyId)
+
+        val bytes = buffer.toByteArray()
+        val matches = candidates.filter { candidate ->
+            // init builds a fresh verifier and resets the canonical-text line ending state.
+            verifyWith(candidate.key, signature) {
+                update(bytes)
+                verify()
             }
-            if (pbe.isIntegrityProtected && !pbe.verify()) {
-                throw PGPException("Data is integrity protected but integrity is lost.")
-            }
-            actualOutput.toByteArray()
-        } catch (e: Exception) {
-            throw PGPException(e.cause?.message ?: e.message ?: "Error in decryptAndVerify", e)
         }
+        if (matches.isEmpty()) throw SignatureMismatchException()
+        val signer = matches.singleOrNull() ?: throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
+        val primary = signer.ring.publicKey
+        val verified = PgpSignatureStatus.Verified(
+            primaryFingerprint = primary.fingerprint.toHex().uppercase(),
+            signingKeyId = signer.key.keyID,
+            userId = primary.userIDs.asSequence().firstOrNull()?.safeLabel(),
+        )
+        return DecryptedMessage(bytes, verified)
+    }
+
+    private val supportedCriticalTags = setOf(
+        SignatureSubpacketTags.CREATION_TIME,
+        SignatureSubpacketTags.ISSUER_KEY_ID,
+        SignatureSubpacketTags.ISSUER_FINGERPRINT,
+        SignatureSubpacketTags.SIGNER_USER_ID,
+    )
+
+    private fun MessageSignatures.documentSignature(): PGPSignature {
+        val count = leading.size + trailing.size
+        if (count == 0 && onePass.isEmpty()) throw MessageNotSignedException()
+        if (count > 1 || onePass.size > 1) throw UnsupportedMessageException(MULTIPLE_SIGNATURES)
+        val signature = when {
+            onePass.isEmpty() && leading.size == 1 -> leading.single()
+            onePass.size == 1 && !lateOnePass && trailing.size == 1 -> trailing.single()
+            else -> throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
+        }
+        onePass.singleOrNull()?.let { header ->
+            if (header.signatureType != signature.signatureType ||
+                header.hashAlgorithm != signature.hashAlgorithm ||
+                header.keyAlgorithm != signature.keyAlgorithm
+            ) throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
+        }
+        if (signature.signatureType != PGPSignature.BINARY_DOCUMENT &&
+            signature.signatureType != PGPSignature.CANONICAL_TEXT_DOCUMENT
+        ) throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
+        when (signature.hashAlgorithm) {
+            HashAlgorithmTags.MD5, HashAlgorithmTags.SHA1, HashAlgorithmTags.RIPEMD160 ->
+                throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
+        }
+        if (signature.hashedSubPackets?.criticalTags?.any { it !in supportedCriticalTags } == true) {
+            throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
+        }
+        return signature
+    }
+
+    private fun SignerCandidate.hasValidBinding(): Boolean {
+        val primary = ring.publicKey
+        if (key.isMasterKey) return key.hasFingerprint(primary.fingerprint)
+        return key.getSignaturesOfType(PGPSignature.SUBKEY_BINDING).asSequence().any { binding ->
+            verifyWith(primary, binding) {
+                // Both certifications cover the primary followed by the subkey. Only the
+                // verifying key changes direction for the embedded back signature.
+                verifyCertification(primary, key) &&
+                    sequenceOf(hashedSubPackets, unhashedSubPackets).filterNotNull().any { area ->
+                        area.embeddedSignatures.any { back ->
+                            back.signatureType == PGPSignature.PRIMARYKEY_BINDING &&
+                                verifyWith(key, back) { verifyCertification(primary, key) }
+                        }
+                    }
+            }
+        }
+    }
+
+    private inline fun verifyWith(key: PGPPublicKey, signature: PGPSignature, check: PGPSignature.() -> Boolean): Boolean =
+        try {
+            signature.init(JcaPGPContentVerifierBuilderProvider().setProvider(BOUNCY_PROVIDER), key)
+            signature.check()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // An incompatible key or malformed binding must not stop the search at this candidate.
+            false
+        }
+
+    private const val MAX_USER_ID_LENGTH = 256
+
+    private fun String.safeLabel(): String {
+        // A key's own label must not introduce extra lines or directional overrides in the notice.
+        val label = filterNot {
+            it.isISOControl() || it.category == CharCategory.FORMAT ||
+                it.category == CharCategory.LINE_SEPARATOR || it.category == CharCategory.PARAGRAPH_SEPARATOR
+        }.take(MAX_USER_ID_LENGTH)
+        return label.dropLastWhile { it.isHighSurrogate() }
     }
 
     fun createSignature(

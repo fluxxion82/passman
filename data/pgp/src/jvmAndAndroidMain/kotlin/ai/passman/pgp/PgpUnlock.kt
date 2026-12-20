@@ -29,12 +29,21 @@ internal fun Throwable.missingAlgorithmSupport(): Boolean =
 
 const val UNLOCK_FAILED_MESSAGE = "the passphrase did not unlock this key"
 
-fun Throwable.toPgpOutcome(message: String, fallback: Failure): Outcome.Error =
+fun Throwable.toPgpOutcome(message: String, fallback: Failure): Outcome.Error {
     if (causes().any { it is WrongPassphraseException }) {
-        Outcome.Error(UNLOCK_FAILED_MESSAGE, PgpFailure.WrongPassword)
-    } else {
-        Outcome.Error(message, fallback)
+        return Outcome.Error(UNLOCK_FAILED_MESSAGE, PgpFailure.WrongPassword)
     }
+    val problem = causes().filterIsInstance<PgpMessageException>().firstOrNull()
+        ?: return Outcome.Error(message, fallback)
+    val failure = when (problem) {
+        is SignerKeyNotFoundException -> PgpFailure.SignerKeyNotFound(problem.keyId)
+        is SignatureMismatchException -> PgpFailure.SignatureMismatch
+        is MessageNotSignedException -> PgpFailure.MessageNotSigned
+        is NotEncryptedToKeyException -> PgpFailure.NotEncryptedToKey
+        is UnprotectedMessageException, is UnsupportedMessageException -> fallback
+    }
+    return Outcome.Error(problem.userMessage, failure)
+}
 
 private fun Throwable.causes(): Sequence<Throwable> =
     generateSequence(this) { t -> t.cause?.takeIf { it !== t } }.take(CAUSE_DEPTH)

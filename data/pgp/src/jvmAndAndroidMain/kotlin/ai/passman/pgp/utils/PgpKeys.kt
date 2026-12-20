@@ -275,30 +275,42 @@ object PgpKeys {
          return null
     }
 
-    fun findPublicKeyById(path: String, keyID: Long): PGPPublicKey? {
-        val bytes = FileInputStream(File(path)).use { fis ->
-            PGPUtil.getDecoderStream(fis).use { ds ->
-                val baos = ByteArrayOutputStream()
-                ds.copyTo(baos)
-                baos.toByteArray()
-            }
-        }
-        val factory = PGPObjectFactory(bytes, JcaKeyFingerprintCalculator())
-        var o = factory.nextObject()
-        while (o != null) {
-            when (o) {
-                is PGPPublicKeyRing -> o.getPublicKey(keyID)?.let { return it }
-                is PGPSecretKeyRing -> o.getPublicKey(keyID)?.let { return it }
-                is PGPPublicKeyRingCollection -> o.getPublicKey(keyID)?.let { return it }
-                is PGPSecretKeyRingCollection -> {
-                    for (ring in o.keyRings) {
-                        (ring as PGPSecretKeyRing).getPublicKey(keyID)?.let { return it }
-                    }
-                }
-            }
-            o = factory.nextObject()
+    fun findPublicKeyById(path: String, keyID: Long): PGPPublicKey? =
+        findSignerById(path, keyID)?.key
+
+    internal fun findSignerById(path: String, keyID: Long): PgpHelper.SignerCandidate? {
+        forEachCertificate(File(path)) { ring ->
+            ring.getPublicKey(keyID)?.let { return PgpHelper.SignerCandidate(ring, it) }
         }
         return null
+    }
+
+    internal fun findSignersById(file: File, keyID: Long): List<PgpHelper.SignerCandidate> = buildList {
+        var foundRing = false
+        forEachCertificate(file) { ring ->
+            foundRing = true
+            for (key in ring.publicKeys) {
+                if (key.keyID == keyID) add(PgpHelper.SignerCandidate(ring, key))
+            }
+        }
+        // Some invalid files decode to an empty stream without a parser exception.
+        require(foundRing) { "No OpenPGP key ring in file" }
+    }
+
+    private inline fun forEachCertificate(file: File, visit: (PGPPublicKeyRing) -> Unit) {
+        file.inputStream().use { raw ->
+            val input = PGPUtil.getDecoderStream(raw)
+            do {
+                // Armor reports EOF at each block boundary, even if another ring follows.
+                val factory = PGPObjectFactory(input, JcaKeyFingerprintCalculator())
+                while (true) {
+                    when (val packet = factory.nextObject() ?: break) {
+                        is PGPPublicKeyRing -> visit(packet)
+                        is PGPSecretKeyRing -> visit(packet.toCertificate())
+                    }
+                }
+            } while (input is ArmoredInputStream && !input.isEndOfStream)
+        }
     }
 
     fun loadPublicKeys(path: String): PGPPublicKeyRingCollection {

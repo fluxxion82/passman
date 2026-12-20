@@ -42,7 +42,7 @@ class PGPKeysTest {
 
                 val verified = pgpService.decryptPgpMessage(encrypted, privateKeyFile.absolutePath, "password")
                 assertTrue {
-                    verified is Outcome.Success && original == verified.value
+                    verified is Outcome.Success && original == verified.value.output
                 }
 
                 privateKeyFile.delete()

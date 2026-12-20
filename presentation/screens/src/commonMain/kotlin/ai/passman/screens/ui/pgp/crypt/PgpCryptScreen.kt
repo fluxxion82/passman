@@ -6,6 +6,7 @@ import ai.passman.design.crypt.model.ToolSet
 import ai.passman.design.pgp.longToHex
 import ai.passman.screens.ui.password.rememberSavedPasswordPicker
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
+import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.viewmodel.pgp.crypt.PgpCryptViewModel
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
@@ -26,6 +27,7 @@ fun PgpToolsScreen(navController: NavController, snackbarHostState: SnackbarHost
     val userId by presenter.currentUserId.collectAsState()
     val inputData by presenter.inputText.collectAsState()
     val outputData by presenter.outputText.collectAsState()
+    val signatureStatus by presenter.signatureStatus.collectAsState()
     val pgpKey by presenter.pgpKey.collectAsState()
     val action by presenter.action.collectAsState()
     val availableActions by presenter.availableActions.collectAsState()
@@ -68,6 +70,7 @@ fun PgpToolsScreen(navController: NavController, snackbarHostState: SnackbarHost
         inputData = inputData,
         inputSignatureData = "",
         outputData = outputData,
+        outputNotice = signatureStatus?.notice(),
         isLoading = isLoading,
         isError = isError,
         errorMessage = errorMessage,
@@ -93,4 +96,20 @@ fun PgpToolsScreen(navController: NavController, snackbarHostState: SnackbarHost
         },
         onSaveOutput = outputFilePath?.let { { presenter.onSaveOutputClick() } },
     )
+}
+
+private fun PgpSignatureStatus.notice(): String? = when (this) {
+    PgpSignatureStatus.Unsigned -> null
+    is PgpSignatureStatus.Unchecked -> buildString {
+        append("Signature present, not verified.")
+        if (claimedSignerKeyIds.isNotEmpty()) {
+            append(" Claimed signer key ID: ")
+            append(claimedSignerKeyIds.joinToString(", ", transform = ::longToHex))
+            append('.')
+        }
+    }
+    is PgpSignatureStatus.Verified -> buildString {
+        append("Signature verified. Key fingerprint: $primaryFingerprint.")
+        userId?.let { append(" Key's own label: $it.") }
+    }
 }

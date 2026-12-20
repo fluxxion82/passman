@@ -10,9 +10,11 @@ import ai.passman.domain.pgp.EncryptPgp
 import ai.passman.domain.pgp.GetPgpKey
 import ai.passman.domain.pgp.VerifyClearSignature
 import ai.passman.domain.pgp.exception.PgpFailure
+import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.PgpKeyType
+import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.domain.pgp.model.UserId
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.ShareFile
@@ -26,10 +28,12 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 
@@ -54,6 +58,7 @@ class PgpCryptViewModelTest {
     private val verifyClearSignature: VerifyClearSignature = mockk(relaxed = true)
     private val copyToClipboard: CopyToClipboard = mockk(relaxed = true)
     private val shareFile: ShareFile = mockk(relaxed = true)
+    private val verified = PgpSignatureStatus.Verified("ABCD", 7L, "Sender")
 
     @BeforeTest
     fun setup() {
@@ -153,6 +158,89 @@ class PgpCryptViewModelTest {
         assertEquals("", vm.outputText.value)
         assertEquals(false, vm.isError.value)
         assertEquals(null, vm.errorMessage.value)
+    }
+
+    @Test
+    fun `plain decrypt exposes unchecked claims separately from the output`() = runTest {
+        coEvery { getPgpKey.invoke(any()) } returns keyPair(withSecretKey = true)
+        val unchecked = PgpSignatureStatus.Unchecked(listOf(7L))
+        coEvery { decryptPgp.invoke(any()) } returns Outcome.Success(PgpDecryption("result", unchecked))
+        val vm = newVm()
+
+        vm.onActionClick()
+
+        assertEquals("result", vm.outputText.value)
+        assertEquals(unchecked, vm.signatureStatus.value)
+    }
+
+    @Test
+    fun `verified output carries the verified signer`() = runTest {
+        coEvery { getPgpKey.invoke(any()) } returns keyPair(withSecretKey = true)
+        coEvery { decryptAndVerifyPgp.invoke(any()) } returns Outcome.Success(PgpDecryption("result", verified))
+        val vm = newVm(CryptAction.DECRYPT_AND_VERIFY)
+
+        vm.onActionClick()
+
+        assertEquals("result", vm.outputText.value)
+        assertEquals(verified, vm.signatureStatus.value)
+    }
+
+    @Test
+    fun `unsigned output clears a previous signature status`() = runTest {
+        coEvery { getPgpKey.invoke(any()) } returns keyPair(withSecretKey = true)
+        coEvery { decryptPgp.invoke(any()) } returns Outcome.Success(PgpDecryption("result", PgpSignatureStatus.Unsigned))
+        val vm = newVm()
+        vm.signatureStatus.value = PgpSignatureStatus.Unchecked(listOf(7L))
+
+        vm.onActionClick()
+
+        assertEquals("result", vm.outputText.value)
+        assertEquals(null, vm.signatureStatus.value)
+    }
+
+    @Test
+    fun `failed verification clears the previous result and shows the specific error`() = runTest {
+        coEvery { getPgpKey.invoke(any()) } returns keyPair(withSecretKey = true)
+        coEvery { decryptAndVerifyPgp.invoke(any()) } returns Outcome.Success(PgpDecryption("/out", verified))
+        val vm = newVm(CryptAction.DECRYPT_AND_VERIFY)
+        vm.onTargetToggle(true)
+        vm.onFileSelectedChanged("/message.asc")
+        vm.onActionClick()
+        assertEquals("/out", vm.outputText.value)
+        vm.onSaveOutputClick()
+
+        val message = "The signature does not match this message."
+        coEvery { decryptAndVerifyPgp.invoke(any()) } returns Outcome.Error(message, PgpFailure.SignatureMismatch)
+        vm.onActionClick()
+
+        assertEquals(true, vm.isError.value)
+        assertEquals(message, vm.errorMessage.value)
+        assertEquals("", vm.outputText.value)
+        assertEquals(null, vm.signatureStatus.value)
+        assertEquals(null, vm.outputFilePath.value)
+        assertEquals(null, vm.pendingShare.value)
+    }
+
+    @Test
+    fun `editing input during verification discards the stale result`() = runTest {
+        coEvery { getPgpKey.invoke(any()) } returns keyPair(withSecretKey = true)
+        val gate = CompletableDeferred<Unit>()
+        coEvery { decryptAndVerifyPgp.invoke(any()) } coAnswers {
+            gate.await()
+            Outcome.Success(PgpDecryption("stale", verified))
+        }
+        val vm = newVm(CryptAction.DECRYPT_AND_VERIFY)
+        vm.onInputTextChanged("first")
+        vm.onActionClick()
+        assertEquals(true, vm.isLoading.value)
+
+        vm.onInputTextChanged("second")
+        gate.complete(Unit)
+        runCurrent()
+
+        assertEquals("second", vm.inputText.value)
+        assertEquals("", vm.outputText.value)
+        assertEquals(null, vm.signatureStatus.value)
     }
 
     @Test

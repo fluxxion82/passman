@@ -32,8 +32,8 @@ interface PgpRepository {
     ): Outcome<String>
     suspend fun encryptPgpMessage(plainText: String, publicKeyPath: String): Outcome<String>
     suspend fun encryptPgpFile(filePath: String, publicKeyPath: String): Outcome<String>
-    suspend fun decryptPgpMessage(encryptedText: String, secretKeyPath: String, keyPassword: String): Outcome<String>
-    suspend fun decryptPgpFile(encryptedFilePath: String, secretKeyPath: String, keyPassword: String): Outcome<String>
+    suspend fun decryptPgpMessage(encryptedText: String, secretKeyPath: String, keyPassword: String): Outcome<PgpDecryption>
+    suspend fun decryptPgpFile(encryptedFilePath: String, secretKeyPath: String, keyPassword: String): Outcome<PgpDecryption>
     suspend fun clearSign(plainText: String, privateKeyPath: String, keyPassword: String): Outcome<String>
     suspend fun clearSignFile(plainFilePath: String, privateKeyPath: String, keyPassword: String): Outcome<String>
     suspend fun sign(plainText: String, privateKeyPath: String, passPhrase: String, armor: Boolean, digestName: String): Outcome<String>
@@ -42,8 +42,8 @@ interface PgpRepository {
     suspend fun verifySignature(signatureText: String, publicKeyPath: String): Outcome<Unit>
     suspend fun signAndEncrypt(plainText: String, publicKeyPath: String, privateKeyPath: String, keyPassword: String): Outcome<String>
     suspend fun signAndEncryptFile(plainFilePath: String, publicKeyPath: String, privateKeyPath: String, keyPassword: String): Outcome<String>
-    suspend fun verifyAndDecrypt(encryptedText: String, privateKeyPath: String, keyPassword: String, publicKeyPath: String): Outcome<String>
-    suspend fun verifyAndDecryptFile(encryptedFilePath: String, privateKeyPath: String, keyPassword: String, publicKeyPath: String): Outcome<String>
+    suspend fun verifyAndDecrypt(encryptedText: String, privateKeyPath: String, keyPassword: String): Outcome<PgpDecryption>
+    suspend fun verifyAndDecryptFile(encryptedFilePath: String, privateKeyPath: String, keyPassword: String): Outcome<PgpDecryption>
 
     suspend fun modifyUserId(keyPair: PgpKeyPair, password: String, userId: UserId, userIdAction: UserIdAction): Outcome<Unit>
 

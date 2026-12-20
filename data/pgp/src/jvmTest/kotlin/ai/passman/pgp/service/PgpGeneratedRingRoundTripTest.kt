@@ -6,6 +6,7 @@ import ai.passman.pgp.BaseTest
 import ai.passman.pgp.utils.PgpKeys
 import java.io.File
 import java.nio.file.Files
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 import org.junit.AfterClass
@@ -21,8 +22,8 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
 
         when (val encrypted = client.signAndEncrypt(original, publicKeyPath, privateKeyPath, password)) {
             is Outcome.Success -> {
-                when (val decrypted = client.verifyAndDecrypt(encrypted.value, privateKeyPath, password, publicKeyPath)) {
-                    is Outcome.Success -> assertTrue(decrypted.value.contains(original))
+                when (val decrypted = client.verifyAndDecrypt(encrypted.value, privateKeyPath, password, listOf(publicKeyPath))) {
+                    is Outcome.Success -> assertEquals("$original\n", decrypted.value.output)
                     is Outcome.Error -> assertTrue(false, decrypted.message)
                 }
             }
@@ -38,7 +39,7 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
         when (val encrypted = client.encryptPgpMessage(original, publicKeyPath)) {
             is Outcome.Success -> {
                 when (val decrypted = client.decryptPgpMessage(encrypted.value, privateKeyPath, password)) {
-                    is Outcome.Success -> assertTrue(decrypted.value.contains(original))
+                    is Outcome.Success -> assertEquals(original, decrypted.value.output)
                     is Outcome.Error -> assertTrue(false, decrypted.message)
                 }
             }
@@ -89,7 +90,7 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
         when (val encrypted = client.encryptPgpFile(plainFile.absolutePath, encryptedFile.absolutePath, publicKeyPath)) {
             is Outcome.Success -> {
                 when (val decrypted = client.decryptPgpFile(encrypted.value, decryptedFile.absolutePath, privateKeyPath, password)) {
-                    is Outcome.Success -> assertTrue(File(decrypted.value).readText().contains(original))
+                    is Outcome.Success -> assertEquals(original, File(decrypted.value.output).readText())
                     is Outcome.Error -> assertTrue(false, decrypted.message)
                 }
             }
@@ -136,9 +137,9 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
                     decryptedFile,
                     privateKeyPath,
                     password,
-                    publicKeyPath,
+                    listOf(publicKeyPath),
                 )) {
-                    is Outcome.Success -> assertTrue(File(decrypted.value).readText().contains(original))
+                    is Outcome.Success -> assertEquals("$original\n", File(decrypted.value.output).readText())
                     is Outcome.Error -> assertTrue(false, decrypted.message)
                 }
             }
@@ -153,7 +154,7 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
 
         when (val encrypted = client.signAndEncrypt(original, publicKeyPath, privateKeyPath, password)) {
             is Outcome.Success -> {
-                when (val decrypted = client.verifyAndDecrypt(encrypted.value, privateKeyPath, "wrong-password", publicKeyPath)) {
+                when (val decrypted = client.verifyAndDecrypt(encrypted.value, privateKeyPath, "wrong-password", listOf(publicKeyPath))) {
                     is Outcome.Success -> assertTrue(false, "Expected decryption with a wrong password to fail")
                     is Outcome.Error -> assertTrue(decrypted.message.isNotEmpty())
                 }
@@ -173,7 +174,7 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
 
             when (val encrypted = client.signAndEncrypt(original, publicKeyPath, privateKeyPath, password)) {
                 is Outcome.Success -> {
-                    when (val decrypted = client.verifyAndDecrypt(encrypted.value, otherPrivateKeyPath, password, publicKeyPath)) {
+                    when (val decrypted = client.verifyAndDecrypt(encrypted.value, otherPrivateKeyPath, password, listOf(publicKeyPath))) {
                         is Outcome.Success -> assertTrue(false, "Expected decryption with a non-recipient key to fail")
                         is Outcome.Error -> assertTrue(decrypted.message.isNotEmpty())
                     }
