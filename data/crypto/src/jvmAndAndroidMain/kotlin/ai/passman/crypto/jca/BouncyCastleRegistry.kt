@@ -7,6 +7,7 @@ import kotlin.concurrent.read
 import kotlin.concurrent.write
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.bouncycastle.pqc.jcajce.provider.BouncyCastlePQCProvider
+import org.bouncycastle.util.Properties
 
 /**
  * The one place BouncyCastle's position in the global JCA provider list is allowed to change.
@@ -35,6 +36,17 @@ import org.bouncycastle.pqc.jcajce.provider.BouncyCastlePQCProvider
  * here. This class is for the calls that can only name a provider.
  */
 object BouncyCastleRegistry {
+
+    init {
+        // BC 1.87 halved the default for PKCS#12 store(). Keep the previous work factor
+        // for new writes, including stores created with the explicit provider instance.
+        // BC ignores values above 2,500,000. Leave stronger valid operator settings intact.
+        val property = Properties.PKCS12_STORE_IT_COUNT
+        val configured = Properties.getPropertyValue(property)?.toIntOrNull()
+        if (configured == null || configured !in 600_000..2_500_000) {
+            Security.setProperty(property, "600000")
+        }
+    }
 
     private val lock = ReentrantReadWriteLock()
 

@@ -1,5 +1,6 @@
 package ai.passman.logging
 
+import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import org.junit.After
@@ -12,7 +13,7 @@ class KLoggerTest {
         fun doLog() = KLogger.d { "msg" }
     }
 
-    private lateinit var loggers: Collection<Logger>
+    private lateinit var loggers: List<Logger>
 
     @After
     fun cleanUp() {
@@ -33,7 +34,7 @@ class KLoggerTest {
             verify { it.log(
                 Logger.Priority.DEBUG,
                 null,
-                "KLoggerTest#properTagIsGeneratedWhenLoggedFromTest:31",
+                "KLoggerTest#properTagIsGeneratedWhenLoggedFromTest:32",
                 "msg",
                 null,
                 null
@@ -48,7 +49,7 @@ class KLoggerTest {
             verify { it.log(
                 Logger.Priority.DEBUG,
                 null,
-                "SomeClass#doLog:76",
+                "SomeClass#doLog:104",
                 "msg",
                 null,
                 null
@@ -63,11 +64,38 @@ class KLoggerTest {
             verify { it.log(
                 Logger.Priority.DEBUG,
                 null,
-                "KLoggerTest\$InnerClass#doLog:12",
+                "KLoggerTest\$InnerClass#doLog:13",
                 "msg",
                 null,
                 null
             ) }
+        }
+    }
+
+    @Test
+    fun loggerCanUnregisterItselfDuringDelivery() {
+        val (first, second) = loggers
+        every { first.log(Logger.Priority.DEBUG, null, any(), "msg", null, null) } answers {
+            KLogger.unregisterLoggers(first)
+        }
+
+        KLogger.d { "msg" }
+
+        verify(exactly = 1) { second.log(Logger.Priority.DEBUG, null, any(), "msg", null, null) }
+    }
+
+    @Test
+    fun loggerCanRegisterAnotherLoggerDuringDelivery() {
+        val first = loggers.first()
+        val added = mockk<Logger>(relaxed = true)
+        every { first.log(Logger.Priority.DEBUG, null, any(), "msg", null, null) } answers {
+            KLogger.registerLoggers(added)
+        }
+
+        try {
+            KLogger.d { "msg" }
+        } finally {
+            KLogger.unregisterLoggers(added)
         }
     }
 }
@@ -77,7 +105,7 @@ class SomeClass {
 }
 
 // Layout warning: these tests assert the source line numbers that KLogger.InferTag
-// derives from the call site — :12, :31 and :76 above. Adding, removing or reflowing
+// derives from the call site — :13, :32 and :104 above. Adding, removing or reflowing
 // any line before those call sites changes the generated tags and fails the tests.
 // The slightly odd `verify { it.log(` bracing exists to keep the MockK migration
 // line-for-line identical to the mockito version it replaced.

@@ -1,6 +1,7 @@
 package ai.passman.platform.prefs.impl
 
 import ai.passman.platform.prefs.EncryptionSettingsFactory
+import ai.passman.domain.base.catchingCancellable
 import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.repository.PgpPreferences
 import com.russhwolf.settings.Settings
@@ -36,6 +37,15 @@ class LocalPgpPreferences(
         settings.putString(PGP_LIST, format.encodeToString(current))
     }
 
+    override suspend fun getPreferredSigningKeyId(userName: String): Long? =
+        catchingCancellable {
+            settings.getStringOrNull("$PREFERRED_SIGNING_KEY_PREFIX$userName")?.toLongOrNull()
+        }.getOrNull()
+
+    override suspend fun setPreferredSigningKeyId(userName: String, keyId: Long) {
+        settings.putString("$PREFERRED_SIGNING_KEY_PREFIX$userName", keyId.toString())
+    }
+
     // Keyed per account: the store is shared by every account on the device, and one user's
     // auto-import (or later deletion) must not decide another's. Plain key suffix — Settings
     // keys are opaque map keys, unlike store NAMES (see LocalTrustedDevicesRepository).
@@ -51,6 +61,7 @@ class LocalPgpPreferences(
     private companion object {
         const val PREFS_NAME = "pgp_prefs"
         const val PGP_LIST = "pgp_keys"
+        const val PREFERRED_SIGNING_KEY_PREFIX = "preferred_signing_key_"
         const val DEVELOPER_KEY_IMPORTED_PREFIX = "developer_key_imported_"
     }
 }

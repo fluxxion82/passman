@@ -35,6 +35,9 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: Install Android SDK platform for Compose
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2"'
+
       - name: Tests
         run: ./gradlew projectTest --no-daemon
 
@@ -86,3 +89,26 @@ jobs:
           name: test-reports
           path: '**/build/reports/tests/**'
           retention-days: 7
+
+  gpg-interop:
+    name: GnuPG interoperability
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: gradle/actions/wrapper-validation@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Install Android SDK platform for Compose
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2"'
+      - name: Check GnuPG tools
+        run: |
+          gpg --version
+          gpgconf --version
+      - name: Exchange OpenPGP messages
+        run: ./gradlew -PpgpInterop=true :data:pgp:gpgInteropTest --no-daemon

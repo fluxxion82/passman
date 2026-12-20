@@ -26,6 +26,7 @@ import kotlin.test.assertEquals
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -199,6 +200,24 @@ class PgpHomeViewModelTest {
     }
 
     // ------------------------------------------------------------------ selection and messages
+
+    @Test
+    fun `a duplicate numeric id prevents navigation and clears selection on refresh`() = runTest {
+        val first = keyPair(1L)
+        val second = first.copy(publicKey = first.publicKey.copy(fingerprint = "OTHER"))
+        val updates = MutableStateFlow(listOf(first))
+        coEvery { getAllKeys.invoke(Unit) } returns updates
+        val vm = newVm()
+        vm.onKeyLongPress(first)
+        assertEquals(setOf(1L), vm.selectedIds.value)
+
+        updates.value = listOf(first, second)
+        assertEquals(emptySet(), vm.selectedIds.value)
+        vm.onKeyLongPress(first)
+        assertEquals(emptySet(), vm.selectedIds.value)
+        vm.onKeyClicked(second)
+        assertEquals(null, vm.navigation.tryReceive().getOrNull())
+    }
 
     @Test
     fun `deleting a selection reports what actually went`() = runTest {

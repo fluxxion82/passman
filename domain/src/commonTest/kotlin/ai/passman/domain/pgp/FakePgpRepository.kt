@@ -2,8 +2,10 @@ package ai.passman.domain.pgp
 
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.connectivity.model.TrustedDevice
+import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.domain.pgp.model.PgpKeyAlgorithm
 import ai.passman.domain.pgp.model.PgpKeyPair
+import ai.passman.domain.pgp.model.PgpKeyRef
 import ai.passman.domain.pgp.model.SubKeyAction
 import ai.passman.domain.pgp.model.UserId
 import ai.passman.domain.pgp.model.UserIdAction
@@ -23,8 +25,10 @@ import ai.passman.domain.pgp.repository.PgpRepository
 class FakePgpRepository(
     private val encrypt: (plainText: String) -> Outcome<String> = { unsupported("encryptPgpMessage") },
     private val encryptFile: (filePath: String) -> Outcome<String> = { unsupported("encryptPgpFile") },
-    private val decrypt: (encryptedText: String) -> Outcome<String> = { unsupported("decryptPgpMessage") },
-    private val decryptFile: (path: String) -> Outcome<String> = { unsupported("decryptPgpFile") },
+    private val decrypt: (encryptedText: String) -> Outcome<PgpDecryption> = { unsupported("decryptPgpMessage") },
+    private val decryptFile: (path: String) -> Outcome<PgpDecryption> = { unsupported("decryptPgpFile") },
+    private val verify: (encryptedText: String) -> Outcome<PgpDecryption> = { unsupported("verifyAndDecrypt") },
+    private val verifyFile: (path: String) -> Outcome<PgpDecryption> = { unsupported("verifyAndDecryptFile") },
     private val importDeveloperKey: (force: Boolean) -> Outcome<Boolean> = { unsupported("importBundledDeveloperKey") },
     private val keys: suspend () -> List<PgpKeyPair> = { unsupported("getKeys") },
     private val keyCreate: (name: String) -> Outcome<String> = { unsupported("createPgpKey") },
@@ -35,10 +39,13 @@ class FakePgpRepository(
     private val userIdModify: (action: UserIdAction) -> Outcome<Unit> = { unsupported("modifyUserId") },
     private val push: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pushPgpKeys") },
     private val pull: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pullPgpKeys") },
+    private val getPreferredSigningKey: () -> Long? = { unsupported("getPreferredSigningKeyId") },
+    private val setPreferredSigningKey: (Long) -> Unit = { unsupported("setPreferredSigningKeyId") },
 ) : PgpRepository {
 
-    val encryptCalls = mutableListOf<Pair<String, String>>()
-    val decryptCalls = mutableListOf<Triple<String, String, String>>()
+    val encryptCalls = mutableListOf<Pair<String, PgpKeyRef>>()
+    val decryptCalls = mutableListOf<Triple<String, PgpKeyRef, String>>()
+    val verifyCalls = mutableListOf<Triple<String, PgpKeyRef, String>>()
     val importDeveloperKeyCalls = mutableListOf<Boolean>()
     val keyCreateCalls = mutableListOf<String>()
     val keyImportCalls = mutableListOf<String>()
@@ -47,36 +54,38 @@ class FakePgpRepository(
     val subKeyModifyCalls = mutableListOf<Pair<String, SubKeyAction>>()
     val userIdModifyCalls = mutableListOf<Pair<UserId, UserIdAction>>()
 
-    override suspend fun encryptPgpMessage(plainText: String, publicKeyPath: String): Outcome<String> {
-        encryptCalls += plainText to publicKeyPath
+    override suspend fun encryptPgpMessage(plainText: String, recipient: PgpKeyRef): Outcome<String> {
+        encryptCalls += plainText to recipient
         return encrypt(plainText)
     }
 
-    override suspend fun encryptPgpFile(filePath: String, publicKeyPath: String): Outcome<String> {
-        encryptCalls += filePath to publicKeyPath
+    override suspend fun encryptPgpFile(filePath: String, recipient: PgpKeyRef): Outcome<String> {
+        encryptCalls += filePath to recipient
         return encryptFile(filePath)
     }
 
     override suspend fun decryptPgpMessage(
         encryptedText: String,
-        secretKeyPath: String,
+        recipient: PgpKeyRef,
         keyPassword: String,
-    ): Outcome<String> {
-        decryptCalls += Triple(encryptedText, secretKeyPath, keyPassword)
+    ): Outcome<PgpDecryption> {
+        decryptCalls += Triple(encryptedText, recipient, keyPassword)
         return decrypt(encryptedText)
     }
 
     override suspend fun decryptPgpFile(
         encryptedFilePath: String,
-        secretKeyPath: String,
+        recipient: PgpKeyRef,
         keyPassword: String,
-    ): Outcome<String> {
-        decryptCalls += Triple(encryptedFilePath, secretKeyPath, keyPassword)
+    ): Outcome<PgpDecryption> {
+        decryptCalls += Triple(encryptedFilePath, recipient, keyPassword)
         return decryptFile(encryptedFilePath)
     }
 
     override suspend fun getKeys(): List<PgpKeyPair> = keys()
     override suspend fun getKey(keyId: Long): PgpKeyPair? = unsupported("getKey")
+    override suspend fun getPreferredSigningKeyId(): Long? = getPreferredSigningKey()
+    override suspend fun setPreferredSigningKeyId(keyId: Long) = setPreferredSigningKey(keyId)
     override suspend fun getPublicKeyPath(keyId: Long): Outcome<String> = unsupported("getPublicKeyPath")
     override suspend fun getSecretKeyPath(keyId: Long, passphrase: String): Outcome<String> =
         unsupported("getSecretKeyPath")
@@ -92,18 +101,18 @@ class FakePgpRepository(
         return keyCreate(name)
     }
 
-    override suspend fun clearSign(plainText: String, privateKeyPath: String, keyPassword: String): Outcome<String> =
+    override suspend fun clearSign(plainText: String, signer: PgpKeyRef, keyPassword: String): Outcome<String> =
         unsupported("clearSign")
 
     override suspend fun clearSignFile(
         plainFilePath: String,
-        privateKeyPath: String,
+        signer: PgpKeyRef,
         keyPassword: String,
     ): Outcome<String> = unsupported("clearSignFile")
 
     override suspend fun sign(
         plainText: String,
-        privateKeyPath: String,
+        signer: PgpKeyRef,
         passPhrase: String,
         armor: Boolean,
         digestName: String,
@@ -120,31 +129,35 @@ class FakePgpRepository(
 
     override suspend fun signAndEncrypt(
         plainText: String,
-        publicKeyPath: String,
-        privateKeyPath: String,
+        recipient: PgpKeyRef,
+        signer: PgpKeyRef,
         keyPassword: String,
     ): Outcome<String> = unsupported("signAndEncrypt")
 
     override suspend fun signAndEncryptFile(
         plainFilePath: String,
-        publicKeyPath: String,
-        privateKeyPath: String,
+        recipient: PgpKeyRef,
+        signer: PgpKeyRef,
         keyPassword: String,
     ): Outcome<String> = unsupported("signAndEncryptFile")
 
     override suspend fun verifyAndDecrypt(
         encryptedText: String,
-        privateKeyPath: String,
+        recipient: PgpKeyRef,
         keyPassword: String,
-        publicKeyPath: String,
-    ): Outcome<String> = unsupported("verifyAndDecrypt")
+    ): Outcome<PgpDecryption> {
+        verifyCalls += Triple(encryptedText, recipient, keyPassword)
+        return verify(encryptedText)
+    }
 
     override suspend fun verifyAndDecryptFile(
         encryptedFilePath: String,
-        privateKeyPath: String,
+        recipient: PgpKeyRef,
         keyPassword: String,
-        publicKeyPath: String,
-    ): Outcome<String> = unsupported("verifyAndDecryptFile")
+    ): Outcome<PgpDecryption> {
+        verifyCalls += Triple(encryptedFilePath, recipient, keyPassword)
+        return verifyFile(encryptedFilePath)
+    }
 
     override suspend fun modifyUserId(
         keyPair: PgpKeyPair,

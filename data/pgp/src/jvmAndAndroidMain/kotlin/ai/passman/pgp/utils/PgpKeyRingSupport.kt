@@ -42,9 +42,8 @@ sealed interface PgpKeyRingSupport {
 }
 
 /**
- * OpenPGP public-key algorithm ids this build understands, which is exactly the set the pinned
- * BouncyCastle can turn into a usable key. Anything outside it — the 100..110 private/experimental
- * range included — is another implementation's business, not ours.
+ * OpenPGP public-key algorithms enabled by Passman. A provider upgrade may add parsers for other
+ * algorithms. Using those requires a separate compatibility review.
  */
 private val SUPPORTED_ALGORITHMS = setOf(
     1, 2, 3, // RSA (general, encrypt-only, sign-only)

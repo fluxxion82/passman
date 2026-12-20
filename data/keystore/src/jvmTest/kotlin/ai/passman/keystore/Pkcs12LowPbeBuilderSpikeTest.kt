@@ -1,5 +1,6 @@
 package ai.passman.keystore
 
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.keystore.model.Keystore
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -43,7 +44,7 @@ import org.bouncycastle.pkcs.jcajce.JcePKCS12MacCalculatorBuilder
 import org.bouncycastle.pkcs.jcajce.JcePKCSPBEOutputEncryptorBuilder
 
 /**
- * Empirical BC 1.85/JDK 17 result: the bcpkix builder route is viable for a low-work-factor,
+ * BC 1.87 with Passman registration on JDK 17: the bcpkix builder route is viable for a low-work-factor,
  * SUN-compatible PKCS#12. The production recipe is:
  *
  * 1. Create a `JcePKCSPBEOutputEncryptorBuilder(NISTObjectIdentifiers.id_aes256_CBC)`, bind it
@@ -59,7 +60,7 @@ import org.bouncycastle.pkcs.jcajce.JcePKCSPBEOutputEncryptorBuilder
  *    JCA providers associate the certificate with the private key.
  *
  * Re-save trap: loading this file into `KeyStore.getInstance("PKCS12", "BC")` and calling the
- * ordinary `store(output, password)` loses the requested profile. BC 1.85 rewrites the key to
+ * ordinary `store(output, password)` loses the requested profile. BC 1.87 rewrites the key to
  * legacy PKCS#12 3DES PBE and the cert to legacy 40-bit RC2 PBE, each at 600,000 iterations.
  * It preserves the loaded SHA-256 MAC's 2,048 count (a newly-created BC JCA store instead defaults
  * its MAC to SHA-1/1,200,000). A production writer must therefore preserve this builder route for
@@ -286,8 +287,7 @@ class Pkcs12LowPbeBuilderSpikeTest {
         const val LOW_ITERATIONS = 2_048
 
         init {
-            Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
-            Security.insertProviderAt(BouncyCastleProvider(), 1)
+            BouncyCastleRegistry.ensureRegistered()
         }
     }
 }

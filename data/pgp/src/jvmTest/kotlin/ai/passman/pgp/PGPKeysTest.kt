@@ -29,7 +29,7 @@ class PGPKeysTest {
 
         val publicKeyFile = File("src/jvmTest/resources/publicKey.asc").apply { writeBytes(publicKey!!.encoded) }
 
-        when (val outcomeSign = pgpService.encryptPgpMessage(original, publicKeyFile.absolutePath)) {
+        when (val outcomeSign = pgpService.encryptPgpMessage(original, publicKeyFile.absolutePath.singleKeyRef())) {
             is Outcome.Success -> {
                 val encrypted = outcomeSign.value
                 assertTrue {
@@ -40,9 +40,9 @@ class PGPKeysTest {
                     writeBytes(secretKey!!.encoded)
                 }
 
-                val verified = pgpService.decryptPgpMessage(encrypted, privateKeyFile.absolutePath, "password")
+                val verified = pgpService.decryptPgpMessage(encrypted, privateKeyFile.absolutePath.singleKeyRef(), "password")
                 assertTrue {
-                    verified is Outcome.Success && original == verified.value
+                    verified is Outcome.Success && original == verified.value.output
                 }
 
                 privateKeyFile.delete()

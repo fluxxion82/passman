@@ -29,7 +29,8 @@ internal class InboundSyncPolicy(
      * The paired device behind an authenticated inbound call, or a loud failure. Fails closed on a
      * null pin (plaintext or unverified — the mTLS data server always has a pin, so this is a
      * misconfiguration, not a legacy case) and on a pin no paired device matches (e.g. the device
-     * was removed after its TLS handshake).
+     * was removed after its TLS handshake). A pin shared by several pairings in an older store
+     * is also refused.
      */
     suspend fun trustedSender(pin: String?): TrustedDevice {
         val matches = syncTlsProvider.devicesForPin(pin)

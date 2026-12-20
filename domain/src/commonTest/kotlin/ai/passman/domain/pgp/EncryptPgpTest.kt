@@ -2,12 +2,14 @@ package ai.passman.domain.pgp
 
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.exception.PgpFailure
+import ai.passman.domain.pgp.model.PgpKeyRef
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlinx.coroutines.test.runTest
 
 class EncryptPgpTest {
+    private val recipient = PgpKeyRef("path/to/key", "ABCD")
 
     private val cipherText = "-----BEGIN PGP MESSAGE-----"
 
@@ -17,12 +19,12 @@ class EncryptPgpTest {
         val encryptPgp = EncryptPgp(repository)
 
         val outcome = encryptPgp(
-            EncryptPgp.EncryptPgpData.EncryptPgpText("plain text", "path/to/key"),
+            EncryptPgp.EncryptPgpData.EncryptPgpText("plain text", recipient),
         )
 
         assertIs<Outcome.Success<String>>(outcome)
         assertEquals(cipherText, outcome.value)
-        assertEquals(listOf("plain text" to "path/to/key"), repository.encryptCalls)
+        assertEquals(listOf("plain text" to recipient), repository.encryptCalls)
     }
 
     @Test
@@ -31,11 +33,11 @@ class EncryptPgpTest {
         val encryptPgp = EncryptPgp(repository)
 
         val outcome = encryptPgp(
-            EncryptPgp.EncryptPgpData.EncryptPgpFile("path/to/secret.txt", "path/to/key"),
+            EncryptPgp.EncryptPgpData.EncryptPgpFile("path/to/secret.txt", recipient),
         )
 
         assertIs<Outcome.Success<String>>(outcome)
-        assertEquals(listOf("path/to/secret.txt" to "path/to/key"), repository.encryptCalls)
+        assertEquals(listOf("path/to/secret.txt" to recipient), repository.encryptCalls)
     }
 
     @Test
@@ -46,7 +48,7 @@ class EncryptPgpTest {
         val encryptPgp = EncryptPgp(repository)
 
         val outcome = encryptPgp(
-            EncryptPgp.EncryptPgpData.EncryptPgpText("plain text", "path/to/key"),
+            EncryptPgp.EncryptPgpData.EncryptPgpText("plain text", recipient),
         )
 
         assertIs<Outcome.Error>(outcome)

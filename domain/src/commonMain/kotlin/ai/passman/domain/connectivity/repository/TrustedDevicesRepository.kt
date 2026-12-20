@@ -9,7 +9,8 @@ interface TrustedDevicesRepository {
     suspend fun getAll(): List<TrustedDevice>
 
     /**
-     * Persists [device] under [expectedOwner], replacing any entry with the same name.
+     * Persists [device] under [expectedOwner], removing every entry with the same name or
+     * fingerprint before appending [device]. Fingerprint comparisons ignore case and colons.
      *
      * [expectedOwner] is *whose* peer material [device] is — the account and session the pairing was
      * attested to under, carried from wherever that was decided rather than sampled again here. For
@@ -41,12 +42,11 @@ interface TrustedDevicesRepository {
      * Resolves a **typed address** to the one pairing that claims it, or null when no pairing does
      * — or when more than one does.
      *
-     * This is not a device lookup, and it is deliberately no longer used as one. [TrustedDevice] has
-     * no id: [TrustedDevice.name] is its identity key, and nothing keeps two records from holding
-     * the same [TrustedDevice.lastHost] — [add] dedupes on name only, [updateHost] repoints on name
-     * only with no collision check, and re-pairing the same physical peer under a new name yields a
-     * second record with the same host *and* the same fingerprint. A caller that already holds the
-     * device the user chose must carry that record through rather than re-derive it from an address:
+     * This is not a device lookup, and it is deliberately no longer used as one. Two records can
+     * hold the same [TrustedDevice.lastHost] — [updateHost] repoints on name with no collision
+     * check, and older builds could save the same peer under two names with the same host *and*
+     * the same fingerprint. A caller that already holds the device the user chose must carry that
+     * record through rather than re-derive it from an address:
      * every consumer that re-derived it (the last-sync stamp, the mTLS pin, the sync log) could
      * silently land on the wrong record, which is the whole reason the sync path now threads
      * [TrustedDevice] end to end.

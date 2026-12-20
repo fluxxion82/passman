@@ -48,7 +48,7 @@ fun PgpKeysList(
         verticalArrangement = Arrangement.spacedBy(6.dp),
         contentPadding = PaddingValues(vertical = 8.dp),
     ) {
-        items(items = keys, key = { it.publicKey.keyId }) { key ->
+        items(items = keys, key = { it.publicKey.fingerprint }) { key ->
             PgpKeysListItem(
                 item = key,
                 isSelected = key.publicKey.keyId in selectedIds,
