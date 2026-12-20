@@ -16,7 +16,7 @@ compileSdk = "37"
 
 ## Toolchain
 agp = "9.3.1"
-kotlin = "2.4.20-RC2"
+kotlin = "2.4.21"
 
 ## Kotlinx
 coroutines = "1.11.0"
@@ -24,11 +24,11 @@ kotlinx-datetime = "0.8.0"
 kotlinx-serialization = "1.11.0"
 
 ## Compose
-compose-multiplatform = "1.12.0"
+compose-multiplatform = "1.13.0"
 # Compose Multiplatform ships three independent version tracks. material3 and
 # material-icons-extended are NOT on the core version; the plugin's own defaults pin them
 # here
-compose-material3 = "1.9.0"
+compose-material3 = "1.13.0"
 # Frozen upstream: JetBrains stopped updating material-icons-extended after 1.7.3 and
 # points at Material Symbols (vector resources) instead. Pinned explicitly so the
 # staleness is visible rather than hidden behind the compose.materialIconsExtended
