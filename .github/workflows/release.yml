@@ -24,7 +24,7 @@ jobs:
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # refs/tags/ so a dispatch input naming a branch cannot pass as the tag.
           ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
