@@ -5,13 +5,16 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.crypto.model.CryptAction
 import ai.passman.domain.pgp.*
 import ai.passman.domain.pgp.model.PgpKeyPair
+import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.ShareFile
 import ai.passman.domain.settings.model.ShareFileKind
 import ai.passman.domain.settings.model.ShareFileRequest
 import ai.passman.viewmodel.base.BaseViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 
 open class PgpCryptViewModel(
@@ -39,6 +42,7 @@ open class PgpCryptViewModel(
     val inputText = MutableStateFlow("")
     val outputText = MutableStateFlow("")
 
+    val signatureStatus = MutableStateFlow<PgpSignatureStatus?>(null)
     val outputFilePath = MutableStateFlow<String?>(null)
     val pendingShare = MutableStateFlow<ShareFileRequest?>(null)
 
@@ -74,116 +78,91 @@ open class PgpCryptViewModel(
         }
     }
 
-    private suspend fun doEncrypt() {
-        val request = if (isFileTarget.value) {
+    // An edit can be undone before a slow operation finishes, so comparing the current input
+    // with the original input would still allow a stale result through.
+    private var generation = 0L
+    private var activeJob: Job? = null
+    private class CryptRun(val id: Long, val fileTarget: Boolean)
+
+    private fun <T : Any> CryptRun.complete(outcome: Outcome<T>, fallback: String, onSuccess: (T) -> Unit) {
+        if (id != generation) return
+        when (outcome) {
+            is Outcome.Error -> reportError(outcome.message, fallback)
+            is Outcome.Success -> onSuccess(outcome.value)
+        }
+    }
+
+    private fun CryptRun.showOutput(output: String, signature: PgpSignatureStatus? = null) {
+        signatureStatus.value = signature.takeUnless { it == PgpSignatureStatus.Unsigned }
+        outputFilePath.value = if (fileTarget) output else null
+        outputText.value = output
+    }
+
+    private suspend fun CryptRun.doEncrypt() {
+        val request = if (fileTarget) {
             EncryptPgp.EncryptPgpData.EncryptPgpFile(selectedFilePath.value, pgpKey.value!!.publicKey.path)
         } else {
             EncryptPgp.EncryptPgpData.EncryptPgpText(inputText.value, pgpKey.value!!.publicKey.path)
         }
-        when (val encrypted = encryptPgp(request)) {
-            is Outcome.Success -> {
-                outputText.value = encrypted.value
-                rememberOutputFile(encrypted.value)
-            }
-            is Outcome.Error -> {
-                KLogger.i { "error encrypting:${encrypted.message}" }
-                reportError(encrypted.message, "Encryption failed.")
-            }
-        }
+        complete(encryptPgp(request), "Encryption failed.") { showOutput(it) }
     }
 
-    private suspend fun doDecrypt() {
-        val request = if (isFileTarget.value) {
+    private suspend fun CryptRun.doDecrypt() {
+        val request = if (fileTarget) {
             DecryptPgp.DecryptPgpData.DecryptPgpFile(selectedFilePath.value, pgpKey.value!!.secretKey!!.path, keyPassword.value)
         } else {
             DecryptPgp.DecryptPgpData.DecryptPgpText(inputText.value, pgpKey.value!!.secretKey!!.path, keyPassword.value)
         }
-
-        when (val decrypted = decryptPgp(request)) {
-            is Outcome.Success -> {
-                outputText.emit(decrypted.value)
-                rememberOutputFile(decrypted.value)
-            }
-            is Outcome.Error -> {
-                KLogger.i {
-                    "error decrypting: ${decrypted.message}"
-                }
-                reportError(decrypted.message, "Decryption failed.")
-            }
-        }
+        complete(decryptPgp(request), "Decryption failed.") { showOutput(it.output, it.signature) }
     }
 
-    private suspend fun doClearSign() {
-        val request = if (isFileTarget.value) {
+    private suspend fun CryptRun.doClearSign() {
+        val request = if (fileTarget) {
             ClearSignPgp.ClearSignPgpFile(selectedFilePath.value, pgpKey.value!!.secretKey!!.path, keyPassword.value)
         } else {
             ClearSignPgp.ClearSignPgpText(inputText.value, pgpKey.value!!.secretKey!!.path, keyPassword.value)
         }
-        when (val signed = clearSign(request)) {
-            is Outcome.Success -> {
-                outputText.emit(signed.value)
-                rememberOutputFile(signed.value)
-            }
-            is Outcome.Error -> {
-                KLogger.i {
-                    "error decrypting: ${signed.message}"
-                }
-                reportError(signed.message, "Signing failed.")
-            }
-        }
+        complete(clearSign(request), "Signing failed.") { showOutput(it) }
     }
 
-    private suspend fun verifySign() {
-        val request = if (isFileTarget.value) {
+    private suspend fun CryptRun.verifySign() {
+        val request = if (fileTarget) {
             VerifyClearSignature.VerifyClearSignPgpFile(selectedFilePath.value, pgpKey.value!!.publicKey.path)
         } else {
             VerifyClearSignature.VerifyClearSignPgpText(inputText.value, pgpKey.value!!.publicKey.path)
         }
-        when (val outcome = verifyClearSignature(request)) {
-            is Outcome.Error -> {
-                reportError(outcome.message, "Signature verification failed.")
-            }
-            is Outcome.Success -> outputText.emit("Signature is valid.")
-        }
+        complete(verifyClearSignature(request), "Signature verification failed.") { outputText.value = "Signature is valid." }
     }
 
-    private suspend fun decryptAndVerify() {
-        val request = if (isFileTarget.value) {
-            DecryptAndVerify.DecryptAndVerifyFile(selectedFilePath.value, pgpKey.value!!.secretKey!!.path, pgpKey.value!!.publicKey.path, keyPassword.value)
+    private suspend fun CryptRun.decryptAndVerify() {
+        val request = if (fileTarget) {
+            DecryptAndVerify.DecryptAndVerifyFile(selectedFilePath.value, pgpKey.value!!.secretKey!!.path, keyPassword.value)
         } else {
-            DecryptAndVerify.DecryptAndVerifyText(inputText.value, pgpKey.value!!.secretKey!!.path, pgpKey.value!!.publicKey.path, keyPassword.value)
+            DecryptAndVerify.DecryptAndVerifyText(inputText.value, pgpKey.value!!.secretKey!!.path, keyPassword.value)
         }
-        when (val outcome = decryptAndVerifyPgp(request)) {
-            is Outcome.Error -> {
-                reportError(outcome.message, "Decryption and signature verification failed.")
-            }
-            is Outcome.Success -> {
-                outputText.emit(outcome.value)
-                rememberOutputFile(outcome.value)
+        val fallback = "Decryption and signature verification failed."
+        complete(decryptAndVerifyPgp(request), fallback) { result ->
+            if (result.signature is PgpSignatureStatus.Verified) {
+                showOutput(result.output, result.signature)
+            } else {
+                reportError("", fallback)
             }
         }
     }
 
-    private suspend fun encryptAndSign() {
-        val request = if (isFileTarget.value) {
+    private suspend fun CryptRun.encryptAndSign() {
+        val request = if (fileTarget) {
             EncryptAndSignPgp.EncryptAndSignPgpFile(selectedFilePath.value, pgpKey.value!!.publicKey.path, pgpKey.value!!.secretKey!!.path, keyPassword.value, true)
         } else {
             EncryptAndSignPgp.EncryptAndSignPgpText(inputText.value, pgpKey.value!!.publicKey.path, pgpKey.value!!.secretKey!!.path, keyPassword.value, true)
         }
-        when (val outcome = encryptAndSignPgp(request)) {
-            is Outcome.Error -> {
-                reportError(outcome.message, "Encryption and signing failed.")
-            }
-            is Outcome.Success -> {
-                outputText.emit(outcome.value)
-                rememberOutputFile(outcome.value)
-            }
-        }
+        complete(encryptAndSignPgp(request), "Encryption and signing failed.") { showOutput(it) }
     }
 
     fun onFileSelectedChanged(file: String) {
         viewModelScope.launch {
-            selectedFilePath.emit(file)
+            invalidateOutput()
+            selectedFilePath.value = file
         }
     }
 
@@ -195,52 +174,61 @@ open class PgpCryptViewModel(
 
     fun onPasswordChanged(password: String) {
         viewModelScope.launch {
-            isError.emit(false)
-            errorMessage.emit(null)
-            keyPassword.emit(password)
+            if (activeJob != null) invalidateOutput()
+            isError.value = false
+            errorMessage.value = null
+            keyPassword.value = password
         }
     }
 
     fun onInputTextChanged(inputText: String) {
         viewModelScope.launch {
-            isError.emit(false)
-            errorMessage.emit(null)
-            this@PgpCryptViewModel.inputText.emit(inputText)
-            outputText.emit("")
+            invalidateOutput()
+            this@PgpCryptViewModel.inputText.value = inputText
         }
     }
 
     fun onActionSelected(selectedAction: CryptAction) {
         viewModelScope.launch {
-            action.emit(selectedAction)
-            clearOutputAndError()
+            invalidateOutput()
+            inputText.value = ""
+            action.value = selectedAction
         }
     }
 
     fun onTargetToggle(file: Boolean) {
         viewModelScope.launch {
-            isFileTarget.emit(file)
-            clearOutputAndError()
+            invalidateOutput()
+            inputText.value = ""
+            isFileTarget.value = file
         }
     }
 
     fun onActionClick() {
         viewModelScope.launch {
-            isLoading.emit(true)
-            isError.emit(false)
-            errorMessage.emit(null)
-            outputFilePath.value = null
-
-            when (action.value) {
-                CryptAction.ENCRYPT -> doEncrypt()
-                CryptAction.DECRYPT -> doDecrypt()
-                CryptAction.SIGN -> doClearSign()
-                CryptAction.VERIFY -> verifySign()
-                CryptAction.ENCRYPT_AND_SIGN -> encryptAndSign()
-                CryptAction.DECRYPT_AND_VERIFY -> decryptAndVerify()
+            // Two taps can arrive before the screen disables the action.
+            if (activeJob?.isActive == true) return@launch
+            invalidateOutput()
+            val job = coroutineContext.job
+            activeJob = job
+            val run = CryptRun(generation, isFileTarget.value)
+            isLoading.value = true
+            try {
+                when (action.value) {
+                    CryptAction.ENCRYPT -> run.doEncrypt()
+                    CryptAction.DECRYPT -> run.doDecrypt()
+                    CryptAction.SIGN -> run.doClearSign()
+                    CryptAction.VERIFY -> run.verifySign()
+                    CryptAction.ENCRYPT_AND_SIGN -> run.encryptAndSign()
+                    CryptAction.DECRYPT_AND_VERIFY -> run.decryptAndVerify()
+                }
+            } finally {
+                // Cancellation can finish after a replacement run has already started.
+                if (activeJob === job) {
+                    activeJob = null
+                    isLoading.value = false
+                }
             }
-
-            isLoading.emit(false)
         }
     }
 
@@ -248,10 +236,6 @@ open class PgpCryptViewModel(
         viewModelScope.launch {
             copyToClipboard(inputText)
         }
-    }
-
-    private fun rememberOutputFile(path: String) {
-        outputFilePath.value = if (isFileTarget.value) path else null
     }
 
     fun onSaveOutputClick() {
@@ -266,8 +250,9 @@ open class PgpCryptViewModel(
     fun onShareConfirmed() {
         val request = pendingShare.value ?: return
         pendingShare.value = null
+        val id = generation
         viewModelScope.launch {
-            if (!shareFile(request)) {
+            if (!shareFile(request) && id == generation) {
                 reportError("", "Could not offer ${request.displayName} to save.")
             }
         }
@@ -277,17 +262,20 @@ open class PgpCryptViewModel(
         pendingShare.value = null
     }
 
-    private suspend fun clearOutputAndError() {
-        inputText.emit("")
-        outputText.emit("")
+    private fun invalidateOutput() {
+        generation++
+        activeJob?.cancel()
+        outputText.value = ""
+        signatureStatus.value = null
         outputFilePath.value = null
-        isError.emit(false)
-        errorMessage.emit(null)
+        pendingShare.value = null
+        isError.value = false
+        errorMessage.value = null
     }
 
-    private suspend fun reportError(message: String, fallback: String) {
-        isError.emit(true)
-        errorMessage.emit(message.ifBlank { fallback })
+    private fun reportError(message: String, fallback: String) {
+        isError.value = true
+        errorMessage.value = message.ifBlank { fallback }
     }
 
     /**

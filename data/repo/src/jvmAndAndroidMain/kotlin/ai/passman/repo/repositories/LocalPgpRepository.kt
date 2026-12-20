@@ -379,7 +379,7 @@ internal class LocalPgpRepository(
             }.getOrNull() ?: Outcome.Error("failed to encrypt file", PgpFailure.EncryptFailure)
         }
 
-    override suspend fun decryptPgpMessage(encryptedText: String, secretKeyPath: String, keyPassword: String): Outcome<String> =
+    override suspend fun decryptPgpMessage(encryptedText: String, secretKeyPath: String, keyPassword: String): Outcome<PgpDecryption> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
                 pgpClient.decryptPgpMessage(encryptedText, secretKeyPath, keyPassword)
@@ -393,7 +393,7 @@ internal class LocalPgpRepository(
         encryptedFilePath: String,
         secretKeyPath: String,
         keyPassword: String
-    ): Outcome<String> =
+    ): Outcome<PgpDecryption> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
                 outputFor(encryptedFilePath, "decrypted") { newFile ->
@@ -504,14 +504,18 @@ internal class LocalPgpRepository(
         }
     }
 
+    private suspend fun signerKeyPaths(): List<String> {
+        val user = userPreferences.getUser() as AppUser.LoggedIn
+        return keyFiles(user.userName).map { it.absolutePath }
+    }
+
     override suspend fun verifyAndDecrypt(
         encryptedText: String,
         privateKeyPath: String,
         keyPassword: String,
-        publicKeyPath: String
-    ): Outcome<String> = withContext(coroutinesContextFacade.io) {
+    ): Outcome<PgpDecryption> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
-            pgpClient.verifyAndDecrypt(encryptedText, privateKeyPath, keyPassword, publicKeyPath)
+            pgpClient.verifyAndDecrypt(encryptedText, privateKeyPath, keyPassword, signerKeyPaths())
         }.getOrElse {
             KLogger.e(it) { "failed to decrypt and verify" }
             Outcome.Error("failed to decrypt and verify", PgpFailure.DecryptAndVerifyFailure)
@@ -522,11 +526,11 @@ internal class LocalPgpRepository(
         encryptedFilePath: String,
         privateKeyPath: String,
         keyPassword: String,
-        publicKeyPath: String
-    ): Outcome<String> = withContext(coroutinesContextFacade.io) {
+    ): Outcome<PgpDecryption> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
+            val paths = signerKeyPaths()
             outputFor(encryptedFilePath, "decrypted_verified") { newFile ->
-                pgpClient.verifyAndDecryptFile(encryptedFilePath, newFile, privateKeyPath, keyPassword, publicKeyPath)
+                pgpClient.verifyAndDecryptFile(encryptedFilePath, newFile, privateKeyPath, keyPassword, paths)
             }
         }.getOrElse {
             KLogger.e(it) { "failed to decrypt and verify file" }

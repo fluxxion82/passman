@@ -81,6 +81,7 @@ fun CryptoToolContent(
     isLoading: Boolean,
     isError: Boolean,
     errorMessage: String? = null,
+    outputNotice: String? = null,
     onActionSelected: (CryptAction) -> Unit = {},
     onTargetToggle: (Boolean) -> Unit = {},
     onUserIdSelected: (String) -> Unit,
@@ -107,8 +108,8 @@ fun CryptoToolContent(
     val selectedBaseAction = action.baseAction()
     val scrollState = rememberScrollState()
 
-    LaunchedEffect(outputData.isNotEmpty(), errorMessage) {
-        if (outputData.isNotEmpty() || errorMessage != null) {
+    LaunchedEffect(outputData.isNotEmpty(), outputNotice, errorMessage) {
+        if (outputData.isNotEmpty() || outputNotice != null || errorMessage != null) {
             scrollState.animateScrollTo(scrollState.maxValue)
         }
     }
@@ -306,6 +307,23 @@ fun CryptoToolContent(
                         )
                     }
                 }
+            }
+        }
+
+        // An empty literal can still have a signature. Keep its notice outside the selection
+        // and copy controls so it cannot become part of the message.
+        outputNotice?.let { notice ->
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = notice,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(12.dp),
+                )
             }
         }
 
