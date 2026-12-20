@@ -13,10 +13,11 @@
 minSdk = "31"
 targetSdk = "36"
 compileSdk = "37"
+compileSdkMinor = "2" # Compose 1.13 requires at least Android 37.1.
 
 ## Toolchain
-agp = "9.3.1"
-kotlin = "2.4.20-RC2"
+agp = "9.5.3"
+kotlin = "2.5.0"
 
 ## Kotlinx
 coroutines = "1.11.0"
@@ -24,11 +25,9 @@ kotlinx-datetime = "0.8.0"
 kotlinx-serialization = "1.11.0"
 
 ## Compose
-compose-multiplatform = "1.12.0"
-# Compose Multiplatform ships three independent version tracks. material3 and
-# material-icons-extended are NOT on the core version; the plugin's own defaults pin them
-# here
-compose-material3 = "1.9.0"
+compose-multiplatform = "1.13.0"
+# Material 3 has its own release track, even when the version matches Compose.
+compose-material3 = "1.13.0"
 # Frozen upstream: JetBrains stopped updating material-icons-extended after 1.7.3 and
 # points at Material Symbols (vector resources) instead. Pinned explicitly so the
 # staleness is visible rather than hidden behind the compose.materialIconsExtended
@@ -60,12 +59,7 @@ koin = "4.2.2"
 ktor = "3.5.2"
 
 ## Crypto
-bouncy = "1.85"
-# bcprov-only patch release; fixes BigIntegers.intValueExact crash paths on old Android
-# (bc-java #2369). bcpg/bcpkix/bcutil have no 1.85.2 - mixed BC versions are upstream-normal.
-# strictly: otherwise a future `bouncy` bump would silently outrank this pin via bcpg's
-# transitive bcprov dependency. Drop bouncyProv entirely when bumping to >= 1.86.
-bouncyProv = { strictly = "1.85.2" }
+bouncy = "1.87"
 web3jCrypto = "4.11.3"
 # QR decode/encode for TOTP seed import. Plain JVM artifact, JVM/Android only.
 zxing = "3.5.4"
@@ -140,8 +134,7 @@ navigation-material-compose = { module = "org.jetbrains.compose.material:materia
 ## Gradle plugin is deprecated as of 1.11.1 with "Specify dependency directly", and the
 ## androidx compose-bom is gone — CMP is now the single version source for Compose on all
 ## platforms, which also removes the checkComposeLibrariesCompatibility mismatch.
-## compose.desktop.* is not deprecated and stays as an accessor: it resolves an
-## OS-specific artifact at configuration time.
+## Desktop still uses the plugin currentOs accessor for platform-specific binaries.
 compose-animation = { module = "org.jetbrains.compose.animation:animation", version.ref = "compose-multiplatform" }
 compose-components-resources = { module = "org.jetbrains.compose.components:components-resources", version.ref = "compose-multiplatform" }
 compose-components-ui-tooling-preview = { module = "org.jetbrains.compose.components:components-ui-tooling-preview", version.ref = "compose-multiplatform" }
@@ -174,7 +167,7 @@ google-material = { module = "com.google.android.material:material", version.ref
 ## Crypto — BouncyCastle. JVM/Android only; never add to a common or iOS source set.
 bcpg = { module = "org.bouncycastle:bcpg-jdk18on", version.ref = "bouncy" }
 bcpkix = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bouncy" }
-bcprov = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bouncyProv" }
+bcprov = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bouncy" }
 bcutil = { module = "org.bouncycastle:bcutil-jdk18on", version.ref = "bouncy" }
 # JVM/Android only; never add to a common or iOS source set.
 zxing-core = { module = "com.google.zxing:core", version.ref = "zxing" }

@@ -24,13 +24,16 @@ class KmpAndroidPlugin : Plugin<Project> {
 
         val libs = extensions.getByType(VersionCatalogsExtension::class.java).named("libs")
         val compileSdkVersion = libs.findVersion("compileSdk").get().requiredVersion.toInt()
+        val compileSdkMinorVersion = libs.findVersion("compileSdkMinor").get().requiredVersion.toInt()
         val minSdkVersion = libs.findVersion("minSdk").get().requiredVersion.toInt()
 
         val kmp = extensions.getByType(KotlinMultiplatformExtension::class.java)
         (kmp as ExtensionAware).extensions.configure(
             KotlinMultiplatformAndroidLibraryExtension::class.java,
         ) {
-            compileSdk = compileSdkVersion
+            compileSdk {
+                version = release(compileSdkVersion) { minorApiLevel = compileSdkMinorVersion }
+            }
             minSdk = minSdkVersion
         }
 

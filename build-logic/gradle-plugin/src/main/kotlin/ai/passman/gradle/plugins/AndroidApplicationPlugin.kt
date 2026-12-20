@@ -26,11 +26,14 @@ class AndroidApplicationPlugin : Plugin<Project> {
 
         val libs = extensions.getByType(VersionCatalogsExtension::class.java).named("libs")
         val compileSdkVersion = libs.findVersion("compileSdk").get().requiredVersion.toInt()
+        val compileSdkMinorVersion = libs.findVersion("compileSdkMinor").get().requiredVersion.toInt()
         val minSdkVersion = libs.findVersion("minSdk").get().requiredVersion.toInt()
         val targetSdkVersion = libs.findVersion("targetSdk").get().requiredVersion.toInt()
 
         extensions.configure(ApplicationExtension::class.java) {
-            compileSdk = compileSdkVersion
+            compileSdk {
+                version = release(compileSdkVersion) { minorApiLevel = compileSdkMinorVersion }
+            }
             defaultConfig {
                 minSdk = minSdkVersion
                 targetSdk = targetSdkVersion

@@ -53,7 +53,6 @@ val hasReleaseSigning = releaseStoreFileValue != null &&
 
 android {
     namespace = "ai.passman.android"
-    compileSdk = libs.versions.compileSdk.get().toInt()
 
     defaultConfig {
         applicationId = "ai.passman.android"
