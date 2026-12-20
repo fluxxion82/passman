@@ -101,9 +101,8 @@ open class PgpKeyDetailsViewModel(
     }
 
     fun onShareKeyClick() = viewModelScope.launch {
-        // Never share publicKey.path directly: when only a secret ring exists for the key it
-        // points at the secret-ring file. The use-case resolves a genuine public-ring path or
-        // fails, in which case nothing is shared.
+        // Hold only the exported copy for confirmation. The original may also contain secret
+        // keys, and sync can replace it while the dialog is open.
         when (val outcome = getPgpPublicKeyPath(keyId)) {
             is Outcome.Success -> pendingShare.emit(
                 ShareFileRequest(

@@ -24,6 +24,10 @@
 
   crypt/ is the fifth producer, and a third root rather than a subdirectory of the two above:
   DirectoryBundler zips those whole, so a plaintext under either would sync to every device.
+
+  The public-key share hands out a file from crypt/ too (crypt/public-keys/), not the key file
+  under pgp/: a fresh copy of just the public ring, because the original file can hold more than
+  the key list shows and a sync can replace it while the confirmation is open.
 -->
 <paths>
     <files-path name="keystore" path="keystore/" />

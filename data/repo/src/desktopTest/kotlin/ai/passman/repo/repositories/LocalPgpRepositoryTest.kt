@@ -26,6 +26,7 @@ import ai.passman.domain.pgp.repository.PgpPreferences
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import kotlin.test.AfterTest
@@ -38,15 +39,28 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import org.bouncycastle.bcpg.ArmoredOutputStream
+import org.bouncycastle.bcpg.BCPGInputStream
 import org.bouncycastle.bcpg.BCPGOutputStream
+import org.bouncycastle.bcpg.HashAlgorithmTags
+import org.bouncycastle.bcpg.PacketTags
 import org.bouncycastle.bcpg.S2K
 import org.bouncycastle.bcpg.SecretKeyPacket
+import org.bouncycastle.bcpg.SignaturePacket
 import org.bouncycastle.bcpg.SymmetricKeyAlgorithmTags
+import org.bouncycastle.bcpg.TrustPacket
+import org.bouncycastle.bcpg.UserIDPacket
+import org.bouncycastle.openpgp.PGPObjectFactory
 import org.bouncycastle.openpgp.PGPPublicKey
 import org.bouncycastle.openpgp.PGPPublicKeyRing
 import org.bouncycastle.openpgp.PGPUtil
 import org.bouncycastle.openpgp.PGPSecretKeyRing
+import org.bouncycastle.openpgp.PGPSignature
+import org.bouncycastle.openpgp.PGPSignatureGenerator
+import org.bouncycastle.openpgp.operator.bc.BcKeyFingerprintCalculator
 import org.bouncycastle.openpgp.operator.bc.BcPBESecretKeyDecryptorBuilder
+import org.bouncycastle.openpgp.operator.bc.BcPGPContentSignerBuilder
+import org.bouncycastle.openpgp.operator.bc.BcPGPContentVerifierBuilderProvider
 import org.bouncycastle.openpgp.operator.bc.BcPGPDigestCalculatorProvider
 
 class LocalPgpRepositoryTest {
@@ -453,6 +467,130 @@ class LocalPgpRepositoryTest {
     }
 
     @Test
+    fun importPgpFile_refusesASecondArmoredBlockWithoutDisplacingAnyKeys() = runBlocking {
+        val before = pgpUserDir.listFiles()!!.associate { it.name to it.readBytes() }
+        val incoming = File(localDir, publicRingFile.name).apply {
+            writeBytes(publicRingFile.readBytes() + secretRingFile.readBytes())
+        }
+
+        val outcome = repository.importPgpFile(incoming.absolutePath)
+
+        assertEquals(PgpFailure.ImportKeyFailure, assertIs<Outcome.Error>(outcome).cause)
+        assertEquals(before.keys, pgpUserDir.list()!!.toSet())
+        before.forEach { (name, bytes) ->
+            assertTrue(File(pgpUserDir, name).readBytes().contentEquals(bytes))
+        }
+        assertTrue(DirectoryBundler.preservedCopies(pgpUserDir).isEmpty())
+    }
+
+    @Test
+    fun importPgpFile_refusesTextAfterTheArmoredBlock() = runBlocking {
+        val incoming = File(localDir, "incoming.asc").apply {
+            writeText(publicRingFile.readText() + "\ntrailing text\n")
+        }
+
+        val outcome = repository.importPgpFile(incoming.absolutePath)
+
+        assertEquals(PgpFailure.ImportKeyFailure, assertIs<Outcome.Error>(outcome).cause)
+        assertFalse(File(pgpUserDir, incoming.name).exists())
+    }
+
+    private suspend fun assertRefusesArmorTail(armor: String) {
+        val incoming = File(localDir, publicRingFile.name).apply { writeText(armor) }
+        PGPUtil.getDecoderStream(incoming.inputStream()).use { input ->
+            val first = PGPObjectFactory(input, BcKeyFingerprintCalculator()).nextObject()
+            val key = assertIs<PGPPublicKeyRing>(first).publicKey
+            assertTrue(key.fingerprint.contentEquals(publicRing.publicKey.fingerprint))
+        }
+        val before = pgpUserDir.listFiles()!!.associate { it.name to it.readBytes() }
+
+        val outcome = repository.importPgpFile(incoming.absolutePath)
+
+        val error = assertIs<Outcome.Error>(outcome)
+        assertEquals(PgpFailure.ImportKeyFailure, error.cause)
+        assertEquals("that file holds more after its first key block; import each block as its own file", error.message)
+        assertEquals(before.keys, pgpUserDir.list()!!.toSet())
+        before.forEach { (name, bytes) ->
+            assertTrue(File(pgpUserDir, name).readBytes().contentEquals(bytes))
+        }
+        assertTrue(DirectoryBundler.preservedCopies(pgpUserDir).isEmpty())
+    }
+
+    @Test
+    fun importPgpFile_refusesTextOnTheArmorFooterLine() = runBlocking {
+        val footer = "-----END PGP PUBLIC KEY BLOCK-----"
+        val armor = publicRingFile.readText().replace(footer, "${footer}trailing")
+
+        assertRefusesArmorTail(armor)
+    }
+
+    @Test
+    fun importPgpFile_refusesASecondBlockAfterAnIndentedFooter() = runBlocking {
+        // BC skips an indented BEGIN entirely. Keep it flush left so the first ring is
+        // actually decoded, then hide its footer from a column-zero check.
+        val first = publicRingFile.readText().replace("-----END PGP ", "\t-----END PGP ")
+
+        assertRefusesArmorTail(first + secretRingFile.readText())
+    }
+
+    @Test
+    fun importPgpFile_refusesASecondBlockAfterABareDashFooter() = runBlocking {
+        val first = publicRingFile.readText().replace("-----END PGP PUBLIC KEY BLOCK-----", "-")
+
+        assertRefusesArmorTail(first + secretRingFile.readText())
+    }
+
+    @Test
+    fun importPgpFile_refusesASecondBlockAfterANonstandardHeader() = runBlocking {
+        val first = publicRingFile.readText().replace("-----BEGIN PGP PUBLIC KEY BLOCK-----", "-----BEGIN KEY-----")
+
+        assertRefusesArmorTail(first + secretRingFile.readText())
+    }
+
+    @Test
+    fun importPgpFile_refusesASecondBlockAfterAFormFeedIndentedFooter() = runBlocking {
+        val first = publicRingFile.readText().replace("-----END PGP ", "\u000C-----END PGP ")
+
+        assertRefusesArmorTail(first + secretRingFile.readText())
+    }
+
+    private suspend fun assertImportsUnchanged(bytes: ByteArray) {
+        val incoming = File(localDir, "incoming.asc").apply { writeBytes(bytes) }
+
+        assertIs<Outcome.Success<Unit>>(repository.importPgpFile(incoming.absolutePath))
+        assertTrue(File(pgpUserDir, incoming.name).readBytes().contentEquals(bytes))
+    }
+
+    @Test
+    fun importPgpFile_acceptsOneArmoredBlockWithTrailingWhitespace() = runBlocking {
+        assertImportsUnchanged(publicRingFile.readBytes() + " \t\r\n".toByteArray())
+    }
+
+    @Test
+    fun importPgpFile_acceptsOneArmoredBlockWithCrlfLineEndings() = runBlocking {
+        val armor = publicRingFile.readText().trimEnd('\r', '\n').lines().joinToString("\r\n", postfix = "\r\n")
+        assertTrue(armor.endsWith("-----END PGP PUBLIC KEY BLOCK-----\r\n"))
+        val bytes = armor.toByteArray()
+        PGPUtil.getDecoderStream(bytes.inputStream()).use { input ->
+            val ring = PGPObjectFactory(input, BcKeyFingerprintCalculator()).nextObject()
+            val key = assertIs<PGPPublicKeyRing>(ring).publicKey
+            assertTrue(key.fingerprint.contentEquals(publicRing.publicKey.fingerprint))
+        }
+
+        assertImportsUnchanged(bytes)
+    }
+
+    @Test
+    fun importPgpFile_acceptsABinaryRing() = runBlocking {
+        assertImportsUnchanged(publicRing.encoded)
+    }
+
+    @Test
+    fun importPgpFile_acceptsAPreambleBeforeOneArmoredBlock() = runBlocking {
+        assertImportsUnchanged("Key for Alice\n".toByteArray() + publicRingFile.readBytes())
+    }
+
+    @Test
     fun getPublicKeyPath_refusesARingCarryingAnAlgorithmThisBuildCannotRead() = runBlocking {
         // Written straight into the key directory, the way a synced ring arrives: sync unbundles
         // raw bytes and never goes through import, so the import guard cannot have seen this file.
@@ -495,6 +633,272 @@ class LocalPgpRepositoryTest {
         repeat(32) { body += 0x2A } // stand-in key material
         val header = (0x80 or (14 shl 2)).toByte() // old format, public subkey, one-byte length
         return byteArrayOf(header, body.size.toByte()) + body.toByteArray()
+    }
+
+    private suspend fun exportPublicRing(): File {
+        val outcome = repository.exportPublicKey(publicRing.publicKey.keyID)
+        return File(assertIs<Outcome.Success<String>>(outcome).value)
+    }
+
+    private fun assertOnlyPublicRing(bytes: ByteArray): PGPPublicKeyRing {
+        val raw = bytes.toString(Charsets.ISO_8859_1)
+        val decoded = ByteArrayOutputStream()
+        val source = bytes.inputStream()
+        // The decoder reports EOF at each armor footer. Read every block before checking tags.
+        PGPUtil.getDecoderStream(source).use { decoder ->
+            do {
+                decoder.copyTo(decoded)
+            } while (source.available() > 0)
+        }
+        val packets = decoded.toByteArray()
+        val tags = BCPGInputStream(packets.inputStream()).use { input ->
+            generateSequence { input.readPacket() }.map { it.packetTag }.toList()
+        }
+        assertTrue(Regex("-----BEGIN").findAll(raw).count() <= 1, "second armor block in export")
+        assertFalse(PacketTags.SECRET_KEY in tags || PacketTags.SECRET_SUBKEY in tags, "secret packet in export")
+        assertFalse(PacketTags.TRUST in tags, "trust packet in export")
+        assertFalse(raw.contains("Comment:", ignoreCase = true), "armor comment in export")
+
+        val factory = PGPObjectFactory(packets, BcKeyFingerprintCalculator())
+        val objects = generateSequence { factory.nextObject() }.toList()
+        assertEquals(1, objects.size)
+        val ring = assertIs<PGPPublicKeyRing>(objects.single())
+        assertTrue(ring.publicKey.fingerprint.contentEquals(publicRing.publicKey.fingerprint))
+        return ring
+    }
+
+    @Test
+    fun exportPublicKey_excludesASecondArmoredSecretRingAndWritesOutsidePgp() = runBlocking {
+        publicRingFile.appendBytes(secretRingFile.readBytes())
+
+        val exported = exportPublicRing()
+
+        assertOnlyPublicRing(exported.readBytes())
+        assertFalse(exported.canonicalFile.toPath().startsWith(File(localDir, "pgp").canonicalFile.toPath()))
+    }
+
+    @Test
+    fun exportPublicKey_selectsOnlyTheRequestedRingFromOneArmoredBlock() = runBlocking<Unit> {
+        val other = PgpKeys.createPgpKeyRingGenerator(
+            userId = "Alice <alice@example.com>",
+            algorithm = EDDSA,
+            length = 256,
+            expirationInSeconds = 0,
+            password = "alice-password",
+            s2kCount = 0x60,
+        ).generatePublicKeyRing()
+        publicRingFile.outputStream().use { out ->
+            ArmoredOutputStream(out).use { armor ->
+                other.encode(armor)
+                publicRing.encode(armor)
+            }
+        }
+
+        assertOnlyPublicRing(exportPublicRing().readBytes())
+    }
+
+    @Test
+    fun exportPublicKey_exportsOneCopyOfARepeatedBinaryCertificate() = runBlocking<Unit> {
+        check(secretRingFile.delete())
+        val encoded = publicRing.encoded
+        publicRingFile.writeBytes(encoded + encoded)
+
+        val listed = repository.getKeys()
+        assertEquals(1, listed.size)
+        assertTrue(listed.single().publicKey.fingerprint == publicRingFile.ref(publicRing.publicKey).primaryFingerprint)
+
+        assertOnlyPublicRing(exportPublicRing().readBytes())
+    }
+
+    @Test
+    fun exportPublicKey_skipsAnOversizedFirstCopyOfTheSameCertificate() = runBlocking<Unit> {
+        check(secretRingFile.delete())
+        val oversized = File(pgpUserDir, "aaa_large_public.asc")
+        oversized.outputStream().use { output ->
+            output.write(publicRingFile.readBytes())
+            val padding = ByteArray(8192) { '\n'.code.toByte() }
+            repeat(1025) { output.write(padding) }
+        }
+        assertTrue(oversized.length() > 8L * 1024 * 1024)
+        // The first copy must win the listing, or the test never exercises the export limit.
+        val listed = repository.getKeys()
+        assertEquals(1, listed.size)
+        assertEquals(oversized.absolutePath, listed.single().publicKey.path)
+
+        val exported = exportPublicRing()
+
+        assertPublicExportPath(exported)
+        assertOnlyPublicRing(exported.readBytes())
+    }
+
+    @Test
+    fun exportPublicKey_dropsArmorCommentsAndTrustPackets() = runBlocking<Unit> {
+        publicRingFile.outputStream().use { out ->
+            ArmoredOutputStream.builder().setComment("local annotation").build(out).use { armor ->
+                // A primary key's optional trust packet immediately follows the key packet.
+                BCPGInputStream(publicRing.encoded.inputStream()).use { input ->
+                    input.readPacket()
+                    armor.write(publicRing.publicKey.publicKeyPacket.encoded)
+                    armor.write(TrustPacket(1).encoded)
+                    input.copyTo(armor)
+                }
+            }
+        }
+
+        assertOnlyPublicRing(exportPublicRing().readBytes())
+    }
+
+    @Test
+    fun exportPublicKey_dropsTrustAfterPrimarySignaturesAndKeepsTheDirectKeySignature() = runBlocking<Unit> {
+        val primary = publicRing.publicKey
+        val id = primary.userIDs.next()
+        val certification = primary.getSignaturesForID(id).asSequence().single { it.isCertification() }
+        val signer = BcPGPContentSignerBuilder(primary.algorithm, HashAlgorithmTags.SHA512)
+        val direct = PGPSignatureGenerator(signer, primary).apply {
+            init(PGPSignature.DIRECT_KEY, PgpKeys.getPrivateKey(secretRing.secretKey, "test-password"))
+        }.generateCertification(primary)
+
+        // BC stores trust on the preceding signature. Direct-key and user-ID signatures
+        // follow different encoding paths even though both are made by the primary.
+        publicRingFile.writeBytes(
+            primary.publicKeyPacket.encoded + direct.encoded + TrustPacket(1).encoded +
+                UserIDPacket(id).encoded + certification.encoded + TrustPacket(2).encoded,
+        )
+        val source = publicRingFile.readBytes()
+        val parsed = assertIs<PGPPublicKeyRing>(PGPObjectFactory(source, BcKeyFingerprintCalculator()).nextObject())
+        assertTrue(parsed.publicKey.fingerprint.contentEquals(primary.fingerprint))
+        assertTrue(parsed.publicKey.getSignaturesOfType(PGPSignature.DIRECT_KEY).hasNext())
+        assertTrue(parsed.publicKey.getSignaturesForID(id).hasNext())
+        val packets = BCPGInputStream(source.inputStream()).use { input ->
+            generateSequence { input.readPacket() }.toList()
+        }
+        val trustedSignatures = packets.zipWithNext().mapNotNull { (packet, next) ->
+            if (packet is SignaturePacket && next is TrustPacket) packet.signatureType else null
+        }
+        assertEquals(listOf(PGPSignature.DIRECT_KEY, certification.signatureType), trustedSignatures)
+
+        val exported = exportPublicRing().readBytes()
+
+        val key = assertOnlyPublicRing(exported).publicKey
+        assertTrue(key.getSignaturesOfType(PGPSignature.DIRECT_KEY).asSequence().any {
+            PGPSignature.isSignatureEncodingEqual(direct, it)
+        })
+    }
+
+    private fun assertPublicExportPath(exported: File) {
+        val path = exported.canonicalFile.toPath()
+        assertTrue(path.startsWith(File(localDir, "crypt/public-keys").canonicalFile.toPath()))
+        assertEquals(publicRingFile.name, path.fileName.toString())
+        assertFalse(path.startsWith(File(localDir, "pgp").canonicalFile.toPath()))
+    }
+
+    @Test
+    fun exportPublicKey_twoCertificatesInOneFileGetIndependentExports() = runBlocking<Unit> {
+        val other = PgpKeys.createPgpKeyRingGenerator(
+            userId = "Bob <bob@example.com>",
+            algorithm = EDDSA,
+            length = 256,
+            expirationInSeconds = 0,
+            password = "bob-password",
+            s2kCount = 0x60,
+        ).generatePublicKeyRing()
+        publicRingFile.outputStream().use { out ->
+            ArmoredOutputStream(out).use { armor ->
+                publicRing.encode(armor)
+                other.encode(armor)
+            }
+        }
+
+        val first = exportPublicRing()
+        val second = File(assertIs<Outcome.Success<String>>(repository.exportPublicKey(other.publicKey.keyID)).value)
+
+        assertPublicExportPath(first)
+        assertPublicExportPath(second)
+        assertFalse(first.canonicalFile == second.canonicalFile, "second export reused the first path")
+        assertOnlyPublicRing(first.readBytes())
+        PGPUtil.getDecoderStream(second.inputStream()).use { input ->
+            val factory = PGPObjectFactory(input, BcKeyFingerprintCalculator())
+            val key = assertIs<PGPPublicKeyRing>(factory.nextObject()).publicKey
+            assertTrue(key.fingerprint.contentEquals(other.publicKey.fingerprint))
+            assertNull(factory.nextObject())
+        }
+    }
+
+    @Test
+    fun exportPublicKey_exportingTheSameCertificateTwiceGetsIndependentPaths() = runBlocking<Unit> {
+        val first = exportPublicRing()
+        val second = exportPublicRing()
+
+        assertPublicExportPath(first)
+        assertPublicExportPath(second)
+        assertFalse(first.canonicalFile == second.canonicalFile, "repeated export reused the first path")
+        assertOnlyPublicRing(first.readBytes())
+        assertOnlyPublicRing(second.readBytes())
+    }
+
+    @Test
+    fun exportPublicKey_replacingTheSourceDoesNotChangeTheExport() = runBlocking {
+        val exported = exportPublicRing()
+        val before = exported.readBytes()
+
+        publicRingFile.writeBytes(secretRingFile.readBytes())
+
+        assertTrue(exported.readBytes().contentEquals(before), "the shared bytes changed with the source")
+    }
+
+    @Test
+    fun exportPublicKey_writesAFreshBinaryFileForABinaryRing() = runBlocking {
+        publicRingFile.writeBytes(publicRing.encoded)
+
+        val exported = exportPublicRing()
+        val bytes = exported.readBytes()
+
+        assertTrue(bytes.first().toInt() and 0x80 != 0, "expected binary packet header")
+        assertOnlyPublicRing(bytes)
+        assertPublicExportPath(exported)
+    }
+
+    @Test
+    fun exportPublicKey_keepsAnArmoredRingArmored() = runBlocking<Unit> {
+        val bytes = exportPublicRing().readBytes()
+
+        assertTrue(bytes.decodeToString().startsWith("-----BEGIN PGP PUBLIC KEY BLOCK-----"))
+        assertOnlyPublicRing(bytes)
+    }
+
+    @Test
+    fun exportPublicKey_preservesUserIdsAndVerifiableSelfCertifications() = runBlocking {
+        val key = assertOnlyPublicRing(exportPublicRing().readBytes()).publicKey
+
+        val ids = key.userIDs.asSequence().toList()
+        assertTrue(ids.isNotEmpty())
+        assertTrue(ids == publicRing.publicKey.userIDs.asSequence().toList())
+        for (id in ids) {
+            assertTrue(key.getSignaturesForID(id).asSequence().any { signature ->
+                if (!signature.isCertification()) return@any false
+                signature.init(BcPGPContentVerifierBuilderProvider(), key)
+                signature.verifyCertification(id, key)
+            })
+        }
+    }
+
+    @Test
+    fun exportPublicKey_refusesAnUnsupportedAlgorithm() = runBlocking {
+        publicRingFile.writeBytes(binaryRingWithUnknownSubkey())
+
+        val outcome = repository.exportPublicKey(publicRing.publicKey.keyID)
+
+        val cause = assertIs<PgpFailure.UnsupportedKeyAlgorithm>(assertIs<Outcome.Error>(outcome).cause)
+        assertEquals(UNKNOWN_ALGORITHM_ID, cause.algorithmId)
+    }
+
+    @Test
+    fun exportPublicKey_refusesASecretOnlyKey() = runBlocking {
+        check(publicRingFile.delete())
+
+        val outcome = repository.exportPublicKey(publicRing.publicKey.keyID)
+
+        assertEquals(PgpFailure.SharePublicKeyFailure, assertIs<Outcome.Error>(outcome).cause)
     }
 
     @Test

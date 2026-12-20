@@ -17,12 +17,8 @@ interface PgpRepository {
     /** Remembers [keyId] for the current account on this device only. This preference is never synced. */
     suspend fun setPreferredSigningKeyId(keyId: Long)
 
-    /**
-     * Path of a file that actually contains the PUBLIC key ring for [keyId]. Unlike the path on
-     * the listed [PgpKeyPair.publicKey] — which can point at the secret-ring file when no public
-     * ring exists — this never resolves to a secret ring, so it is the only path safe to share.
-     */
-    suspend fun getPublicKeyPath(keyId: Long): Outcome<String>
+    /** Returns the path of a freshly written file holding only the public ring for [keyId]. */
+    suspend fun exportPublicKey(keyId: Long): Outcome<String>
 
     /**
      * Path of the standalone file holding [keyId]'s SECRET key ring, released only after

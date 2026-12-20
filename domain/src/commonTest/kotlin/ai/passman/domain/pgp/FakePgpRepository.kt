@@ -86,7 +86,7 @@ class FakePgpRepository(
     override suspend fun getKey(keyId: Long): PgpKeyPair? = unsupported("getKey")
     override suspend fun getPreferredSigningKeyId(): Long? = getPreferredSigningKey()
     override suspend fun setPreferredSigningKeyId(keyId: Long) = setPreferredSigningKey(keyId)
-    override suspend fun getPublicKeyPath(keyId: Long): Outcome<String> = unsupported("getPublicKeyPath")
+    override suspend fun exportPublicKey(keyId: Long): Outcome<String> = unsupported("exportPublicKey")
     override suspend fun getSecretKeyPath(keyId: Long, passphrase: String): Outcome<String> =
         unsupported("getSecretKeyPath")
     override suspend fun createPgpKey(

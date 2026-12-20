@@ -4,11 +4,11 @@ import ai.passman.domain.base.Usecase
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.repository.PgpRepository
 
-/** Resolves the only key-file path that is safe to share: see [PgpRepository.getPublicKeyPath]. */
+/** Exports a standalone public ring for sharing. The original file can contain other keys. */
 class GetPgpPublicKeyPath(
     private val pgpRepository: PgpRepository,
 ) : Usecase<Long, Outcome<String>> {
     override suspend fun invoke(param: Long): Outcome<String> {
-        return pgpRepository.getPublicKeyPath(keyId = param)
+        return pgpRepository.exportPublicKey(keyId = param)
     }
 }
