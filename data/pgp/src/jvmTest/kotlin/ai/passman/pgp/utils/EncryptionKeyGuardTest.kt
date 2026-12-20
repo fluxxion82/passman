@@ -64,7 +64,7 @@ class EncryptionKeyGuardTest {
             PgpKeys.readPublicKey(doctored.absolutePath)
         }
         assertTrue(
-            failure.message.orEmpty().contains("35"),
+            failure.message.orEmpty().contains(UNKNOWN_ALGORITHM_ID.toString()),
             "the refusal should name the algorithm so the user can act on it: ${failure.message}",
         )
     }
@@ -83,9 +83,9 @@ class EncryptionKeyGuardTest {
         PGPUtil.getDecoderStream(ByteArrayInputStream(ring().encoded)).use { it.readBytes() }
 }
 
-internal const val UNKNOWN_ALGORITHM_ID = 35
+internal const val UNKNOWN_ALGORITHM_ID = 100
 
-/** One public-subkey packet using algorithm 35 (ML-KEM in the RFC 9580 registry). */
+/** One public-subkey packet using a private experimental algorithm. */
 internal fun unknownAlgorithmSubkeyPacket(): ByteArray {
     val body = mutableListOf<Byte>()
     body += 4 // version

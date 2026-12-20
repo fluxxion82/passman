@@ -10,9 +10,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * The algorithm ids here are deliberately ones no OpenPGP implementation assigns today: 35 is
- * ML-KEM in the RFC 9580 registry, 30 is ML-DSA. They stand in for "a key from a newer build than
- * this one", which is the whole point of the guard.
+ * Passman retains an explicit allowlist even if a newer provider parses additional algorithms.
+ * Use a private algorithm ID to exercise the case where the provider silently drops a subkey.
  */
 class PgpKeyRingSupportTest {
 
@@ -42,17 +41,17 @@ class PgpKeyRingSupportTest {
     @Test
     fun `an unknown subkey is caught even though the ring parses without it`() {
         val ring = developerRingBytes()
-        val withSubkey = ring + keyPacket(tag = TAG_PUBLIC_SUBKEY, version = 4, algorithm = ML_KEM)
+        val withSubkey = ring + keyPacket(tag = TAG_PUBLIC_SUBKEY, version = 4, algorithm = PRIVATE_ALGORITHM)
 
         // Establish the premise first: BC reports this ring as fine, having dropped the subkey.
         val parsed = JcaPGPObjectFactory(ByteArrayInputStream(withSubkey)).nextObject()
         assertTrue(parsed is PGPPublicKeyRing, "expected BC to still parse a ring, got $parsed")
         assertTrue(
-            parsed.publicKeys.asSequence().none { it.algorithm == ML_KEM },
+            parsed.publicKeys.asSequence().none { it.algorithm == PRIVATE_ALGORITHM },
             "premise broken: BC now surfaces the unknown subkey, so this guard can be simplified",
         )
 
-        assertEquals(PgpKeyRingSupport.UnsupportedAlgorithm(ML_KEM), inspectKeyRingSupport(withSubkey))
+        assertEquals(PgpKeyRingSupport.UnsupportedAlgorithm(PRIVATE_ALGORITHM), inspectKeyRingSupport(withSubkey))
     }
 
     @Test
@@ -158,6 +157,7 @@ class PgpKeyRingSupportTest {
     }
 
     private companion object {
+        const val PRIVATE_ALGORITHM = 100
         const val RSA = 1
         const val ML_DSA = 30
         const val ML_KEM = 35

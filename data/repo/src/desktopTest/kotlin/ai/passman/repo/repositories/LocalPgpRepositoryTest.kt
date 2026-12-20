@@ -476,9 +476,8 @@ class LocalPgpRepositoryTest {
     }
 
     /**
-     * The test ring, in binary, with one extra public-subkey packet using an algorithm id nobody
-     * assigns today (35 is ML-KEM in the RFC 9580 registry). BouncyCastle drops that subkey
-     * silently and reports the ring as whole, which is exactly the case the guard exists for.
+     * The test ring, in binary, with one extra public-subkey packet using a private algorithm
+     * ID. BouncyCastle silently drops that subkey and reports the ring as whole.
      *
      * Binary rather than armored on purpose: bytes appended AFTER an armor block are invisible,
      * since the dearmorer stops at the tail line. A ring doctored that way would prove nothing.
@@ -1210,7 +1209,7 @@ class LocalPgpRepositoryTest {
         /** Enough that missing a short lock hold every time stops being plausible. */
         const val PROBE_ATTEMPTS = 8
 
-        const val UNKNOWN_ALGORITHM_ID = 35
+        const val UNKNOWN_ALGORITHM_ID = 100
         const val COMMENTED_USER_ID = "Test User <test@example.com> (work)"
     }
 

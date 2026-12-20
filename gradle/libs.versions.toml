@@ -60,12 +60,7 @@ koin = "4.2.2"
 ktor = "3.5.2"
 
 ## Crypto
-bouncy = "1.85"
-# bcprov-only patch release; fixes BigIntegers.intValueExact crash paths on old Android
-# (bc-java #2369). bcpg/bcpkix/bcutil have no 1.85.2 - mixed BC versions are upstream-normal.
-# strictly: otherwise a future `bouncy` bump would silently outrank this pin via bcpg's
-# transitive bcprov dependency. Drop bouncyProv entirely when bumping to >= 1.86.
-bouncyProv = { strictly = "1.85.2" }
+bouncy = "1.87"
 web3jCrypto = "4.11.3"
 # QR decode/encode for TOTP seed import. Plain JVM artifact, JVM/Android only.
 zxing = "3.5.4"
@@ -174,7 +169,7 @@ google-material = { module = "com.google.android.material:material", version.ref
 ## Crypto — BouncyCastle. JVM/Android only; never add to a common or iOS source set.
 bcpg = { module = "org.bouncycastle:bcpg-jdk18on", version.ref = "bouncy" }
 bcpkix = { module = "org.bouncycastle:bcpkix-jdk18on", version.ref = "bouncy" }
-bcprov = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bouncyProv" }
+bcprov = { module = "org.bouncycastle:bcprov-jdk18on", version.ref = "bouncy" }
 bcutil = { module = "org.bouncycastle:bcutil-jdk18on", version.ref = "bouncy" }
 # JVM/Android only; never add to a common or iOS source set.
 zxing-core = { module = "com.google.zxing:core", version.ref = "zxing" }

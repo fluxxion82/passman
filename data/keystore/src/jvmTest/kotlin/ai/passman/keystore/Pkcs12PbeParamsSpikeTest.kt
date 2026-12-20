@@ -1,12 +1,12 @@
 package ai.passman.keystore
 
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.FileInputStream
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.KeyStoreException
-import java.security.Security
 import java.security.cert.CertificateFactory
 import javax.crypto.Cipher
 import javax.crypto.spec.PBEParameterSpec
@@ -31,10 +31,9 @@ import org.bouncycastle.asn1.pkcs.Pfx
 import org.bouncycastle.asn1.pkcs.SafeBag
 import org.bouncycastle.asn1.x509.AlgorithmIdentifier
 import org.bouncycastle.jcajce.PKCS12StoreParameter
-import org.bouncycastle.jce.provider.BouncyCastleProvider
 
 /**
- * Empirical BC 1.85/JDK 17 result: no JCA-only route produces low-PBE, dual-provider PKCS#12.
+ * BC 1.87 with Passman registration on JDK 17: no JCA-only route produces low-PBE, dual-provider PKCS#12.
  * JDK's inherited `KeyStoreSpi.engineSetEntry` rejects every non-null
  * `PasswordProtection.protectionAlgorithm`; thus the requested
  * `PBEWithHmacSHA256AndAES_256` never reaches BC. BC does expose
@@ -48,8 +47,7 @@ import org.bouncycastle.jce.provider.BouncyCastleProvider
  * PKCS12StoreParameter.pbmac1WithPBKDF2Builder().setSalt(salt).setIterationCount(2048).build())
  * .build())`. It writes PBMAC1/PBKDF2 with 2,048 iterations, but still writes 600,000-iteration
  * key/cert PBES2 and JDK 17 SUN cannot load it. Therefore production must not change the current
- * writer to this route while SUN interoperability is required; there is no winning BC 1.85 JCA
- * surface for the requested low-PBE .pfx.
+ * writer to this route while SUN interoperability is required.
  */
 class Pkcs12PbeParamsSpikeTest {
     @Test
@@ -250,8 +248,7 @@ class Pkcs12PbeParamsSpikeTest {
         const val LOW_ITERATIONS = 2_048
 
         init {
-            Security.removeProvider(BouncyCastleProvider.PROVIDER_NAME)
-            Security.insertProviderAt(BouncyCastleProvider(), 1)
+            BouncyCastleRegistry.ensureRegistered()
         }
     }
 }
