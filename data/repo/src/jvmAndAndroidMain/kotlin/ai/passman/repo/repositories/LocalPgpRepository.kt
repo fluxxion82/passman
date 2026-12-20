@@ -43,18 +43,34 @@ import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.repository.UserPreferences
 import org.koin.core.qualifier.named
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
+import kotlin.io.path.ExperimentalPathApi
+import kotlin.io.path.deleteRecursively
 import kotlinx.coroutines.withContext
+import org.bouncycastle.bcpg.ArmoredOutputStream
+import org.bouncycastle.bcpg.BCPGInputStream
+import org.bouncycastle.bcpg.BCPGOutputStream
+import org.bouncycastle.bcpg.ContainedPacket
+import org.bouncycastle.bcpg.PacketFormat
+import org.bouncycastle.bcpg.PacketTags
 import org.bouncycastle.bcpg.SecretKeyPacket
 import org.bouncycastle.bcpg.sig.KeyFlags
 import org.bouncycastle.openpgp.*
 import org.bouncycastle.openpgp.operator.bc.BcPBESecretKeyDecryptorBuilder
 import org.bouncycastle.openpgp.operator.bc.BcPGPDigestCalculatorProvider
 import org.bouncycastle.openpgp.operator.jcajce.JcaKeyFingerprintCalculator
+import org.bouncycastle.util.io.Streams
+
+private const val MAX_PUBLIC_KEY_FILE_BYTES = 8 * 1024 * 1024
+private const val PUBLIC_EXPORT_LIFETIME_MS = 24L * 60 * 60 * 1000
 
 internal class LocalPgpRepository(
     private val platform: Platform,
@@ -65,8 +81,8 @@ internal class LocalPgpRepository(
     private val pgpPreferences: PgpPreferences,
     /**
      * Injectable only so a test can make a ring write fail part-way. Production always uses
-     * [DurableFiles]. `PgpClient` has its own; this one covers `createKey`, which writes through
-     * `PgpKeys` directly and is therefore out of that seam's reach.
+     * [DurableFiles]. `PgpClient` has its own. This one covers direct writes such as key
+     * generation and public-key export.
      */
     private val durable: DurableWriter = DurableFiles,
 ) : PgpRepository {
@@ -120,11 +136,8 @@ internal class LocalPgpRepository(
             } else {
                 val existing = publicKeys[key.fingerprint]
                 // A public entry whose file actually contained a PGPPublicKeyRing must never be
-                // displaced by the public half synthesized from a secret ring: the entry's path
-                // is what share flows hand out. Only when no public ring file exists does the
-                // synthesized entry (pointing at the secret file) remain the listed one. Within
-                // the same provenance the FIRST file in name order wins, matching how
-                // getPublicKeyPath picks a file, so details and share agree on the same file.
+                // displaced by the public half synthesized from a secret ring. Within the
+                // same provenance the first file in name order wins, even if too large to export.
                 if (existing == null || (entry.fromPublicRing && !existing.fromPublicRing)) {
                     publicKeys[key.fingerprint] = entry
                 }
@@ -148,40 +161,130 @@ internal class LocalPgpRepository(
     private fun List<RingEntry>.ambiguousId(keyId: Long): Boolean =
         asSequence().map { it.key }.filter { it.keyId == keyId }.map { it.fingerprint }.distinct().take(2).count() > 1
 
-    override suspend fun getPublicKeyPath(keyId: Long): Outcome<String> = withContext(coroutinesContextFacade.io) {
+    /** A candidate path can still contain an unlisted second armor block. Never share it directly. */
+    internal suspend fun getPublicKeyPath(keyId: Long): Outcome<String> =
+        withPublicKeyCandidate(keyId) { key, _ -> key.path }
+
+    override suspend fun exportPublicKey(keyId: Long): Outcome<String> = withPublicKeyCandidate(keyId) { key, bytes ->
+        val ring = PGPUtil.getDecoderStream(bytes.inputStream()).use { input ->
+            val factory = PGPObjectFactory(input, JcaKeyFingerprintCalculator())
+            generateSequence { factory.nextObject() }.filterIsInstance<PGPPublicKeyRing>().first {
+                it.publicKey.fingerprint.joinToString("") { byte -> String.format("%02X", byte) } == key.fingerprint
+            }
+        }
+        val packets = publicTransferPackets(ring)
+        val target = newPublicExport(key.fileName)
+        durable.write(target) { out ->
+            if (bytes.first() >= 0) {
+                ArmoredOutputStream(out).use { it.write(packets) }
+            } else {
+                out.write(packets)
+            }
+        }
+        target.absolutePath
+    }
+
+    private fun publicTransferPackets(ring: PGPPublicKeyRing): ByteArray {
+        // BC 1.87 keeps trust packets after primary-key signatures even with forTransfer=true.
+        // Filter the entire transfer stream before adding fresh armor.
+        val transfer = ring.getEncoded(true)
+        val result = ByteArrayOutputStream(transfer.size)
+        BCPGInputStream(transfer.inputStream()).use { input ->
+            BCPGOutputStream(result, PacketFormat.ROUNDTRIP).use { output ->
+                while (true) {
+                    val packet = input.readPacket() ?: break
+                    if (packet.packetTag == PacketTags.TRUST) continue
+                    check(packet is ContainedPacket)
+                    output.writePacket(packet)
+                }
+            }
+        }
+        return result.toByteArray()
+    }
+
+    private fun newPublicExport(fileName: String): File {
+        // Desktop's normal crypt output goes beside its source, which here would be synced.
+        val local = Paths.get(platform.getLocalPath()).toRealPath()
+        val crypt = local.resolve(Platform.CRYPT_OUTPUT_DIR)
+        val root = crypt.resolve("public-keys")
+        check(!Files.isSymbolicLink(crypt) && !Files.isSymbolicLink(root))
+        Files.createDirectories(root)
+        check(root.toRealPath() == root)
+        sweepPublicExports(root)
+
+        // A recipient or pending confirmation may still hold the previous path, even for
+        // another certificate from the same source file.
+        return Files.createTempDirectory(root, "export-").resolve(fileName).toFile()
+    }
+
+    @OptIn(ExperimentalPathApi::class)
+    private fun sweepPublicExports(root: Path) {
+        val cutoff = System.currentTimeMillis() - PUBLIC_EXPORT_LIFETIME_MS
+        catchingCancellable {
+            Files.newDirectoryStream(root).use { entries ->
+                for (entry in entries) {
+                    catchingCancellable {
+                        // Path deletion does not follow symbolic links within an expired directory.
+                        if (Files.isDirectory(entry, NOFOLLOW_LINKS) &&
+                            Files.getLastModifiedTime(entry, NOFOLLOW_LINKS).toMillis() < cutoff
+                        ) {
+                            entry.deleteRecursively()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun withPublicKeyCandidate(
+        keyId: Long,
+        useCandidate: (PgpKey, ByteArray) -> String,
+    ): Outcome<String> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
             val user = userPreferences.getUser() as AppUser.LoggedIn
-            // Share safety: only a file that parsed as a PGPPublicKeyRing and nothing else may
-            // leave the app. The listed pair's publicKey.path can legitimately point at a
-            // secret-ring file when no public ring exists (see getKeys), and an imported file
-            // can hold a public AND a secret ring concatenated (the GnuPG keyring layout) — the
-            // whole file is what gets shared, so any file that also produced a Secret entry is
-            // out. If no clean public ring file carries this key, fail rather than fall back.
-            val entries = readKeyEntries(user.userName)
+            var candidate: Pair<PgpKey, ByteArray>? = null
+            var oversizedMatch = false
+            // Keep the first eligible file's bytes. A sync can replace its path while we finish
+            // checking the rest of the listing for ID collisions.
+            val entries = readKeyEntries(user.userName) { file ->
+                file.inputStream().use { source ->
+                    // Files too large to export still participate in the ordinary streaming
+                    // listing. Ignoring them could hide an ID collision or change file order.
+                    val bytes = if (candidate == null && source.channel.size() <= MAX_PUBLIC_KEY_FILE_BYTES) {
+                        Streams.readAllLimited(source, MAX_PUBLIC_KEY_FILE_BYTES)
+                    } else null
+                    val listed = processKeyRing(file.absolutePath, file.name, bytes?.inputStream() ?: source)
+                    if (candidate == null && listed.none { it.key.type == PgpKeyType.Secret }) {
+                        listed.firstOrNull { it.fromPublicRing && it.key.keyId == keyId }?.let {
+                            if (bytes == null) {
+                                oversizedMatch = true
+                            } else {
+                                candidate = it.key to bytes
+                            }
+                        }
+                    }
+                    listed
+                }
+            }
             if (entries.ambiguousId(keyId)) {
                 return@withContext Outcome.Error("Multiple keys share this ID", PgpFailure.SharePublicKeyFailure)
             }
-            val secretPaths = entries.filter { it.key.type == PgpKeyType.Secret }.map { it.key.path }.toSet()
-            entries
-                .firstOrNull { it.fromPublicRing && it.key.keyId == keyId && it.key.path !in secretPaths }
-                ?.let { entry ->
-                    // A ring carrying an algorithm this build cannot read is not the ring it
-                    // appears to be: BouncyCastle drops an unknown v4 subkey along with every
-                    // subkey after it, so what we would hand out is a silently truncated key.
-                    when (val support = supportOf(entry.key.path)) {
-                        is PgpKeyRingSupport.UnsupportedAlgorithm -> Outcome.Error(
-                            "this key uses algorithm ${support.algorithmId}, which this version cannot read",
-                            PgpFailure.UnsupportedKeyAlgorithm(support.algorithmId),
-                        )
-
-                        else -> Outcome.Success(entry.key.path)
-                    }
-                }
-                ?: Outcome.Error("no public key ring file for key", PgpFailure.SharePublicKeyFailure)
-        }.onFailure {
-            KLogger.e(it) { "failed to resolve public key path" }
+            val (key, bytes) = candidate ?: return@withContext Outcome.Error(
+                if (oversizedMatch) "failed to export public key" else "no public key ring file for key",
+                PgpFailure.SharePublicKeyFailure,
+            )
+            // BC can silently drop an unknown subkey and every subkey after it.
+            when (val support = inspectKeyRingSupport(bytes)) {
+                is PgpKeyRingSupport.UnsupportedAlgorithm -> Outcome.Error(
+                    "this key uses algorithm ${support.algorithmId}, which this version cannot read",
+                    PgpFailure.UnsupportedKeyAlgorithm(support.algorithmId),
+                )
+                PgpKeyRingSupport.NotAKeyRing -> Outcome.Error("failed to export public key", PgpFailure.SharePublicKeyFailure)
+                PgpKeyRingSupport.Supported -> Outcome.Success(useCandidate(key, bytes))
+            }
         }.getOrElse {
-            Outcome.Error("failed to resolve public key path", PgpFailure.SharePublicKeyFailure)
+            KLogger.e(it) { "failed to export public key" }
+            Outcome.Error("failed to export public key", PgpFailure.SharePublicKeyFailure)
         }
     }
 
@@ -291,15 +394,15 @@ internal class LocalPgpRepository(
      * order-dependent flakes. A file that fails to parse is logged and skipped instead of
      * failing the whole listing.
      */
-    private fun readKeyEntries(userName: String): List<RingEntry> =
-        keyFiles(userName)
-            .flatMap { file ->
-                catchingCancellable { processKeyRing(file.absolutePath, file.name) }
-                    .getOrElse {
-                        KLogger.e(it) { "skipping unparseable pgp key file: ${file.name}" }
-                        emptyList()
-                    }
-            }
+    private fun readKeyEntries(
+        userName: String,
+        read: (File) -> List<RingEntry> = { processKeyRing(it.absolutePath, it.name) },
+    ): List<RingEntry> = keyFiles(userName).flatMap { file ->
+        catchingCancellable { read(file) }.getOrElse {
+            KLogger.e(it) { "skipping unparseable pgp key file: ${file.name}" }
+            emptyList()
+        }
+    }
 
     override suspend fun getKey(keyId: Long): PgpKeyPair? = withContext(coroutinesContextFacade.io) {
         getKeys().singleOrNull { key -> key.publicKey.keyId == keyId }
@@ -736,27 +839,9 @@ internal class LocalPgpRepository(
             val destinationPath = "$pgpDir${user.userName}${File.separator}${source.fileName}"
             val destination = Paths.get(destinationPath)
 
-            // Import used to be a bare file copy: anything the picker returned landed in the key
-            // directory and "succeeded", then vanished from the listing because it never parsed.
-            // Decide before writing, and say why when the answer is no.
-            when (val support = FileInputStream(source.toFile()).use { inspectKeyRingSupport(it) }) {
-                is PgpKeyRingSupport.NotAKeyRing ->
-                    return@catchingCancellable Outcome.Error(
-                        "that file is not an OpenPGP key ring",
-                        PgpFailure.ImportKeyFailure,
-                    )
+            // Refuse a bad source before spending space on a staged copy.
+            importRefusal(source.toFile())?.let { return@catchingCancellable it }
 
-                is PgpKeyRingSupport.UnsupportedAlgorithm ->
-                    return@catchingCancellable Outcome.Error(
-                        "this key uses algorithm ${support.algorithmId}, which this version cannot read",
-                        PgpFailure.UnsupportedKeyAlgorithm(support.algorithmId),
-                    )
-
-                is PgpKeyRingSupport.Supported -> Unit
-            }
-
-            // Only the write is locked. Everything above inspected the SOURCE file, which is
-            // outside the artifact directory, so there is no read here to keep atomic with it.
             inKeyDirectory(user.userName) {
                 // The per-user dir otherwise only exists once key generation has run; importing
                 // into a fresh account must not depend on that.
@@ -781,21 +866,62 @@ internal class LocalPgpRepository(
                 )
                 try {
                     Files.copy(source, staged.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    // The source could change during the copy. Check the bytes we would install
+                    // before displacing anything, so a refusal leaves the live ring in place.
+                    importRefusal(staged)?.let { return@inKeyDirectory it }
+                    if (hasContentAfterArmor(staged)) {
+                        return@inKeyDirectory Outcome.Error(
+                            "that file holds more after its first key block; import each block as its own file",
+                            PgpFailure.ImportKeyFailure,
+                        )
+                    }
                     DirectoryBundler.preserveBeforeOverwriting(
                         File("$pgpDir${user.userName}"),
                         source.fileName.toString(),
                     )
                     DurableFiles.replace(staged, destination.toFile())
+                    Outcome.Success(Unit)
                 } finally {
                     staged.delete()
                 }
             }
-
-            Outcome.Success(Unit)
         }.onFailure {
             KLogger.e(it) { "failed to copy import file" }
         }.getOrElse {
             Outcome.Error("failed to import file", PgpFailure.ImportKeyFailure)
+        }
+    }
+
+    private fun importRefusal(file: File): Outcome.Error? =
+        when (val support = file.inputStream().use { inspectKeyRingSupport(it) }) {
+            PgpKeyRingSupport.NotAKeyRing -> Outcome.Error(
+                "that file is not an OpenPGP key ring",
+                PgpFailure.ImportKeyFailure,
+            )
+            is PgpKeyRingSupport.UnsupportedAlgorithm -> Outcome.Error(
+                "this key uses algorithm ${support.algorithmId}, which this version cannot read",
+                PgpFailure.UnsupportedKeyAlgorithm(support.algorithmId),
+            )
+            PgpKeyRingSupport.Supported -> null
+        }
+
+    private fun hasContentAfterArmor(file: File): Boolean = file.inputStream().buffered().use { input ->
+        input.mark(1)
+        if (input.read() and 0x80 != 0) return false
+        input.reset()
+        input.bufferedReader().useLines { lines ->
+            // Mirror the decoder's boundaries so nothing the listing cannot see gets installed.
+            val block = lines.dropWhile { !it.startsWith('-') }.drop(1).iterator()
+            for (line in block) {
+                val footer = line.trimStart(' ', '\t', '\u000B', '\u000C')
+                if (!footer.startsWith('-')) continue
+                val prefix = "-----END PGP "
+                if (!footer.startsWith(prefix)) return true
+                val closing = footer.indexOf("-----", startIndex = prefix.length)
+                if (closing < 0 || footer.substring(prefix.length, closing).isBlank()) return true
+                return footer.substring(closing + 5).isNotBlank() || block.asSequence().any { it.isNotBlank() }
+            }
+            false
         }
     }
 
@@ -1023,9 +1149,13 @@ internal class LocalPgpRepository(
         catchingCancellable { FileInputStream(filePath).use { inspectKeyRingSupport(it) } }
             .getOrElse { PgpKeyRingSupport.NotAKeyRing }
 
-    private fun processKeyRing(filePath: String, fileName: String): List<RingEntry> {
+    private fun processKeyRing(
+        filePath: String,
+        fileName: String,
+        source: InputStream = FileInputStream(filePath),
+    ): List<RingEntry> {
         val result = mutableListOf<RingEntry>()
-        FileInputStream(filePath).use { fileStream ->
+        source.use { fileStream ->
             val keyInputStream = PGPUtil.getDecoderStream(fileStream)
             val pgpFactory = PGPObjectFactory(keyInputStream, JcaKeyFingerprintCalculator())
             while (true) {
