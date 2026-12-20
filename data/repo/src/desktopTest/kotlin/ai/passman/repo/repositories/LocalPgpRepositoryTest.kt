@@ -96,17 +96,17 @@ class LocalPgpRepositoryTest {
 
     private class FakePgpPreferences : PgpPreferences {
         val developerKeyImportedFor = mutableSetOf<String>()
-        private val preferredSigningKeys = mutableMapOf<String, Long>()
+        private val preferredSigningKeys = mutableMapOf<String, String>()
         var failPreferredSigningKeyRead = false
         override suspend fun getPgpKeyList(): List<PgpKey> = emptyList()
         override suspend fun addPgpKey(pgpKey: PgpKey) = Unit
         override suspend fun addPgpKeys(pgpKeys: List<PgpKey>) = Unit
-        override suspend fun getPreferredSigningKeyId(userName: String): Long? {
+        override suspend fun getPreferredSigningKeyFingerprint(userName: String): String? {
             if (failPreferredSigningKeyRead) error("Preference unavailable")
             return preferredSigningKeys[userName]
         }
-        override suspend fun setPreferredSigningKeyId(userName: String, keyId: Long) {
-            preferredSigningKeys[userName] = keyId
+        override suspend fun setPreferredSigningKeyFingerprint(userName: String, fingerprint: String) {
+            preferredSigningKeys[userName] = fingerprint
         }
         override suspend fun isDeveloperKeyImported(userName: String): Boolean =
             userName in developerKeyImportedFor
@@ -165,21 +165,34 @@ class LocalPgpRepositoryTest {
     }
 
     @Test
-    fun preferredSigningKeyRoundTripsForTheLoggedInAccount() = runBlocking {
-        val keyId = publicRing.publicKey.keyID
+    fun preferredSigningKeyFingerprintRoundTripsForTheLoggedInAccount() = runBlocking {
+        val fingerprint = publicRingFile.ref(publicRing.publicKey).primaryFingerprint
 
-        repository.setPreferredSigningKeyId(keyId)
+        repository.setPreferredSigningKeyFingerprint(fingerprint)
 
-        assertEquals(keyId, repository.getPreferredSigningKeyId())
+        assertTrue(repository.getPreferredSigningKeyFingerprint() == fingerprint)
         userPreferences.userName = "bob"
-        assertNull(repository.getPreferredSigningKeyId())
+        assertTrue(repository.getPreferredSigningKeyFingerprint() == null)
+        userPreferences.userName = "alice"
+        assertTrue(repository.getPreferredSigningKeyFingerprint() == fingerprint)
+    }
+
+    @Test
+    fun preferredSigningKeyRoundTripsForTheLoggedInAccount() = runBlocking {
+        val fingerprint = publicRingFile.ref(publicRing.publicKey).primaryFingerprint
+
+        repository.setPreferredSigningKeyFingerprint(fingerprint)
+
+        assertEquals(fingerprint, repository.getPreferredSigningKeyFingerprint())
+        userPreferences.userName = "bob"
+        assertNull(repository.getPreferredSigningKeyFingerprint())
     }
 
     @Test
     fun preferredSigningKeyReturnsNullWhenTheStoreThrowsOnRead() = runBlocking {
         pgpPreferences.failPreferredSigningKeyRead = true
 
-        assertNull(repository.getPreferredSigningKeyId())
+        assertNull(repository.getPreferredSigningKeyFingerprint())
     }
 
     // Neither half of the sender's ring belongs to Alice until the test imports it.

@@ -7,18 +7,20 @@ import kotlinx.coroutines.test.runTest
 class PreferredSigningKeyTest {
     @Test
     fun getPreferredSigningKeyReturnsTheRepositoryValue() = runTest {
-        val repository = FakePgpRepository(getPreferredSigningKey = { 42L })
+        val fingerprint = "A".repeat(24) + "000000000000002A"
+        val repository = FakePgpRepository(getPreferredSigningKey = { fingerprint })
 
-        assertEquals(42L, GetPreferredSigningKey(repository)(Unit))
+        assertEquals(fingerprint, GetPreferredSigningKey(repository)(Unit))
     }
 
     @Test
     fun rememberSigningKeyPassesTheIdToTheRepository() = runTest {
-        val savedIds = mutableListOf<Long>()
-        val repository = FakePgpRepository(setPreferredSigningKey = { savedIds += it })
+        val fingerprint = "B".repeat(24) + "FFFFFFFFFFFFFFD6"
+        val savedFingerprints = mutableListOf<String>()
+        val repository = FakePgpRepository(setPreferredSigningKey = { savedFingerprints += it })
 
-        RememberSigningKey(repository)(-42L)
+        RememberSigningKey(repository)(fingerprint)
 
-        assertEquals(listOf(-42L), savedIds)
+        assertEquals(listOf(fingerprint), savedFingerprints)
     }
 }

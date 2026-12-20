@@ -5,6 +5,6 @@ import ai.passman.domain.pgp.repository.PgpRepository
 
 class RememberSigningKey(
     private val pgpRepository: PgpRepository,
-) : Usecase<Long, Unit> {
-    override suspend fun invoke(param: Long) = pgpRepository.setPreferredSigningKeyId(param)
+) : Usecase<String, Unit> {
+    override suspend fun invoke(param: String) = pgpRepository.setPreferredSigningKeyFingerprint(param)
 }

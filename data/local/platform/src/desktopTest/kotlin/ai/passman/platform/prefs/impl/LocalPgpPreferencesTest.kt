@@ -79,14 +79,57 @@ class LocalPgpPreferencesTest {
     }
 
     @Test
-    fun `preferred signing key round trips positive and negative ids`() = runBlocking {
+    fun `preferred signing key fingerprints round trip per account`() = runBlocking {
+        val settings = MapSettings()
+        val writer = preferences(settings)
+        val alice = "ab".repeat(20)
+        val bob = "cd".repeat(32)
+
+        writer.setPreferredSigningKeyFingerprint("alice", alice)
+        writer.setPreferredSigningKeyFingerprint("bob", bob)
+
+        val reader = preferences(settings)
+        assertEquals(alice.uppercase(), reader.getPreferredSigningKeyFingerprint("alice"))
+        assertEquals(bob.uppercase(), reader.getPreferredSigningKeyFingerprint("bob"))
+        val shorter = "ef".repeat(16)
+        writer.setPreferredSigningKeyFingerprint("alice", shorter)
+        assertEquals(shorter.uppercase(), reader.getPreferredSigningKeyFingerprint("alice"))
+        assertEquals(bob.uppercase(), reader.getPreferredSigningKeyFingerprint("bob"))
+    }
+
+    @Test
+    fun `legacy decimal signing key ids read as absent fingerprints`() = runBlocking {
+        val settings = MapSettings()
+        for (id in listOf(42L, Long.MIN_VALUE)) {
+            settings.putString("preferred_signing_key_alice", id.toString())
+
+            assertNull(preferences(settings).getPreferredSigningKeyFingerprint("alice"))
+        }
+    }
+
+    @Test
+    fun `malformed signing key fingerprints read as absent`() = runBlocking {
+        val settings = MapSettings()
+        for (invalid in listOf("", "ab".repeat(19), "g".repeat(40), "a".repeat(65))) {
+            settings.putString("preferred_signing_key_alice", invalid)
+
+            assertNull(preferences(settings).getPreferredSigningKeyFingerprint("alice"))
+        }
+    }
+
+    @Test
+    fun `preferred signing key round trips fingerprints and ignores legacy ids`() = runBlocking {
         val settings = MapSettings()
         val writer = preferences(settings)
 
-        for (keyId in listOf(42L, Long.MIN_VALUE)) {
-            writer.setPreferredSigningKeyId("alice", keyId)
+        for (fingerprint in listOf("A".repeat(24) + "000000000000002A", "B".repeat(24) + "8000000000000000")) {
+            writer.setPreferredSigningKeyFingerprint("alice", fingerprint)
 
-            assertEquals(keyId, preferences(settings).getPreferredSigningKeyId("alice"))
+            assertEquals(fingerprint, preferences(settings).getPreferredSigningKeyFingerprint("alice"))
+        }
+        for (legacy in listOf("42", Long.MIN_VALUE.toString())) {
+            settings.putString("preferred_signing_key_alice", legacy)
+            assertNull(preferences(settings).getPreferredSigningKeyFingerprint("alice"))
         }
     }
 
@@ -94,10 +137,11 @@ class LocalPgpPreferencesTest {
     fun `preferred signing key is stored per account`() = runBlocking {
         val preferences = preferences(MapSettings())
 
-        preferences.setPreferredSigningKeyId("alice", 42L)
+        val fingerprint = "A".repeat(24) + "000000000000002A"
+        preferences.setPreferredSigningKeyFingerprint("alice", fingerprint)
 
-        assertEquals(42L, preferences.getPreferredSigningKeyId("alice"))
-        assertNull(preferences.getPreferredSigningKeyId("bob"))
+        assertEquals(fingerprint, preferences.getPreferredSigningKeyFingerprint("alice"))
+        assertNull(preferences.getPreferredSigningKeyFingerprint("bob"))
     }
 
     @Test
@@ -107,9 +151,10 @@ class LocalPgpPreferencesTest {
         }
         val preferences = preferences(settings)
 
-        assertNull(preferences.getPreferredSigningKeyId("alice"))
-        preferences.setPreferredSigningKeyId("alice", 42L)
-        assertEquals(42L, preferences.getPreferredSigningKeyId("alice"))
+        assertNull(preferences.getPreferredSigningKeyFingerprint("alice"))
+        val fingerprint = "A".repeat(24) + "000000000000002A"
+        preferences.setPreferredSigningKeyFingerprint("alice", fingerprint)
+        assertEquals(fingerprint, preferences.getPreferredSigningKeyFingerprint("alice"))
     }
 
     @Test
@@ -124,10 +169,11 @@ class LocalPgpPreferencesTest {
         }
         val preferences = preferences(settings)
 
-        assertNull(preferences.getPreferredSigningKeyId("alice"))
+        assertNull(preferences.getPreferredSigningKeyFingerprint("alice"))
         failRead = false
-        preferences.setPreferredSigningKeyId("alice", 42L)
-        assertEquals(42L, preferences.getPreferredSigningKeyId("alice"))
+        val fingerprint = "A".repeat(24) + "000000000000002A"
+        preferences.setPreferredSigningKeyFingerprint("alice", fingerprint)
+        assertEquals(fingerprint, preferences.getPreferredSigningKeyFingerprint("alice"))
     }
 
     @Test
@@ -137,11 +183,12 @@ class LocalPgpPreferencesTest {
         preferences.addPgpKey(entry)
         preferences.setDeveloperKeyImported("alice")
 
-        preferences.setPreferredSigningKeyId("alice", 42L)
+        val fingerprint = "A".repeat(24) + "000000000000002A"
+        preferences.setPreferredSigningKeyFingerprint("alice", fingerprint)
 
         assertEquals(listOf(entry), preferences.getPgpKeyList())
         assertTrue(preferences.isDeveloperKeyImported("alice"))
-        assertEquals(42L, preferences.getPreferredSigningKeyId("alice"))
+        assertEquals(fingerprint, preferences.getPreferredSigningKeyFingerprint("alice"))
     }
 
     private fun key(type: PgpKeyType) = PgpKey(
