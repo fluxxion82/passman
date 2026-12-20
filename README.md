@@ -44,7 +44,7 @@ Transfers are whole-artifact — the full password vault, or complete key bundle
 
 Device identity and recovery material is **never** synced, in either direction: `<user>.pfx` (and its `.bak` / `.lock` siblings), `keyring.pmk` / `keyring.pmk.next`, `hybrid.key`, `mldsa.key`, `portable-recovery.pmk` / `.previous`, and `<user>.recovery.p12` / `.crt`. Each device generates its own. The consequence is worth stating plainly: **a second device is not a backup.** It replicates your entries, but not the keys that unlock them on this device — back up the whole `keystore/<user>/` directory yourself.
 
-Because keys and keystores match by filename, give the files you create names you would not pick twice. Two devices that independently create a keystore called `work.pfx` are creating *different* files under one name, and the first sync between them overwrites one with the other — for a PGP secret ring that is key material gone. Nothing is created behind your back to trip over this: a new profile starts with no keys and no keystores, you make what you need on the Create screens, and a second device inherits them by syncing rather than by minting its own.
+Give each keyring and keystore a distinct filename. If two devices create different files called `work.pfx`, sync can replace the active copy on either device. Open **Settings → Replaced Versions** on the affected device to find the previous copy. You can restore it or enter your master password to export it. These preserved copies stay on that device and are excluded from sync.
 
 ### On the wire
 
@@ -60,7 +60,7 @@ Honest answers, because this is where sync tools usually hand-wave:
 - **Password entries merge by ID.** Every entry on either device survives, unless one of them deleted it.
 - **Same entry edited on both devices:** the whole entry with the newer modification time wins — there is no field-level merge. Timestamps are raw device clocks, so a device with a skewed clock consistently wins (or loses); on a tie the local copy stays.
 - **Renames are safe** for entries created by current builds. Very old builds derived an entry's ID from its name and username, so a rename of such an entry can show up as a duplicate after sync — delete the extra.
-- **PGP keys and keystores are file-level:** same filename means the received copy overwrites yours, with no timestamp comparison; files only one side has are kept. Deletions do not propagate for these — delete the file on both devices.
+- **PGP keys and keystores sync as whole files.** If the same filename has different contents, Passman saves the local version before installing the incoming one, regardless of timestamp. Restoring a saved version preserves the file it replaces. Files found on only one device are kept. To delete a file from both devices, delete it on each one.
 
 (The Merge / Overwrite / Skip dialog belongs to the one-way **Settings → Transfer** flow, not to sync — sync never prompts.)
 
