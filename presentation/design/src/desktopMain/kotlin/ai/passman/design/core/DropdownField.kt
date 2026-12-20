@@ -2,7 +2,7 @@ package ai.passman.design.core
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.wrapContentWidth
@@ -33,11 +33,17 @@ actual fun DropdownField(
     onItemSelected: (index: Int, item: String) -> Unit,
     selectedItemToString: (String) -> String,
 ) {
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by remember(enabled) { mutableStateOf(false) }
     val interactionSource: MutableInteractionSource = remember { MutableInteractionSource() }
 
-    if (interactionSource.collectIsPressedAsState().value) {
-        expanded = !expanded
+    // A quick tap can start and finish within one frame. Observe each completed
+    // press once, so scrolling past the field or recomposing it cannot open it.
+    LaunchedEffect(interactionSource, enabled) {
+        if (enabled) {
+            interactionSource.interactions.collect { interaction ->
+                if (interaction is PressInteraction.Release) expanded = !expanded
+            }
+        }
     }
 
     Box(
@@ -81,15 +87,15 @@ actual fun DropdownField(
             onDismissRequest = { expanded = false },
             // properties = PopupProperties(focusable = false),
         ) {
-            items.forEach {
+            items.forEachIndexed { index, item ->
                 DropdownMenuItem(
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
-                        onItemSelected(items.indexOf(it), it)
+                        onItemSelected(index, item)
                         expanded = false
                     },
                     text = {
-                        Text(it, modifier = Modifier.wrapContentWidth(), color = MaterialTheme.colorScheme.onSurface)
+                        Text(item, modifier = Modifier.wrapContentWidth(), color = MaterialTheme.colorScheme.onSurface)
                     },
                 )
             }

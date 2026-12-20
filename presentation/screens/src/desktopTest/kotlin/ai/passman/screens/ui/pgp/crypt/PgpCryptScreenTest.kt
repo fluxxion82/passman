@@ -14,11 +14,14 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.isToggleable
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
@@ -27,6 +30,19 @@ import kotlin.test.assertEquals
 
 @OptIn(ExperimentalTestApi::class)
 class PgpCryptScreenTest {
+    @Test
+    fun `a quick tap can select the second key even when labels match`() = runComposeUiTest {
+        var selected = -1
+        setContent {
+            TestForm(signerLabels = listOf("Alex", "Alex"), onSigningKeySelected = { selected = it })
+        }
+
+        onNodeWithText("Sign with").performTouchInput { click() }
+        onAllNodesWithText("Alex")[1].performClick()
+        runOnIdle { assertEquals(1, selected) }
+        onNodeWithText("Alex").assertDoesNotExist()
+    }
+
     @Test
     fun `revealing a password never reveals the next signer's password`() = runComposeUiTest {
         val selected = mutableStateOf(0)
@@ -99,6 +115,7 @@ class PgpCryptScreenTest {
         signerLabels: List<String> = listOf("Alex • A", "Alex • B"),
         availableActions: List<CryptAction> = CryptAction.entries.toList(),
         onActionSelected: (CryptAction) -> Unit = {},
+        onSigningKeySelected: (Int) -> Unit = {},
         action: CryptAction = CryptAction.ENCRYPT_AND_SIGN,
         output: String = "",
         notice: String? = null,
@@ -136,6 +153,7 @@ class PgpCryptScreenTest {
             onExecuteAction = onExecute,
             onCopyClicked = {},
             signingKeyLabels = signerLabels,
+            onSigningKeySelected = onSigningKeySelected,
             availableActions = availableActions,
             onActionSelected = onActionSelected,
             selectedSigningKeyIndex = selected,
