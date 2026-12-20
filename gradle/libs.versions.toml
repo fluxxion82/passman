@@ -13,10 +13,11 @@
 minSdk = "31"
 targetSdk = "36"
 compileSdk = "37"
+compileSdkMinor = "2" # Compose 1.13 requires at least Android 37.1.
 
 ## Toolchain
-agp = "9.3.1"
-kotlin = "2.4.20-RC2"
+agp = "9.5.3"
+kotlin = "2.5.0"
 
 ## Kotlinx
 coroutines = "1.11.0"
@@ -24,11 +25,9 @@ kotlinx-datetime = "0.8.0"
 kotlinx-serialization = "1.11.0"
 
 ## Compose
-compose-multiplatform = "1.12.0"
-# Compose Multiplatform ships three independent version tracks. material3 and
-# material-icons-extended are NOT on the core version; the plugin's own defaults pin them
-# here
-compose-material3 = "1.9.0"
+compose-multiplatform = "1.13.0"
+# Material 3 has its own release track, even when the version matches Compose.
+compose-material3 = "1.13.0"
 # Frozen upstream: JetBrains stopped updating material-icons-extended after 1.7.3 and
 # points at Material Symbols (vector resources) instead. Pinned explicitly so the
 # staleness is visible rather than hidden behind the compose.materialIconsExtended
@@ -135,8 +134,7 @@ navigation-material-compose = { module = "org.jetbrains.compose.material:materia
 ## Gradle plugin is deprecated as of 1.11.1 with "Specify dependency directly", and the
 ## androidx compose-bom is gone — CMP is now the single version source for Compose on all
 ## platforms, which also removes the checkComposeLibrariesCompatibility mismatch.
-## compose.desktop.* is not deprecated and stays as an accessor: it resolves an
-## OS-specific artifact at configuration time.
+## Desktop still uses the plugin currentOs accessor for platform-specific binaries.
 compose-animation = { module = "org.jetbrains.compose.animation:animation", version.ref = "compose-multiplatform" }
 compose-components-resources = { module = "org.jetbrains.compose.components:components-resources", version.ref = "compose-multiplatform" }
 compose-components-ui-tooling-preview = { module = "org.jetbrains.compose.components:components-ui-tooling-preview", version.ref = "compose-multiplatform" }

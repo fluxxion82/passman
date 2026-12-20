@@ -40,6 +40,9 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: Install Android SDK platform for Compose
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2"'
+
       # The tag has to exist on the remote and be the commit we built, and the release page must not
       # name a version the bundle does not report.
       - name: Tag is real and matches VERSION_NAME

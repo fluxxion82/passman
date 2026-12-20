@@ -35,6 +35,9 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      - name: Install Android SDK platform for Compose
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2"'
+
       - name: Tests
         run: ./gradlew projectTest --no-daemon
 
@@ -101,6 +104,8 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
+      - name: Install Android SDK platform for Compose
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2"'
       - name: Check GnuPG tools
         run: |
           gpg --version

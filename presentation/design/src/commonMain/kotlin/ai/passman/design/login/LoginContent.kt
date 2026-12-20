@@ -20,10 +20,11 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenu
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.ripple
@@ -134,7 +135,7 @@ fun LoginContent(
             TextField(
                 modifier = Modifier
                     .padding(0.dp, 50.dp, 0.dp, 0.dp)
-                    .menuAnchor(MenuAnchorType.PrimaryEditable)
+                    .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryEditable)
                     .focusRequester(usernameFocusRequester)
                     // Closes on blur, but does not open on focus. Focus is not a request to see
                     // other accounts — it is where typing goes, and on desktop it happens by
@@ -160,7 +161,7 @@ fun LoginContent(
                     if (filteredUsernames.isNotEmpty()) {
                         ExposedDropdownMenuDefaults.TrailingIcon(
                             expanded = usernameMenuExpanded,
-                            modifier = Modifier.menuAnchor(MenuAnchorType.SecondaryEditable),
+                            modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.SecondaryEditable),
                         )
                     }
                 },
