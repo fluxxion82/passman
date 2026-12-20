@@ -1,5 +1,6 @@
 package ai.passman.pgp.utils
 
+import ai.passman.pgp.singleKeyRef
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.keys.model.RSA
@@ -21,6 +22,7 @@ import org.bouncycastle.bcpg.SymmetricKeyAlgorithmTags
 import org.bouncycastle.bcpg.sig.KeyFlags
 import org.bouncycastle.openpgp.PGPException
 import org.bouncycastle.openpgp.PGPPublicKey
+import org.bouncycastle.openpgp.PGPPublicKeyRing
 import org.bouncycastle.openpgp.PGPSecretKey
 import org.bouncycastle.openpgp.PGPSecretKeyRing
 import org.bouncycastle.openpgp.PGPSignature
@@ -68,6 +70,41 @@ class SigningKeySelectionTest {
         val firstCapable = secretRing.secretKeys.asSequence().first { it.isSigningKey }
 
         assertEquals(firstCapable.keyID, PgpKeys.readSecretKey(ring.secretPath).keyID)
+    }
+
+    @Test
+    fun `a signing only RSA primary cannot be selected to encrypt`() {
+        val ring = fixtures.rsaRingWithUsage(PASSWORD, KeyFlags.SIGN_DATA, ENCRYPTION_FLAGS).generatePublicKeyRing()
+        val file = File(directory, "only-sign.pgp").apply { writeBytes(PGPPublicKeyRing(listOf(ring.publicKey)).encoded) }
+        assertIs<Outcome.Error>(fixtures.client.encryptPgpMessage("message", file.path.singleKeyRef()))
+    }
+
+    @Test
+    fun `newer verified usage flags on another public copy take precedence`() {
+        val signer = fixtures.historicalSigner(rsa = true)
+        val primary = signer.certificate.publicKey
+        val update = PGPSignatureGenerator(fixtures.signerBuilder(primary), primary).apply {
+            init(PGPSignature.DIRECT_KEY, PgpKeys.getPrivateKey(signer.signingKey, signer.password))
+            setHashedSubpackets(PGPSignatureSubpacketGenerator().apply {
+                setSignatureCreationTime(false, java.util.Date(primary.creationTime.time + 1000))
+                setKeyFlags(true, KeyFlags.SIGN_DATA)
+            }.generate())
+        }.generateCertification(primary)
+        val signingCopy = PGPPublicKeyRing(listOf(PGPPublicKey.addCertification(primary, update)))
+        assertIs<Outcome.Success<String>>(
+            fixtures.client.clearSign("text", signer.secretPath.singleKeyRef(), signer.password, listOf(signingCopy)),
+        )
+        val later = PGPSignatureGenerator(fixtures.signerBuilder(primary), primary).apply {
+            init(PGPSignature.DIRECT_KEY, PgpKeys.getPrivateKey(signer.signingKey, signer.password))
+            setHashedSubpackets(PGPSignatureSubpacketGenerator().apply {
+                setSignatureCreationTime(false, java.util.Date(update.creationTime.time + 1000))
+                setKeyFlags(true, KeyFlags.CERTIFY_OTHER)
+            }.generate())
+        }.generateCertification(primary)
+        val certifyCopy = PGPPublicKeyRing(listOf(PGPPublicKey.addCertification(primary, later)))
+        assertIs<Outcome.Error>(
+            fixtures.client.clearSign("text", signer.secretPath.singleKeyRef(), signer.password, listOf(signingCopy, certifyCopy)),
+        )
     }
 
     @Test
@@ -273,11 +310,11 @@ class SigningKeySelectionTest {
         val encryptedFile = File(directory, "encrypted.asc").absolutePath
         val client = fixtures.client
         val outcomes = mapOf(
-            "clearSign" to client.clearSign(text, secretPath, password),
-            "clearSignFile" to client.clearSignFile(input, signedFile, secretPath, password),
-            "sign" to client.sign(text, secretPath, password, armor = true, digestName = "SHA256"),
-            "signAndEncrypt" to client.signAndEncrypt(text, publicPath, secretPath, password),
-            "signAndEncryptFile" to client.signAndEncryptFile(input, encryptedFile, publicPath, secretPath, password),
+            "clearSign" to client.clearSign(text, secretPath.singleKeyRef(), password),
+            "clearSignFile" to client.clearSignFile(input, signedFile, secretPath.singleKeyRef(), password),
+            "sign" to client.sign(text, secretPath.singleKeyRef(), password, armor = true, digestName = "SHA256"),
+            "signAndEncrypt" to client.signAndEncrypt(text, publicPath.singleKeyRef(), secretPath.singleKeyRef(), password),
+            "signAndEncryptFile" to client.signAndEncryptFile(input, encryptedFile, publicPath.singleKeyRef(), secretPath.singleKeyRef(), password),
         )
 
         assertCannotSign(secretPath)

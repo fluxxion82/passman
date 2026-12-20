@@ -1,5 +1,6 @@
 package ai.passman.pgp.service
 
+import ai.passman.pgp.singleKeyRef
 import ai.passman.pgp.BaseTest
 import ai.passman.pgp.MessageNotSignedException
 import ai.passman.pgp.NotEncryptedToKeyException
@@ -89,7 +90,7 @@ class PgpClientTest : BaseTest() {
         val keys = generateKeyRingFiles("Encrypt Test <encrypt@example.com>", "encrypt-password")
         val publicKey = keys.publicPath
 
-        when (val outcomeSign = pgpService.encryptPgpMessage(original, publicKey)) {
+        when (val outcomeSign = pgpService.encryptPgpMessage(original, publicKey.singleKeyRef())) {
             is Outcome.Success -> {
                 val signed = outcomeSign.value
                 println("encrypt:")
@@ -97,7 +98,7 @@ class PgpClientTest : BaseTest() {
 
                 val privateKey = keys.secretPath
 
-                val verified = pgpService.decryptPgpMessage(signed, privateKey, "encrypt-password")
+                val verified = pgpService.decryptPgpMessage(signed, privateKey.singleKeyRef(), "encrypt-password")
                 assertTrue(verified is Outcome.Success)
                 assertEquals(original, verified.value.output)
             }
@@ -117,10 +118,10 @@ class PgpClientTest : BaseTest() {
         val keys = generateKeyRingFiles("Multiline Test <multi@example.com>", "multi-password")
 
         for (original in listOf("a\nb", "a\nb\nc", "first\n\nthird", "single", "")) {
-            val encrypted = pgpService.encryptPgpMessage(original, keys.publicPath)
+            val encrypted = pgpService.encryptPgpMessage(original, keys.publicPath.singleKeyRef())
             assertTrue(encrypted is Outcome.Success, "encrypt failed for ${original.replace("\n", "\\n")}")
 
-            val decrypted = pgpService.decryptPgpMessage(encrypted.value, keys.secretPath, "multi-password")
+            val decrypted = pgpService.decryptPgpMessage(encrypted.value, keys.secretPath.singleKeyRef(), "multi-password")
 
             assertTrue(decrypted is Outcome.Success, "decrypt failed for ${original.replace("\n", "\\n")}")
             assertEquals(
@@ -145,7 +146,7 @@ class PgpClientTest : BaseTest() {
         val signed = File(directory, "message.txt.asc")
 
         assertTrue(
-            pgpService.clearSignFile(plain.absolutePath, signed.absolutePath, keys.secretPath, "untouched-password")
+            pgpService.clearSignFile(plain.absolutePath, signed.absolutePath, keys.secretPath.singleKeyRef(), "untouched-password")
                 is Outcome.Success,
         )
         assertContentEquals(plainBefore, plain.readBytes(), "signing must not rewrite the document it signed")
@@ -163,8 +164,8 @@ class PgpClientTest : BaseTest() {
             pgpService.signAndEncryptFile(
                 plain.absolutePath,
                 encrypted.absolutePath,
-                keys.publicPath,
-                keys.secretPath,
+                keys.publicPath.singleKeyRef(),
+                keys.secretPath.singleKeyRef(),
                 "untouched-password",
             ) is Outcome.Success,
         )
@@ -178,7 +179,7 @@ class PgpClientTest : BaseTest() {
         val keys = generateKeyRingFiles("Clear Sign Test <clearsign@example.com>", "clearsign-password")
         val filepath = keys.secretPath
 
-        when (val outcomeSign = pgpService.clearSign(original, filepath, "clearsign-password")) {
+        when (val outcomeSign = pgpService.clearSign(original, filepath.singleKeyRef(), "clearsign-password")) {
             is Outcome.Success -> {
                 val signed = outcomeSign.value
                 println("signed:")
@@ -205,13 +206,13 @@ class PgpClientTest : BaseTest() {
         val publicFile = File("src/jvmTest/resources/public.asc")
         val publicFilePath = publicFile.absolutePath
 
-        when (val outcomeSign = pgpService.signAndEncrypt(original, publicFilePath, privateFilepath, "password")) {
+        when (val outcomeSign = pgpService.signAndEncrypt(original, publicFilePath.singleKeyRef(), privateFilepath.singleKeyRef(), "password")) {
             is Outcome.Success -> {
                 val signed = outcomeSign.value
                 println("signed:")
                 println(signed)
 
-                val verified = pgpService.verifyAndDecrypt(signed, privateFilepath, "password", listOf(publicFilePath))
+                val verified = pgpService.verifyAndDecrypt(signed, privateFilepath.singleKeyRef(), "password", listOf(publicFilePath))
                 assertTrue(verified is Outcome.Success)
                 assertEquals(original, verified.value.output)
             }
@@ -227,7 +228,7 @@ class PgpClientTest : BaseTest() {
         val privateFile = File("src/jvmTest/resources/private.asc")
         val privateFilepath = privateFile.absolutePath
 
-        when (val outcomeSign = pgpService.sign(original, privateFilepath, "password", true, "SHA256")) {
+        when (val outcomeSign = pgpService.sign(original, privateFilepath.singleKeyRef(), "password", true, "SHA256")) {
             is Outcome.Success -> {
                 val signed = outcomeSign.value
                 println("signed:")
@@ -254,8 +255,8 @@ class PgpClientTest : BaseTest() {
         val encrypted = File(directory, "notes.pgp")
         val decrypted = File(directory, "notes_out.txt")
 
-        assertTrue(pgpService.encryptPgpFile(source.absolutePath, encrypted.absolutePath, keys.publicPath) is Outcome.Success)
-        val outcome = pgpService.decryptPgpFile(encrypted.absolutePath, decrypted.absolutePath, keys.secretPath, "file-password")
+        assertTrue(pgpService.encryptPgpFile(source.absolutePath, encrypted.absolutePath, keys.publicPath.singleKeyRef()) is Outcome.Success)
+        val outcome = pgpService.decryptPgpFile(encrypted.absolutePath, decrypted.absolutePath, keys.secretPath.singleKeyRef(), "file-password")
 
         assertTrue(outcome is Outcome.Success, "decrypt failed: $outcome")
         assertEquals(decrypted.absolutePath, outcome.value.output)
@@ -274,10 +275,10 @@ class PgpClientTest : BaseTest() {
         val encrypted = File(directory, "secret.pgp")
         val decrypted = File(directory, "secret_out.txt")
 
-        assertTrue(pgpService.encryptPgpFile(source.absolutePath, encrypted.absolutePath, keys.publicPath) is Outcome.Success)
+        assertTrue(pgpService.encryptPgpFile(source.absolutePath, encrypted.absolutePath, keys.publicPath.singleKeyRef()) is Outcome.Success)
         encrypted.writeText(tamperWithArmoredBody(encrypted.readText()))
 
-        val outcome = pgpService.decryptPgpFile(encrypted.absolutePath, decrypted.absolutePath, keys.secretPath, "tamper-password")
+        val outcome = pgpService.decryptPgpFile(encrypted.absolutePath, decrypted.absolutePath, keys.secretPath.singleKeyRef(), "tamper-password")
 
         assertTrue(outcome is Outcome.Error, "a tampered message must not decrypt: $outcome")
         assertTrue(!decrypted.exists(), "unauthenticated plaintext was published to the output path")
@@ -303,9 +304,9 @@ class PgpClientTest : BaseTest() {
     @Test
     fun `decrypting with the wrong passphrase reports WrongPassword`() = runTest {
         val keys = generateKeyRingFiles("Unlock Test <unlock@example.com>", "right-password")
-        val encrypted = assertIs<Outcome.Success<String>>(pgpService.encryptPgpMessage("secret", keys.publicPath))
+        val encrypted = assertIs<Outcome.Success<String>>(pgpService.encryptPgpMessage("secret", keys.publicPath.singleKeyRef()))
 
-        val outcome = pgpService.decryptPgpMessage(encrypted.value, keys.secretPath, "wrong-password")
+        val outcome = pgpService.decryptPgpMessage(encrypted.value, keys.secretPath.singleKeyRef(), "wrong-password")
 
         assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(outcome).cause)
     }
@@ -314,7 +315,7 @@ class PgpClientTest : BaseTest() {
     fun `clear signing with the wrong passphrase reports WrongPassword`() = runTest {
         val keys = generateKeyRingFiles("Sign Test <sign@example.com>", "right-password")
 
-        val outcome = pgpService.clearSign("a document", keys.secretPath, "wrong-password")
+        val outcome = pgpService.clearSign("a document", keys.secretPath.singleKeyRef(), "wrong-password")
 
         assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(outcome).cause)
     }
@@ -323,7 +324,7 @@ class PgpClientTest : BaseTest() {
     fun `signing and encrypting with the wrong passphrase reports WrongPassword`() = runTest {
         val keys = generateKeyRingFiles("SignEnc Test <se@example.com>", "right-password")
 
-        val outcome = pgpService.signAndEncrypt("a document", keys.publicPath, keys.secretPath, "nope")
+        val outcome = pgpService.signAndEncrypt("a document", keys.publicPath.singleKeyRef(), keys.secretPath.singleKeyRef(), "nope")
 
         assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(outcome).cause)
     }
@@ -333,12 +334,12 @@ class PgpClientTest : BaseTest() {
     fun `a tampered message is not reported as a wrong passphrase`() = runTest {
         val keys = generateKeyRingFiles("Tamper Test <tamper@example.com>", "right-password")
         val encrypted = assertIs<Outcome.Success<String>>(
-            pgpService.encryptPgpMessage("a message worth protecting", keys.publicPath)
+            pgpService.encryptPgpMessage("a message worth protecting", keys.publicPath.singleKeyRef())
         ).value
         val body = encrypted.lines().first { it.length > 40 && !it.startsWith("-----") }
         val tampered = encrypted.replace(body, body.take(20) + "AAAA" + body.drop(24))
 
-        val outcome = pgpService.decryptPgpMessage(tampered, keys.secretPath, "right-password")
+        val outcome = pgpService.decryptPgpMessage(tampered, keys.secretPath.singleKeyRef(), "right-password")
 
         val cause = assertIs<Outcome.Error>(outcome).cause
         assertNotEquals(PgpFailure.WrongPassword, cause)

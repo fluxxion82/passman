@@ -1,5 +1,6 @@
 package ai.passman.pgp.service
 
+import ai.passman.pgp.singleKeyRef
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.keys.model.EDDSA
@@ -125,6 +126,7 @@ internal class PgpMessageFixtures(private val directory: File) {
         primaryFlags: Int?,
         subkeyFlags: Int,
         unhashedPrimaryFlags: Int? = null,
+        backSignature: Boolean = true,
     ): PGPKeyRingGenerator {
         val primary = PgpKeys.createKeyPair(2048, RSA)
         val subkey = PgpKeys.createKeyPair(2048, RSA)
@@ -134,7 +136,7 @@ internal class PgpMessageFixtures(private val directory: File) {
             primaryFlags?.let(::keyFlags), unhashedPrimaryFlags?.let(::keyFlags),
             signerBuilder(primary.publicKey), PgpKeys.createSecretKeyEncryptor(password.toCharArray(), 0x60),
         )
-        if (subkeyFlags and KeyFlags.SIGN_DATA != 0) {
+        if (backSignature && subkeyFlags and KeyFlags.SIGN_DATA != 0) {
             generator.addSubKey(subkey, keyFlags(subkeyFlags), null, signerBuilder(subkey.publicKey))
         } else {
             generator.addSubKey(subkey, keyFlags(subkeyFlags), null)
@@ -152,11 +154,13 @@ internal class PgpMessageFixtures(private val directory: File) {
 
     // Both the key and its self-certification predate the test signatures. This keeps expiration
     // independent of a sleep, a future document timestamp or the pre-creation rejection.
-    fun historicalSigner(lifetimeSeconds: Long = 0): Ring {
+    fun historicalSigner(lifetimeSeconds: Long = 0, rsa: Boolean = false): Ring {
         val created = Date(System.currentTimeMillis() - 7 * 86_400_000L)
         val key = JcaPGPKeyPair(
-            PublicKeyPacket.VERSION_4, PublicKeyAlgorithmTags.EDDSA_LEGACY,
-            KeyPairGenerator.getInstance("Ed25519", PgpHelper.BOUNCY_PROVIDER).generateKeyPair(), created,
+            PublicKeyPacket.VERSION_4,
+            if (rsa) PublicKeyAlgorithmTags.RSA_GENERAL else PublicKeyAlgorithmTags.EDDSA_LEGACY,
+            KeyPairGenerator.getInstance(if (rsa) "RSA" else "Ed25519", PgpHelper.BOUNCY_PROVIDER)
+                .apply { if (rsa) initialize(2048) }.generateKeyPair(), created,
         )
         val packets = PGPSignatureSubpacketGenerator().apply {
             setSignatureCreationTime(false, created)
@@ -235,11 +239,11 @@ internal class PgpMessageFixtures(private val directory: File) {
 
     fun signed(text: String): String =
         assertIs<Outcome.Success<String>>(
-            client.signAndEncrypt(text, recipient.publicPath, sender.secretPath, sender.password),
+            client.signAndEncrypt(text, recipient.publicPath.singleKeyRef(), sender.secretPath.singleKeyRef(), sender.password),
         ).value
 
     fun unsigned(text: String): String =
-        assertIs<Outcome.Success<String>>(client.encryptPgpMessage(text, recipient.publicPath)).value
+        assertIs<Outcome.Success<String>>(client.encryptPgpMessage(text, recipient.publicPath.singleKeyRef())).value
 
     enum class Layout { ONE_PASS, BZIP2, LEADING_SIGNATURE, COMPRESSED_LITERAL, NULL_SESSION_AEAD }
 

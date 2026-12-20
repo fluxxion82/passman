@@ -406,7 +406,7 @@ object PgpHelper {
 
         // Keep the copies for revocations and expiry, but verify the document just once per key pair.
         val groups = candidates.groupBy { it.ring.publicKey.fingerprint.toHex() to it.key.fingerprint.toHex() }
-        val eligible = groups.values.mapNotNull { copies -> eligibleSigner(copies) }
+        val eligible = groups.values.mapNotNull { copies -> eligibleKey(copies, signing = true) }
         if (eligible.isEmpty()) throw SignerKeyInvalidException(Reason.INVALID_BINDING)
 
         val bytes = buffer.toByteArray()
@@ -464,7 +464,7 @@ object PgpHelper {
         return signature
     }
 
-    private class EligibleSigner(
+    private class EligibleKey(
         val primaries: List<PGPPublicKey>,
         val keys: List<PGPPublicKey>,
         val bindings: List<PGPSignature>,
@@ -473,13 +473,13 @@ object PgpHelper {
         val key = keys.first()
     }
 
-    private fun eligibleSigner(copies: List<SignerCandidate>): EligibleSigner? {
+    private fun eligibleKey(copies: List<SignerCandidate>, signing: Boolean): EligibleKey? {
         val primaries = copies.asSequence().flatMap { it.primaryCopies.asSequence() }.distinct().toList()
         val primary = primaries.first()
         val keys = copies.map { it.key }
         val key = keys.first()
         if (key.isMasterKey) {
-            return if (key.hasFingerprint(primary.fingerprint)) EligibleSigner(primaries, keys, emptyList()) else null
+            return if (key.hasFingerprint(primary.fingerprint)) EligibleKey(primaries, keys, emptyList()) else null
         }
 
         // A newer binding can change expiry, and an older copy can be missing the back signature.
@@ -487,6 +487,7 @@ object PgpHelper {
             .flatMap { it.getSignaturesOfType(PGPSignature.SUBKEY_BINDING).asSequence() }
             .filter { binding -> verifyWith(primary, binding) { verifyCertification(primary, key) } }
             .toList()
+        if (!signing) return if (bindings.isEmpty()) null else EligibleKey(primaries, keys, bindings)
         val bound = bindings.any { binding ->
             sequenceOf(binding.hashedSubPackets, binding.unhashedSubPackets).filterNotNull().any area@{ area ->
                 val embedded = try {
@@ -501,10 +502,33 @@ object PgpHelper {
                 }
             }
         }
-        return if (bound) EligibleSigner(primaries, keys, bindings) else null
+        return if (bound) EligibleKey(primaries, keys, bindings) else null
     }
 
-    private fun EligibleSigner.checkValidity(signature: PGPSignature) {
+    /** The selected file supplies the key. Other copies can contribute revocations and updated lifetimes. */
+    internal fun usableNow(
+        ring: PGPPublicKeyRing,
+        key: PGPPublicKey,
+        account: List<PGPPublicKeyRing>,
+        signing: Boolean,
+        now: Long,
+    ): Boolean {
+        val copies = listOf(ring) + account.filter { it.publicKey.hasFingerprint(ring.publicKey.fingerprint) }
+        val primaries = copies.map { it.publicKey }
+        val candidates = copies.mapNotNull { copy ->
+            copy.publicKeys.asSequence().firstOrNull { it.hasFingerprint(key.fingerprint) }
+                ?.let { SignerCandidate(copy, it, primaries) }
+        }
+        val selected = eligibleKey(candidates, signing) ?: return false
+        return try {
+            selected.checkKeyValidity(now)
+            true
+        } catch (_: SignerKeyInvalidException) {
+            false
+        }
+    }
+
+    private fun EligibleKey.checkKeyValidity(at: Long) {
         for (copy in primaries) {
             for (revocation in copy.getSignaturesOfType(PGPSignature.KEY_REVOCATION)) {
                 if (verifyWith(primary, revocation) { verifyCertification(primary) }) {
@@ -522,12 +546,18 @@ object PgpHelper {
             }
         }
 
-        val signedAt = signature.creationTime.time
-        if (signedAt < key.creationTime.time) throw SignerKeyInvalidException(Reason.BEFORE_KEY_CREATION)
+        if (at < primary.creationTime.time || at < key.creationTime.time) {
+            throw SignerKeyInvalidException(Reason.BEFORE_KEY_CREATION)
+        }
         val certifications = primaries.asSequence().flatMap { it.selfCertifications() }
-        if (primary.expiredAt(signedAt, certifications) || key.expiredAt(signedAt, bindings.asSequence())) {
+        if (primary.expiredAt(at, certifications) || key.expiredAt(at, bindings.asSequence())) {
             throw SignerKeyInvalidException(Reason.KEY_EXPIRED)
         }
+    }
+
+    private fun EligibleKey.checkValidity(signature: PGPSignature) {
+        val signedAt = signature.creationTime.time
+        checkKeyValidity(signedAt)
         val lifetime = signature.hashedSubPackets?.signatureExpirationTime ?: 0L
         if (lifetime > 0 && System.currentTimeMillis() >= signedAt + lifetime * 1000L) {
             throw SignerKeyInvalidException(Reason.SIGNATURE_EXPIRED)
@@ -556,7 +586,7 @@ object PgpHelper {
         // A newer verified certification can also remove a previous expiry.
         val newest = verified.maxByOrNull { it.creationTime.time }
         val lifetime = newest?.hashedSubPackets?.keyExpirationTime ?: 0L
-        return lifetime > 0 && time > creationTime.time + lifetime * 1000L
+        return lifetime > 0 && time >= creationTime.time + lifetime * 1000L
     }
 
     internal inline fun verifyWith(key: PGPPublicKey, signature: PGPSignature, check: PGPSignature.() -> Boolean): Boolean =

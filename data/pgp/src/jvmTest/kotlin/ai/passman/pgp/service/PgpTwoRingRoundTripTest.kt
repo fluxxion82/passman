@@ -1,5 +1,6 @@
 package ai.passman.pgp.service
 
+import ai.passman.pgp.singleKeyRef
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpDecryption
@@ -36,10 +37,10 @@ class PgpTwoRingRoundTripTest {
         val sender = fixtures.rsaRing("Sender")
         for (text in listOf(TEXT, "$TEXT\n", "", "ü\r\n二\nend")) {
             val message = assertIs<Outcome.Success<String>>(
-                fixtures.client.signAndEncrypt(text, recipient.publicPath, sender.secretPath, sender.password),
+                fixtures.client.signAndEncrypt(text, recipient.publicPath.singleKeyRef(), sender.secretPath.singleKeyRef(), sender.password),
             ).value
             val decrypted = assertIs<Outcome.Success<PgpDecryption>>(
-                fixtures.client.verifyAndDecrypt(message, recipient.secretPath, recipient.password, listOf(sender.publicPath)),
+                fixtures.client.verifyAndDecrypt(message, recipient.secretPath.singleKeyRef(), recipient.password, listOf(sender.publicPath)),
             ).value
 
             assertEquals(text, decrypted.output)
@@ -54,7 +55,7 @@ class PgpTwoRingRoundTripTest {
         val message = signedText(recipient, sender)
 
         val outcome =
-            fixtures.client.verifyAndDecrypt(message, sender.secretPath, sender.password, listOf(sender.publicPath))
+            fixtures.client.verifyAndDecrypt(message, sender.secretPath.singleKeyRef(), sender.password, listOf(sender.publicPath))
 
         assertEquals(PgpFailure.NotEncryptedToKey, assertIs<Outcome.Error>(outcome).cause)
     }
@@ -77,12 +78,12 @@ class PgpTwoRingRoundTripTest {
             input.writeBytes(bytes)
             val encryptedPath = assertIs<Outcome.Success<String>>(
                 fixtures.client.signAndEncryptFile(
-                    input.absolutePath, encrypted.absolutePath, recipient.publicPath, sender.secretPath, sender.password,
+                    input.absolutePath, encrypted.absolutePath, recipient.publicPath.singleKeyRef(), sender.secretPath.singleKeyRef(), sender.password,
                 ),
             ).value
             val decrypted = assertIs<Outcome.Success<PgpDecryption>>(
                 fixtures.client.verifyAndDecryptFile(
-                    encryptedPath, output, recipient.secretPath, recipient.password, listOf(sender.publicPath),
+                    encryptedPath, output, recipient.secretPath.singleKeyRef(), recipient.password, listOf(sender.publicPath),
                 ),
             ).value
 
@@ -101,7 +102,7 @@ class PgpTwoRingRoundTripTest {
         }
 
         val outcome =
-            fixtures.client.signAndEncrypt(TEXT, unsupported.absolutePath, sender.secretPath, sender.password)
+            fixtures.client.signAndEncrypt(TEXT, recipient.publicPath.singleKeyRef().copy(path = unsupported.absolutePath), sender.secretPath.singleKeyRef(), sender.password)
 
         val error = assertIs<Outcome.Error>(outcome)
         assertEquals(
@@ -113,7 +114,7 @@ class PgpTwoRingRoundTripTest {
 
     private fun signedText(recipient: PgpMessageFixtures.Ring, sender: PgpMessageFixtures.Ring): String =
         assertIs<Outcome.Success<String>>(
-            fixtures.client.signAndEncrypt(TEXT, recipient.publicPath, sender.secretPath, sender.password),
+            fixtures.client.signAndEncrypt(TEXT, recipient.publicPath.singleKeyRef(), sender.secretPath.singleKeyRef(), sender.password),
         ).value
 
     private fun assertVerifiedSender(sender: PgpMessageFixtures.Ring, decrypted: PgpDecryption) {

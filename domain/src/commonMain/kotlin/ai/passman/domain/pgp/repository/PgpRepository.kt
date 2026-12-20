@@ -39,20 +39,20 @@ interface PgpRepository {
         length: Int,
         expiration: Long,
     ): Outcome<String>
-    suspend fun encryptPgpMessage(plainText: String, publicKeyPath: String): Outcome<String>
-    suspend fun encryptPgpFile(filePath: String, publicKeyPath: String): Outcome<String>
-    suspend fun decryptPgpMessage(encryptedText: String, secretKeyPath: String, keyPassword: String): Outcome<PgpDecryption>
-    suspend fun decryptPgpFile(encryptedFilePath: String, secretKeyPath: String, keyPassword: String): Outcome<PgpDecryption>
-    suspend fun clearSign(plainText: String, privateKeyPath: String, keyPassword: String): Outcome<String>
-    suspend fun clearSignFile(plainFilePath: String, privateKeyPath: String, keyPassword: String): Outcome<String>
-    suspend fun sign(plainText: String, privateKeyPath: String, passPhrase: String, armor: Boolean, digestName: String): Outcome<String>
+    suspend fun encryptPgpMessage(plainText: String, recipient: PgpKeyRef): Outcome<String>
+    suspend fun encryptPgpFile(filePath: String, recipient: PgpKeyRef): Outcome<String>
+    suspend fun decryptPgpMessage(encryptedText: String, recipient: PgpKeyRef, keyPassword: String): Outcome<PgpDecryption>
+    suspend fun decryptPgpFile(encryptedFilePath: String, recipient: PgpKeyRef, keyPassword: String): Outcome<PgpDecryption>
+    suspend fun clearSign(plainText: String, signer: PgpKeyRef, keyPassword: String): Outcome<String>
+    suspend fun clearSignFile(plainFilePath: String, signer: PgpKeyRef, keyPassword: String): Outcome<String>
+    suspend fun sign(plainText: String, signer: PgpKeyRef, passPhrase: String, armor: Boolean, digestName: String): Outcome<String>
     suspend fun verifyClearSignature(encryptedText: String, publicKeyPath: String): Outcome<Unit>
     suspend fun verifyClearSignatureFile(encryptedFilePath: String, publicKeyPath: String): Outcome<Unit>
     suspend fun verifySignature(signatureText: String, publicKeyPath: String): Outcome<Unit>
-    suspend fun signAndEncrypt(plainText: String, publicKeyPath: String, privateKeyPath: String, keyPassword: String): Outcome<String>
-    suspend fun signAndEncryptFile(plainFilePath: String, publicKeyPath: String, privateKeyPath: String, keyPassword: String): Outcome<String>
-    suspend fun verifyAndDecrypt(encryptedText: String, privateKeyPath: String, keyPassword: String): Outcome<PgpDecryption>
-    suspend fun verifyAndDecryptFile(encryptedFilePath: String, privateKeyPath: String, keyPassword: String): Outcome<PgpDecryption>
+    suspend fun signAndEncrypt(plainText: String, recipient: PgpKeyRef, signer: PgpKeyRef, keyPassword: String): Outcome<String>
+    suspend fun signAndEncryptFile(plainFilePath: String, recipient: PgpKeyRef, signer: PgpKeyRef, keyPassword: String): Outcome<String>
+    suspend fun verifyAndDecrypt(encryptedText: String, recipient: PgpKeyRef, keyPassword: String): Outcome<PgpDecryption>
+    suspend fun verifyAndDecryptFile(encryptedFilePath: String, recipient: PgpKeyRef, keyPassword: String): Outcome<PgpDecryption>
 
     suspend fun modifyUserId(keyPair: PgpKeyPair, password: String, userId: UserId, userIdAction: UserIdAction): Outcome<Unit>
 

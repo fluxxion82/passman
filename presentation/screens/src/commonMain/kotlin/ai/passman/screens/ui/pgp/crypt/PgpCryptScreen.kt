@@ -6,7 +6,6 @@ import ai.passman.design.crypt.model.ToolSet
 import ai.passman.design.pgp.longToHex
 import ai.passman.screens.ui.password.rememberSavedPasswordPicker
 import ai.passman.domain.crypto.model.CryptAction
-import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
 import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.viewmodel.pgp.crypt.PgpCryptViewModel
 import androidx.compose.material3.SnackbarHostState
@@ -65,17 +64,19 @@ fun PgpToolsScreen(navController: NavController, snackbarHostState: SnackbarHost
         )
     }
 
+    val selectedFingerprint = selectedSigningKey?.publicKey?.fingerprint
+    val signerIndex = signingKeys.indexOfFirst { it.publicKey.fingerprint == selectedFingerprint }
     CryptoToolContent(
         toolSet = ToolSet.PGP,
         action = action,
         availableActions = availableActions,
         signingKeyLabels = signingKeyLabels,
-        selectedSigningKeyIndex = signingKeys.indexOfFirst { it.publicKey.keyId == selectedSigningKey?.publicKey?.keyId },
+        selectedSigningKeyIndex = signerIndex,
+        selectedSignerFingerprint = selectedFingerprint,
         onSigningKeySelected = { index ->
-            signingKeys.getOrNull(index)?.let { presenter.onSigningKeySelected(it.publicKey.keyId) }
+            signingKeys.getOrNull(index)?.let { presenter.onSigningKeySelected(it.publicKey.fingerprint) }
         },
-        actionEnabled = action != CryptAction.ENCRYPT_AND_SIGN || selectedSigningKey != null,
-        keyAlgorithm = KeystoreKeyAlgorithm.RSA, // only for keystores atm
+        actionEnabled = action in availableActions && (action != CryptAction.ENCRYPT_AND_SIGN || signerIndex >= 0),
         isFileTarget = isFileTarget,
         keyName = pgpKey?.publicKey?.keyId?.let { longToHex(it).takeLast(8) }.orEmpty(),
         keyAlias = pgpKey?.publicKey?.fileName.orEmpty(),

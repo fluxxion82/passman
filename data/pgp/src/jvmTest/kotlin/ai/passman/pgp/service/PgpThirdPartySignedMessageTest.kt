@@ -1,5 +1,6 @@
 package ai.passman.pgp.service
 
+import ai.passman.pgp.singleKeyRef
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpDecryption
@@ -36,13 +37,13 @@ class PgpThirdPartySignedMessageTest {
     }
 
     private fun decrypt(message: String, ring: PgpMessageFixtures.Ring = recipient) =
-        client.decryptPgpMessage(message, ring.secretPath, ring.password)
+        client.decryptPgpMessage(message, ring.secretPath.singleKeyRef(), ring.password)
 
     private fun verify(message: String, paths: List<String> = listOf(sender.publicPath)) =
-        client.verifyAndDecrypt(message, recipient.secretPath, recipient.password, paths)
+        client.verifyAndDecrypt(message, recipient.secretPath.singleKeyRef(), recipient.password, paths)
 
     private fun verifyFile(paths: List<String>) =
-        client.verifyAndDecryptFile(input.absolutePath, output, recipient.secretPath, recipient.password, paths)
+        client.verifyAndDecryptFile(input.absolutePath, output, recipient.secretPath.singleKeyRef(), recipient.password, paths)
 
     private fun assertDecryption(outcome: Outcome<PgpDecryption>, expected: String, signature: PgpSignatureStatus) {
         val result = assertIs<Outcome.Success<PgpDecryption>>(outcome).value
@@ -98,7 +99,7 @@ class PgpThirdPartySignedMessageTest {
         val message = fixtures.message(text, signers = emptyList(), integrity = false)
         input.writeText(message)
         val result = decrypt(message)
-        val file = client.decryptPgpFile(input.absolutePath, output.absolutePath, recipient.secretPath, recipient.password)
+        val file = client.decryptPgpFile(input.absolutePath, output.absolutePath, recipient.secretPath.singleKeyRef(), recipient.password)
 
         assertFalse(output.exists())
         val expected = Outcome.Error("This message has no integrity protection and was refused.", PgpFailure.DecryptFailure)
@@ -288,7 +289,7 @@ class PgpThirdPartySignedMessageTest {
         input.writeText(fixtures.message(text))
         output.writeText("existing contents")
         val result = client.verifyAndDecryptFile(
-            input.absolutePath, output, recipient.secretPath, "wrong", listOf(sender.publicPath),
+            input.absolutePath, output, recipient.secretPath.singleKeyRef(), "wrong", listOf(sender.publicPath),
         )
 
         assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(result).cause)
@@ -355,8 +356,8 @@ class PgpThirdPartySignedMessageTest {
 
     @Test
     fun `both paths report a wrong passphrase`() {
-        val plain = client.decryptPgpMessage(fixtures.unsigned(text), recipient.secretPath, "wrong")
-        val verified = client.verifyAndDecrypt(fixtures.signed(text), recipient.secretPath, "wrong", listOf(sender.publicPath))
+        val plain = client.decryptPgpMessage(fixtures.unsigned(text), recipient.secretPath.singleKeyRef(), "wrong")
+        val verified = client.verifyAndDecrypt(fixtures.signed(text), recipient.secretPath.singleKeyRef(), "wrong", listOf(sender.publicPath))
 
         assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(plain).cause)
         assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(verified).cause)

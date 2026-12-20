@@ -1,5 +1,8 @@
 package ai.passman.pgp.utils
 
+import ai.passman.domain.pgp.model.PgpKeyRef
+import ai.passman.pgp.SelectedKeyUnavailableException
+import ai.passman.pgp.EncryptionKeyUnavailableException
 import ai.passman.pgp.SigningKeyUnavailableException
 import ai.passman.pgp.UnsupportedRecipientKeyException
 import ai.passman.pgp.unlocking
@@ -128,10 +131,18 @@ object PgpKeys {
         }
     }
 
-    fun readPublicKey(publicKeyPath: String): PGPPublicKey {
-        val bakey = FileInputStream(File(publicKeyPath)).use { inputStream ->
-            PGPUtil.getDecoderStream(inputStream).readBytes()
-        }
+    private fun PGPPublicKey.matches(fingerprint: String?): Boolean =
+        isMasterKey && (fingerprint == null || getFingerprint().joinToString("") { "%02X".format(it) }
+            .equals(fingerprint, ignoreCase = true))
+
+    // Path-only callers must supply a single certificate. Never choose by file order.
+    fun readPublicKey(publicKeyPath: String): PGPPublicKey = readPublicKey(publicKeyPath, null, emptyList())
+
+    fun readPublicKey(recipient: PgpKeyRef, account: List<PGPPublicKeyRing> = emptyList()): PGPPublicKey =
+        readPublicKey(recipient.path, recipient.primaryFingerprint, account)
+
+    private fun readPublicKey(path: String, fingerprint: String?, account: List<PGPPublicKeyRing>): PGPPublicKey {
+        val packets = File(path).inputStream().use { PGPUtil.getDecoderStream(it).readBytes() }
 
         // Refuse to encrypt to a ring carrying an algorithm this build cannot read, rather than
         // encrypting to whatever survived.
@@ -147,59 +158,53 @@ object PgpKeys {
         // round-trips losslessly and storing it costs nothing; refusing it at the door would block
         // the user's own key material and stop two devices converging. Holding the ring is safe.
         // Using it is not.
-        val support = inspectKeyRingSupport(bakey)
+        val support = inspectKeyRingSupport(packets)
         if (support is PgpKeyRingSupport.UnsupportedAlgorithm) {
             throw UnsupportedRecipientKeyException(support.algorithmId)
         }
 
-        val objectFactory = PGPObjectFactory(bakey, BcKeyFingerprintCalculator())
+        val objectFactory = PGPObjectFactory(packets, BcKeyFingerprintCalculator())
 
-        // Prefer a key whose usage flags explicitly allow encryption; fall back to any
-        // encryption-capable key. The fallback matters for compatibility: the flag check was a
-        // no-op for years (an `or`/`and` bug), so keys this app has been happily encrypting to —
-        // e.g. master-only RSA keys carrying just the CERTIFY flag — must keep working. The flags
-        // still decide *which* key wins when a ring has several candidates.
-        var flagged: PGPPublicKey? = null
-        var fallback: PGPPublicKey? = null
-        fun consider(k: PGPPublicKey) {
-            if (!k.isEncryptionKey) return
-            if (flagged == null && checkKeyFlagsForEncryption(k)) flagged = k
-            if (fallback == null) fallback = k
-        }
-
-        var o = objectFactory.nextObject()
-        while (o != null) {
-            when (o) {
-                is PGPPublicKeyRing -> o.publicKeys.forEach(::consider)
-                is PGPSecretKeyRing -> o.publicKeys.forEach(::consider)
-                else -> Unit // unrelated PGP object; keep scanning
+        val ring = objectFactory.asSequence().mapNotNull { packet ->
+            when (packet) {
+                is PGPPublicKeyRing -> packet
+                is PGPSecretKeyRing -> packet.toCertificate()
+                else -> null
             }
-            o = objectFactory.nextObject()
-        }
-        return requireNotNull(flagged ?: fallback) { "Can't find encryption key in key ring." }
+        }.filter { it.publicKey.matches(fingerprint) }.singleOrNull() ?: throw SelectedKeyUnavailableException()
+        val now = System.currentTimeMillis()
+        val keys = ring.publicKeys.asSequence().toList()
+        val flags = KeyFlags.ENCRYPT_COMMS or KeyFlags.ENCRYPT_STORAGE
+        // Preserve compatibility with master-only RSA certificates issued as certify-only.
+        // Never fall back from a revoked or expired encryption subkey to a certify-only primary.
+        val copies = ring.copiesIn(account)
+        val flagless = copies.none { it.carriesKeyFlags() }
+        return keys.firstOrNull { key ->
+            if (!key.isEncryptionKey) return@firstOrNull false
+            val usage = key.verifiedKeyFlags(copies)
+            val legacyRsa = key.algorithm == PublicKeyAlgorithmTags.RSA_GENERAL &&
+                usage == KeyFlags.CERTIFY_OTHER && copies.all { it.size() == 1 }
+            (flagless || legacyRsa || usage and flags != 0) &&
+                PgpHelper.usableNow(ring, key, account, signing = false, now)
+        } ?: throw EncryptionKeyUnavailableException()
     }
 
-    fun readSecretKey(secretKeyPath: String): PGPSecretKey {
-        val pgpSec = FileInputStream(File(secretKeyPath)).use { inputStream ->
-            PGPSecretKeyRingCollection(
-                PGPUtil.getDecoderStream(inputStream),
-                BcKeyFingerprintCalculator()
-            )
-        }
+    fun readSecretKey(path: String): PGPSecretKey = signingKey(loadSecretKeyRing(path), emptyList())
 
-        var sawFlags = false
-        for (ring in pgpSec.keyRings) {
-            val hasFlags = ring.carriesKeyFlags()
-            if (hasFlags) sawFlags = true
-            for (key in ring.secretKeys) {
-                if (!key.isSigningKey || key.isPrivateKeyEmpty) continue
-                if (!hasFlags || key.publicKey.verifiedKeyFlags(ring.publicKey) and KeyFlags.SIGN_DATA != 0) {
-                    return key
-                }
-            }
+    fun readSecretKey(signer: PgpKeyRef, account: List<PGPPublicKeyRing> = emptyList()): PGPSecretKey =
+        signingKey(loadSecretKeyRing(signer), account)
+
+    private fun signingKey(ring: PGPSecretKeyRing, account: List<PGPPublicKeyRing>): PGPSecretKey {
+        val certificate = ring.toCertificate()
+        val copies = certificate.copiesIn(account)
+        val hasFlags = copies.any { it.carriesKeyFlags() }
+        val now = System.currentTimeMillis()
+        for (key in ring.secretKeys) {
+            if (!key.isSigningKey || key.isPrivateKeyEmpty) continue
+            if (hasFlags && key.publicKey.verifiedKeyFlags(copies) and KeyFlags.SIGN_DATA == 0) continue
+            if (PgpHelper.usableNow(certificate, key.publicKey, account, signing = true, now)) return key
         }
-        if (sawFlags) throw SigningKeyUnavailableException()
-        throw IllegalArgumentException("Can't find signing key in key ring.")
+        throw SigningKeyUnavailableException()
     }
 
     /**
@@ -208,7 +213,7 @@ object PgpKeys {
      * and bindings grant usage in [verifiedKeyFlags], so damaged or foreign signatures can
      * cause refusal but can never enable fallback.
      */
-    private fun PGPSecretKeyRing.carriesKeyFlags(): Boolean {
+    private fun PGPPublicKeyRing.carriesKeyFlags(): Boolean {
         for (key in publicKeys) {
             if (!key.isMasterKey) {
                 val bindings = key.getSignaturesOfType(PGPSignature.SUBKEY_BINDING)
@@ -226,13 +231,20 @@ object PgpKeys {
     private fun PGPSignature.hasKeyFlags(): Boolean =
         hashedSubPackets?.hasSubpacket(SignatureSubpacketTags.KEY_FLAGS) == true
 
-    private fun PGPPublicKey.verifiedKeyFlags(primary: PGPPublicKey): Int {
-        val key = this
-        val verified = if (isMasterKey) {
-            with(PgpHelper) { key.selfCertifications() }
-        } else {
-            getSignaturesOfType(PGPSignature.SUBKEY_BINDING).asSequence().filter { binding ->
-                PgpHelper.verifyWith(primary, binding) { verifyCertification(primary, key) }
+    private fun PGPPublicKeyRing.copiesIn(account: List<PGPPublicKeyRing>): List<PGPPublicKeyRing> =
+        listOf(this) + account.filter { it.publicKey.hasFingerprint(publicKey.fingerprint) }
+
+    private fun PGPPublicKey.verifiedKeyFlags(copies: List<PGPPublicKeyRing>): Int {
+        val verified = copies.asSequence().flatMap { ring ->
+            val key = ring.publicKeys.asSequence().firstOrNull { it.hasFingerprint(fingerprint) }
+                ?: return@flatMap emptySequence()
+            if (key.isMasterKey) {
+                with(PgpHelper) { key.selfCertifications() }
+            } else {
+                val primary = ring.publicKey
+                key.getSignaturesOfType(PGPSignature.SUBKEY_BINDING).asSequence().filter { binding ->
+                    PgpHelper.verifyWith(primary, binding) { verifyCertification(primary, key) }
+                }
             }
         }
         var latest = Long.MIN_VALUE
@@ -249,32 +261,6 @@ object PgpKeys {
             }
         }
         return flags
-    }
-
-    private fun checkKeyFlagsForEncryption(key: PGPPublicKey): Boolean {
-        // If Key Usage flags are present, we must respect them:
-        var keyFlagsEncountered = 0
-        var keyUsageAllowsEncryption = false
-
-        val i: Iterator<PGPSignature> = key.signatures
-        while (i.hasNext()) {
-            val signature = i.next()
-            val keyFlags = signature.hashedSubPackets.keyFlags
-            keyFlagsEncountered += keyFlags
-            // Test whether the bit is SET: (flags AND MASK) != 0. The old code used `or`, which is
-            // always > 0 for a positive mask, so the usage check silently passed every key.
-            val isEncryptComms = keyFlags and KeyFlags.ENCRYPT_COMMS > 0
-            val isEncryptStorage = keyFlags and KeyFlags.ENCRYPT_STORAGE > 0
-            // Other KeyFlags available here (AUTHENTICATION, SIGN_DATA, CERTIFY_OTHER).
-            if (isEncryptComms || isEncryptStorage) {
-                keyUsageAllowsEncryption = true
-            }
-        }
-
-        // However, if Key Usage flags are not present (older key, or key generation process simply did not include the flags)
-        // then we still attempt to use an encryption key using the existing methods:
-        keyUsageAllowsEncryption = keyFlagsEncountered == 0 || keyUsageAllowsEncryption
-        return keyUsageAllowsEncryption
     }
 
     fun getPrivateKey(secretKey: PGPSecretKey, password: String): PGPPrivateKey =
@@ -334,7 +320,7 @@ object PgpKeys {
         return null
     }
 
-    internal fun readCertificates(file: File): List<PGPPublicKeyRing> = buildList {
+    fun readCertificates(file: File): List<PGPPublicKeyRing> = buildList {
         forEachCertificate(file) { add(it) }
         // Some invalid files decode to an empty stream without a parser exception.
         require(isNotEmpty()) { "No OpenPGP key ring in file" }
@@ -383,11 +369,18 @@ object PgpKeys {
         }
     }
 
-    fun loadSecretKeyRing(path: String): PGPSecretKeyRing {
-        FileInputStream(path).use { fis ->
-            return PGPSecretKeyRing(PGPUtil.getDecoderStream(fis), JcaKeyFingerprintCalculator())
+    fun loadSecretKeyRing(key: PgpKeyRef): PGPSecretKeyRing =
+        loadSecretKeyRing(key.path, key.primaryFingerprint)
+
+    fun loadSecretKeyRing(path: String): PGPSecretKeyRing = loadSecretKeyRing(path, null)
+
+    private fun loadSecretKeyRing(path: String, fingerprint: String?): PGPSecretKeyRing =
+        FileInputStream(path).use { input ->
+            PGPObjectFactory(PGPUtil.getDecoderStream(input), JcaKeyFingerprintCalculator())
+                .asSequence().filterIsInstance<PGPSecretKeyRing>()
+                .filter { it.publicKey.matches(fingerprint) }
+                .singleOrNull() ?: throw SelectedKeyUnavailableException()
         }
-    }
 
     fun getSecretSignKeyFromRing(secretKeyRing: PGPSecretKeyRing): PGPSecretKey? {
         secretKeyRing.secretKeys.forEach {

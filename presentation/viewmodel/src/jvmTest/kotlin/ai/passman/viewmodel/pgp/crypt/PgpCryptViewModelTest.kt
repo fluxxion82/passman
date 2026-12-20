@@ -16,6 +16,7 @@ import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.model.PgpKeyPair
+import ai.passman.domain.pgp.model.PgpKeyRef
 import ai.passman.domain.pgp.model.PgpKeyType
 import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.domain.pgp.model.UserId
@@ -118,7 +119,7 @@ class PgpCryptViewModelTest {
             algorithm = "RSA",
             bitStrength = 4096,
             userIds = listOf(UserId(name = "Ada", email = "ada@example.com", isRevoked = false)),
-            fingerprint = "ABCD",
+            fingerprint = "ABCD$keyId",
             isMaster = true,
             isSigningKey = true,
             isEncryptionKey = true,
@@ -152,7 +153,7 @@ class PgpCryptViewModelTest {
 
         assertEquals(listOf(CryptAction.ENCRYPT, CryptAction.VERIFY), publicKeyVm.availableActions.value)
 
-        coEvery { getPgpKey.invoke(any()) } returns keyPair(withSecretKey = true)
+        stubKeys(keyPair(withSecretKey = true))
         val secretKeyVm = newVm()
 
         assertEquals(CryptAction.entries.toList(), secretKeyVm.availableActions.value)
@@ -178,6 +179,45 @@ class PgpCryptViewModelTest {
 
         assertEquals(listOf(CryptAction.ENCRYPT, CryptAction.VERIFY), vm.availableActions.value)
         assertTrue(vm.signingKeys.value.isEmpty())
+    }
+
+    @Test
+    fun `an encryption only secret can decrypt but cannot sign`() = runTest {
+        val opened = keyPair(true).copy(canSign = false)
+        stubKeys(opened)
+
+        val vm = newVm(CryptAction.ENCRYPT)
+
+        assertTrue(CryptAction.DECRYPT in vm.availableActions.value)
+        assertFalse(CryptAction.SIGN in vm.availableActions.value)
+        assertFalse(CryptAction.ENCRYPT_AND_SIGN in vm.availableActions.value)
+        assertTrue(vm.signingKeys.value.isEmpty())
+    }
+
+    @Test
+    fun `replacing the signer with the same ID requires explicit reselection`() = runTest {
+        val opened = keyPair(false)
+        val signer = keyPair(true, 7L)
+        val replacement = signer.copy(
+            publicKey = signer.publicKey.copy(fingerprint = "NEW"),
+            secretKey = signer.secretKey!!.copy(fingerprint = "NEW"),
+        )
+        stubKeys(opened, preferredId = 7L)
+        val keys = MutableStateFlow(listOf(opened, signer))
+        coEvery { getAllPgpKeys.invoke(Unit) } returns keys.take(3)
+        val vm = newVm(CryptAction.ENCRYPT_AND_SIGN)
+        vm.onPasswordChanged("old")
+        keys.value = listOf(opened, replacement)
+        keys.value = listOf(replacement, opened)
+        runCurrent()
+
+        assertNull(vm.selectedSigningKey.value)
+        assertEquals("", vm.keyPassword.value)
+        vm.onSigningKeySelected(signer.publicKey.fingerprint)
+        vm.onActionClick()
+        coVerify(exactly = 0) { encryptAndSignPgp.invoke(any()) }
+        vm.onSigningKeySelected(replacement.publicKey.fingerprint)
+        assertEquals(replacement, vm.selectedSigningKey.value)
     }
 
     @Test
@@ -303,7 +343,7 @@ class PgpCryptViewModelTest {
     }
 
     @Test
-    fun `removing the selected signer reselects the opened key and clears its previous result`() = runTest {
+    fun `removing the selected signer requires a fresh choice and clears the previous result`() = runTest {
         val opened = keyPair(withSecretKey = true)
         val signer = keyPair(withSecretKey = true, keyId = 7L)
         val other = keyPair(withSecretKey = true, keyId = 8L)
@@ -318,7 +358,7 @@ class PgpCryptViewModelTest {
         keys.value = listOf(other, opened)
         runCurrent()
 
-        assertEquals(opened, vm.selectedSigningKey.value)
+        assertNull(vm.selectedSigningKey.value)
         assertEquals(signer, initialSigner)
         assertEquals("", vm.keyPassword.value)
         assertEquals("", vm.outputText.value)
@@ -387,7 +427,7 @@ class PgpCryptViewModelTest {
     }
 
     @Test
-    fun `a new list refreshes the selected signing key path for the same id`() = runTest {
+    fun `a new list refreshes the selected signing key path for the same fingerprint`() = runTest {
         val opened = keyPair(withSecretKey = true)
         val signer = keyPair(withSecretKey = true, keyId = 7L)
         stubKeys(opened, preferredId = signer.publicKey.keyId)
@@ -427,6 +467,29 @@ class PgpCryptViewModelTest {
     }
 
     @Test
+    fun `two signing identities in a shared file produce distinct requests`() = runTest {
+        val opened = keyPair(false)
+        fun signer(id: Long): PgpKeyPair {
+            val pair = keyPair(true, id)
+            return pair.copy(secretKey = pair.secretKey!!.copy(path = "/shared.asc"))
+        }
+        val first = signer(7L)
+        val second = signer(8L)
+        stubKeys(opened, first, second)
+        val requests = mutableListOf<EncryptAndSignPgp.EncryptAndSignPgpData>()
+        coEvery { encryptAndSignPgp.invoke(capture(requests)) } returns Outcome.Success("ciphertext")
+        val vm = newVm(CryptAction.ENCRYPT_AND_SIGN)
+        vm.onInputTextChanged("same message")
+        for (signer in listOf(first, second)) {
+            vm.onSigningKeySelected(signer.publicKey.fingerprint)
+            vm.onPasswordChanged("same password")
+            vm.onActionClick()
+        }
+
+        assertEquals(2, requests.distinct().size)
+    }
+
+    @Test
     fun `encrypt and sign text uses the opened public path and the selected signer credentials`() = runTest {
         val opened = keyPair(withSecretKey = true)
         val signer = keyPair(withSecretKey = true, keyId = 7L)
@@ -439,7 +502,11 @@ class PgpCryptViewModelTest {
         vm.onActionClick()
 
         val request = EncryptAndSignPgp.EncryptAndSignPgpText(
-            "message", opened.publicKey.path, requireNotNull(signer.secretKey).path, "sender-password", armor = true,
+            "message",
+            recipient = PgpKeyRef(opened.publicKey.path, opened.publicKey.fingerprint),
+            signer = PgpKeyRef(requireNotNull(signer.secretKey).path, signer.publicKey.fingerprint),
+            password = "sender-password",
+            armor = true,
         )
         coVerify(exactly = 1) { encryptAndSignPgp.invoke(request) }
     }
@@ -458,7 +525,11 @@ class PgpCryptViewModelTest {
         vm.onActionClick()
 
         val request = EncryptAndSignPgp.EncryptAndSignPgpFile(
-            "/input.txt", opened.publicKey.path, requireNotNull(signer.secretKey).path, "sender-password", armor = true,
+            "/input.txt",
+            recipient = PgpKeyRef(opened.publicKey.path, opened.publicKey.fingerprint),
+            signer = PgpKeyRef(requireNotNull(signer.secretKey).path, signer.publicKey.fingerprint),
+            password = "sender-password",
+            armor = true,
         )
         coVerify(exactly = 1) { encryptAndSignPgp.invoke(request) }
     }
@@ -477,7 +548,7 @@ class PgpCryptViewModelTest {
         }
 
         assertEquals(remembered, vm.selectedSigningKey.value)
-        vm.onSigningKeySelected(signer.publicKey.keyId)
+        vm.onSigningKeySelected(signer.publicKey.fingerprint)
         assertEquals(signer, vm.selectedSigningKey.value)
         coVerify(exactly = 0) { rememberSigningKey.invoke(any()) }
         vm.onActionClick()
@@ -558,7 +629,7 @@ class PgpCryptViewModelTest {
         vm.isError.value = true
         vm.errorMessage.value = "old error"
 
-        vm.onSigningKeySelected(signer.publicKey.keyId)
+        vm.onSigningKeySelected(signer.publicKey.fingerprint)
         runCurrent()
         val cancelledBeforeRelease = finished
         gate.complete(Unit)
@@ -575,7 +646,7 @@ class PgpCryptViewModelTest {
     }
 
     @Test
-    fun `choosing the current signer or an unknown id preserves the crypt state`() = runTest {
+    fun `choosing the current signer or an unknown fingerprint preserves the crypt state`() = runTest {
         val opened = keyPair(withSecretKey = true)
         val other = keyPair(withSecretKey = true, keyId = 7L)
         stubKeys(opened, other, openedLast = true)
@@ -588,8 +659,8 @@ class PgpCryptViewModelTest {
         vm.isError.value = true
         vm.errorMessage.value = "previous error"
 
-        for (id in listOf(opened.publicKey.keyId, 99L)) {
-            vm.onSigningKeySelected(id)
+        for (fingerprint in listOf(opened.publicKey.fingerprint, "unknown")) {
+            vm.onSigningKeySelected(fingerprint)
             runCurrent()
 
             assertEquals(opened, vm.selectedSigningKey.value)
@@ -633,7 +704,7 @@ class PgpCryptViewModelTest {
     }
 
     @Test
-    fun `losing the last signer on a public only key returns the action to encrypt`() = runTest {
+    fun `losing the last signer cannot downgrade a file to unsigned encryption`() = runTest {
         val opened = keyPair(withSecretKey = false)
         val signer = keyPair(withSecretKey = true, keyId = 7L)
         stubKeys(opened)
@@ -643,12 +714,51 @@ class PgpCryptViewModelTest {
         vm.onActionSelected(CryptAction.ENCRYPT_AND_SIGN)
         assertEquals(CryptAction.ENCRYPT_AND_SIGN, vm.action.value)
 
+        vm.onTargetToggle(true)
+        vm.onFileSelectedChanged("/document")
+        vm.onPasswordChanged("old")
+        vm.outputFilePath.value = "/old.asc"
+        vm.onSaveOutputClick()
         keys.value = listOf(opened)
         runCurrent()
 
+        assertEquals(CryptAction.ENCRYPT_AND_SIGN, vm.action.value)
+        assertEquals("", vm.keyPassword.value)
+        assertNull(vm.pendingShare.value)
+        vm.onActionClick()
+        coVerify(exactly = 0) { encryptAndSignPgp.invoke(any()) }
+        coVerify(exactly = 0) { encryptPgp.invoke(any()) }
+        vm.onActionSelected(CryptAction.ENCRYPT)
         assertEquals(CryptAction.ENCRYPT, vm.action.value)
         assertEquals(listOf(CryptAction.ENCRYPT, CryptAction.VERIFY), vm.availableActions.value)
         assertNull(vm.selectedSigningKey.value)
+    }
+
+    @Test
+    fun `an ambiguous remembered key ID must not select the first certificate`() = runTest {
+        val opened = keyPair(false)
+        val first = keyPair(true, 7L)
+        val second = first.copy(
+            publicKey = first.publicKey.copy(fingerprint = "OTHER"),
+            secretKey = first.secretKey!!.copy(fingerprint = "OTHER"),
+        )
+        stubKeys(opened, first, second, preferredId = 7L)
+
+        val vm = newVm(CryptAction.ENCRYPT)
+
+        assertNull(vm.selectedSigningKey.value)
+        assertTrue(vm.signingKeys.value.isEmpty())
+    }
+
+    @Test
+    fun `a recipient without a user ID can still be opened`() = runTest {
+        val key = keyPair(false)
+        stubKeys(key.copy(publicKey = key.publicKey.copy(userIds = emptyList())), keyPair(true, 7L))
+
+        val vm = newVm(CryptAction.ENCRYPT)
+
+        assertEquals("", vm.currentUserId.value)
+        assertEquals(1, vm.signingKeys.value.size)
     }
 
     @Test

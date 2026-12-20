@@ -16,6 +16,7 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.domain.pgp.model.PgpKeyPair
+import ai.passman.domain.pgp.model.PgpKeyRef
 import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.domain.pgp.model.UserIdAction
 import java.io.*
@@ -85,7 +86,11 @@ class PgpClient(
         }
     }
 
-    fun encryptPgpMessage(plainText: String, publicKeyPath: String): Outcome<String> {
+    fun encryptPgpMessage(
+        plainText: String,
+        recipient: PgpKeyRef,
+        account: List<PGPPublicKeyRing> = emptyList(),
+    ): Outcome<String> {
         return catchingCancellable {
             KLogger.d { "encryptPgpMessage" }
             val encryptOutput = ByteArrayOutputStream()
@@ -97,7 +102,7 @@ class PgpClient(
             try {
                 plain.writeText(plainText)
 
-                val pubKey = PgpKeys.readPublicKey(publicKeyPath)
+                val pubKey = PgpKeys.readPublicKey(recipient, account)
                 pubKey.let { PgpHelper.encryptFile(encryptOutput, plain, it, armor = true, withIntegrityCheck = true) }
             } finally {
                 plain.delete()
@@ -116,14 +121,19 @@ class PgpClient(
             Outcome.Success(contentBuilder.toString())
         }.getOrElse {
             KLogger.e(it) { "failed to encrypt" }
-            Outcome.Error("failed to encrypt", PgpFailure.GeneralPgpError("failed to encrypt"))
+            it.toPgpOutcome("failed to encrypt", PgpFailure.EncryptFailure)
         }
     }
 
-    fun encryptPgpFile(filePath: String, newFilePath: String, publicKeyPath: String): Outcome<String> {
+    fun encryptPgpFile(
+        filePath: String,
+        newFilePath: String,
+        recipient: PgpKeyRef,
+        account: List<PGPPublicKeyRing> = emptyList(),
+    ): Outcome<String> {
         return catchingCancellable {
             KLogger.d { "encrypt: $filePath" }
-            val pubKey = PgpKeys.readPublicKey(publicKeyPath)
+            val pubKey = PgpKeys.readPublicKey(recipient, account)
             val plainFile = File(filePath)
 
             val encryptedFile = File(newFilePath)
@@ -134,7 +144,7 @@ class PgpClient(
             Outcome.Success(encryptedFile.absolutePath)
         }.getOrElse {
             KLogger.e(it) { "failed to encrypt" }
-            Outcome.Error("failed to encrypt", PgpFailure.GeneralPgpError("failed to encrypt"))
+            it.toPgpOutcome("failed to encrypt", PgpFailure.EncryptFailure)
         }
     }
 
@@ -148,12 +158,12 @@ class PgpClient(
     private fun ByteArray.withTrailingNewline(): ByteArray =
         if (isNotEmpty() && last() == NEWLINE) this else this + NEWLINE
 
-    fun decryptPgpMessage(encryptedText: String, secretKeyPath: String, keyPassword: String): Outcome<PgpDecryption> {
+    fun decryptPgpMessage(encryptedText: String, recipient: PgpKeyRef, keyPassword: String): Outcome<PgpDecryption> {
         return catchingCancellable {
             val cryptedText = ByteArrayInputStream(encryptedText.toByteArray())
 
             val plainText = ByteArrayOutputStream()
-            val secretKey = PgpKeys.loadSecretKeyRing(secretKeyPath)
+            val secretKey = PgpKeys.loadSecretKeyRing(recipient)
             val signature = PgpHelper.decryptFile(cryptedText, plainText, secretKey, keyPassword)
 
             // The decrypted bytes, decoded — not reassembled line by line.
@@ -172,9 +182,9 @@ class PgpClient(
 
     // OpenPGP streams the literal packet out before the MDC over it can be checked, so nothing
     // PgpHelper.decryptFile writes may reach newFilePath until that call has returned.
-    fun decryptPgpFile(encryptedFilePath: String, newFilePath: String, secretKeyPath: String, keyPassword: String): Outcome<PgpDecryption> {
+    fun decryptPgpFile(encryptedFilePath: String, newFilePath: String, recipient: PgpKeyRef, keyPassword: String): Outcome<PgpDecryption> {
         return catchingCancellable {
-            val secretKey = PgpKeys.loadSecretKeyRing(secretKeyPath)
+            val secretKey = PgpKeys.loadSecretKeyRing(recipient)
             val decryptedFile = File(newFilePath)
             // DurableWriter's block returns Unit. The status is available only once the write succeeds.
             lateinit var signature: PgpSignatureStatus
@@ -191,9 +201,14 @@ class PgpClient(
         }
     }
 
-    fun clearSign(plainText: String, privateKeyPath: String, keyPassword: String): Outcome<String> {
+    fun clearSign(
+        plainText: String,
+        signer: PgpKeyRef,
+        keyPassword: String,
+        account: List<PGPPublicKeyRing> = emptyList(),
+    ): Outcome<String> {
         return catchingCancellable {
-                val privKey = PgpKeys.readSecretKey(privateKeyPath)
+                val privKey = PgpKeys.readSecretKey(signer, account)
 
                 val text = StringBuilder(plainText).append("\n").toString()
 
@@ -206,9 +221,15 @@ class PgpClient(
             }
         }
 
-    fun clearSignFile(plainFilePath: String, newFilePath: String, privateKeyPath: String, keyPassword: String): Outcome<String> {
+    fun clearSignFile(
+        plainFilePath: String,
+        newFilePath: String,
+        signer: PgpKeyRef,
+        keyPassword: String,
+        account: List<PGPPublicKeyRing> = emptyList(),
+    ): Outcome<String> {
         return catchingCancellable {
-            val privKey = PgpKeys.readSecretKey(privateKeyPath)
+            val privKey = PgpKeys.readSecretKey(signer, account)
             val fileToSign = File(plainFilePath)
             // The newline goes on the bytes being signed, never on the user's file. This used to
             // `appendBytes` to the document itself, so signing something modified it.
@@ -229,13 +250,14 @@ class PgpClient(
 
     fun sign(
         plainText: String,
-        privateKeyPath: String,
+        signer: PgpKeyRef,
         passPhrase: String,
         armor: Boolean,
-        digestName: String
+        digestName: String,
+        account: List<PGPPublicKeyRing> = emptyList(),
     ): Outcome<String> {
         return catchingCancellable {
-            val privKey = PgpKeys.readSecretKey(privateKeyPath)
+            val privKey = PgpKeys.readSecretKey(signer, account)
 
             val text = StringBuilder(plainText).append("\n").toString()
 
@@ -297,13 +319,14 @@ class PgpClient(
 
     fun signAndEncrypt(
         plainText: String,
-        publicKeyPath: String,
-        privateKeyPath: String,
-        keyPassword: String
+        recipient: PgpKeyRef,
+        signer: PgpKeyRef,
+        keyPassword: String,
+        account: List<PGPPublicKeyRing> = emptyList(),
     ): Outcome<String> {
         return catchingCancellable {
-            val privateKeyIn = PgpKeys.readSecretKey(privateKeyPath)
-            val publicKeyIn = PgpKeys.readPublicKey(publicKeyPath)
+            val privateKeyIn = PgpKeys.readSecretKey(signer, account)
+            val publicKeyIn = PgpKeys.readPublicKey(recipient, account)
 
             Outcome.Success(
                 String(PgpHelper.signAndEncrypt(plainText.encodeToByteArray(), privateKeyIn, keyPassword, publicKeyIn, true))
@@ -317,13 +340,14 @@ class PgpClient(
     fun signAndEncryptFile(
         plainFilePath: String,
         newFilePath: String,
-        publicKeyPath: String,
-        privateKeyPath: String,
-        keyPassword: String
+        recipient: PgpKeyRef,
+        signer: PgpKeyRef,
+        keyPassword: String,
+        account: List<PGPPublicKeyRing> = emptyList(),
     ): Outcome<String> {
         return catchingCancellable {
-            val privateKeyIn = PgpKeys.readSecretKey(privateKeyPath)
-            val publicKeyIn = PgpKeys.readPublicKey(publicKeyPath)
+            val privateKeyIn = PgpKeys.readSecretKey(signer, account)
+            val publicKeyIn = PgpKeys.readPublicKey(recipient, account)
 
             val plainFile = File(plainFilePath)
 
@@ -360,12 +384,12 @@ class PgpClient(
 
     fun verifyAndDecrypt(
         encryptedText: String,
-        privateKeyPath: String,
+        recipient: PgpKeyRef,
         keyPassword: String,
         signerKeyPaths: List<String>,
     ): Outcome<PgpDecryption> {
         return catchingCancellable {
-            val secretRing = PgpKeys.loadSecretKeyRing(privateKeyPath)
+            val secretRing = PgpKeys.loadSecretKeyRing(recipient)
 
             val text = StringBuilder(encryptedText).append("\n").toString()
 
@@ -380,12 +404,12 @@ class PgpClient(
     fun verifyAndDecryptFile(
         encryptedFilePath: String,
         newFile: File,
-        privateKeyPath: String,
+        recipient: PgpKeyRef,
         keyPassword: String,
         signerKeyPaths: List<String>,
     ): Outcome<PgpDecryption> {
         return catchingCancellable {
-            val secretRing = PgpKeys.loadSecretKeyRing(privateKeyPath)
+            val secretRing = PgpKeys.loadSecretKeyRing(recipient)
             val result = PgpHelper.decryptAndVerify(
                 File(encryptedFilePath).readBytes(), secretRing, keyPassword, signerLookup(signerKeyPaths),
             )

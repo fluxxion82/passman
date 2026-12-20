@@ -5,6 +5,14 @@ import org.bouncycastle.openpgp.PGPException
 /** Only app-authored text can cross the boundary into a decrypt error shown on screen. */
 sealed class PgpMessageException(val userMessage: String) : PGPException(userMessage)
 
+class SelectedKeyUnavailableException : PgpMessageException(
+    "The selected key is missing or ambiguous. Reopen the key and try again.",
+)
+
+class EncryptionKeyUnavailableException : PgpMessageException(
+    "No valid encryption key is available. Check the selected key’s expiration and revocation status.",
+)
+
 class SigningKeyUnavailableException : PgpMessageException("This key cannot sign.")
 
 class UnsupportedRecipientKeyException(val algorithmId: Int) : PgpMessageException(

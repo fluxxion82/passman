@@ -7,6 +7,7 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.crypto.model.CryptAction
 import ai.passman.domain.pgp.*
 import ai.passman.domain.pgp.model.PgpKeyPair
+import ai.passman.domain.pgp.model.PgpKeyRef
 import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.ShareFile
@@ -60,6 +61,8 @@ open class PgpCryptViewModel(
     val isError = MutableStateFlow(false)
     val errorMessage = MutableStateFlow<String?>(null)
 
+    private var requiresSignerChoice = false
+
     init {
         KLogger.d {
             """
@@ -69,20 +72,29 @@ open class PgpCryptViewModel(
             """.trimIndent()
         }
         viewModelScope.launch {
-            val key = getPgpKey(keyId) ?: return@launch
+            val key = getPgpKey(keyId)
+            if (key == null) {
+                reportError("", "This key is unavailable. Open the key list to choose another.")
+                return@launch
+            }
             pgpKey.emit(key)
             availableActions.value = actionsFor(key, hasSigners = false)
-            currentUserId.emit(key.publicKey.userIds.first().wireForm())
+            currentUserId.emit(key.publicKey.userIds.firstOrNull()?.wireForm().orEmpty())
             val preferredId = catchingCancellable { getPreferredSigningKey() }.getOrNull()
 
             // The list may never emit. The opened key can sign in the meantime, but this
             // provisional selection must yield to the remembered signer on the first emission.
-            val fallback = listOfNotNull(key.takeIf { it.secretKey != null })
+            val fallback = listOfNotNull(key.takeIf { it.canSign && it.secretKey != null })
             if (fallback.isNotEmpty()) updateSigningKeys(key, preferredId, fallback)
             var firstEmission = true
             catchingCancellable {
                 getAllPgpKeys().collect { keys ->
-                    val candidates = keys.filter { it.secretKey != null }
+                    // Preferences and display labels still use IDs. Never resolve a collision
+                    // to whichever certificate happens to occur first in the list.
+                    val counts = keys.groupingBy { it.publicKey.keyId }.eachCount()
+                    val candidates = keys.filter {
+                        it.canSign && it.secretKey != null && counts[it.publicKey.keyId] == 1
+                    }
                     updateSigningKeys(key, preferredId, candidates, keepSelection = !firstEmission)
                     firstEmission = false
                 }
@@ -94,10 +106,13 @@ open class PgpCryptViewModel(
     }
 
     private fun actionsFor(opened: PgpKeyPair, hasSigners: Boolean): List<CryptAction> =
-        when {
-            opened.secretKey != null -> CryptAction.entries.toList()
-            hasSigners -> listOf(CryptAction.ENCRYPT, CryptAction.VERIFY, CryptAction.ENCRYPT_AND_SIGN)
-            else -> listOf(CryptAction.ENCRYPT, CryptAction.VERIFY)
+        CryptAction.entries.filter { action ->
+            when (action) {
+                CryptAction.ENCRYPT, CryptAction.VERIFY -> true
+                CryptAction.DECRYPT, CryptAction.DECRYPT_AND_VERIFY -> opened.secretKey != null
+                CryptAction.SIGN -> opened.secretKey != null && opened.canSign
+                CryptAction.ENCRYPT_AND_SIGN -> hasSigners
+            }
         }
 
     private fun updateSigningKeys(
@@ -108,21 +123,27 @@ open class PgpCryptViewModel(
     ) {
         signingKeys.value = candidates
         availableActions.value = actionsFor(opened, candidates.isNotEmpty())
-        if (action.value !in availableActions.value) selectAction(CryptAction.ENCRYPT)
-
-        val currentId = selectedSigningKey.value?.publicKey?.keyId
-        val next = candidates.firstOrNull { keepSelection && it.publicKey.keyId == currentId }
-            ?: candidates.firstOrNull { it.publicKey.keyId == preferredId }
-            ?: candidates.firstOrNull { it.publicKey.keyId == opened.publicKey.keyId }
-            ?: candidates.singleOrNull()
-        if (currentId != next?.publicKey?.keyId) {
-            if (action.value == CryptAction.ENCRYPT_AND_SIGN) {
-                changeSigner(next)
-                return
-            }
-            if (currentId == null) keyPassword.value = ""
+        val signing = action.value == CryptAction.ENCRYPT_AND_SIGN
+        val current = selectedSigningKey.value?.publicKey?.fingerprint
+        val refreshed = candidates.singleOrNull { it.publicKey.fingerprint == current }
+        if (signing && current != null && refreshed == null) {
+            // Leave Also sign checked even if no candidates remain. The user must opt out
+            // explicitly before a file prepared for signing can be sent unsigned.
+            requiresSignerChoice = true
+            changeSigner(null)
+            return
         }
-        selectedSigningKey.value = next
+        if (requiresSignerChoice) return
+
+        val next = refreshed?.takeIf { keepSelection }
+            ?: candidates.singleOrNull { it.publicKey.keyId == preferredId }
+            ?: candidates.singleOrNull { it.publicKey.fingerprint == opened.publicKey.fingerprint }
+            ?: candidates.singleOrNull()
+        if (signing && current != next?.publicKey?.fingerprint) {
+            changeSigner(next)
+        } else {
+            selectedSigningKey.value = next
+        }
     }
 
     // An edit can be undone before a slow operation finishes, so comparing the current input
@@ -145,29 +166,32 @@ open class PgpCryptViewModel(
         outputText.value = output
     }
 
+    private fun PgpKeyPair.publicRef() = PgpKeyRef(publicKey.path, publicKey.fingerprint)
+    private fun PgpKeyPair.secretRef() = PgpKeyRef(requireNotNull(secretKey).path, publicKey.fingerprint)
+
     private suspend fun CryptRun.doEncrypt() {
         val request = if (fileTarget) {
-            EncryptPgp.EncryptPgpData.EncryptPgpFile(selectedFilePath.value, pgpKey.value!!.publicKey.path)
+            EncryptPgp.EncryptPgpData.EncryptPgpFile(selectedFilePath.value, pgpKey.value!!.publicRef())
         } else {
-            EncryptPgp.EncryptPgpData.EncryptPgpText(inputText.value, pgpKey.value!!.publicKey.path)
+            EncryptPgp.EncryptPgpData.EncryptPgpText(inputText.value, pgpKey.value!!.publicRef())
         }
         complete(encryptPgp(request), "Encryption failed.") { showOutput(it) }
     }
 
     private suspend fun CryptRun.doDecrypt() {
         val request = if (fileTarget) {
-            DecryptPgp.DecryptPgpData.DecryptPgpFile(selectedFilePath.value, pgpKey.value!!.secretKey!!.path, keyPassword.value)
+            DecryptPgp.DecryptPgpData.DecryptPgpFile(selectedFilePath.value, pgpKey.value!!.secretRef(), keyPassword.value)
         } else {
-            DecryptPgp.DecryptPgpData.DecryptPgpText(inputText.value, pgpKey.value!!.secretKey!!.path, keyPassword.value)
+            DecryptPgp.DecryptPgpData.DecryptPgpText(inputText.value, pgpKey.value!!.secretRef(), keyPassword.value)
         }
         complete(decryptPgp(request), "Decryption failed.") { showOutput(it.output, it.signature) }
     }
 
     private suspend fun CryptRun.doClearSign() {
         val request = if (fileTarget) {
-            ClearSignPgp.ClearSignPgpFile(selectedFilePath.value, pgpKey.value!!.secretKey!!.path, keyPassword.value)
+            ClearSignPgp.ClearSignPgpFile(selectedFilePath.value, pgpKey.value!!.secretRef(), keyPassword.value)
         } else {
-            ClearSignPgp.ClearSignPgpText(inputText.value, pgpKey.value!!.secretKey!!.path, keyPassword.value)
+            ClearSignPgp.ClearSignPgpText(inputText.value, pgpKey.value!!.secretRef(), keyPassword.value)
         }
         complete(clearSign(request), "Signing failed.") { showOutput(it) }
     }
@@ -183,9 +207,9 @@ open class PgpCryptViewModel(
 
     private suspend fun CryptRun.decryptAndVerify() {
         val request = if (fileTarget) {
-            DecryptAndVerify.DecryptAndVerifyFile(selectedFilePath.value, pgpKey.value!!.secretKey!!.path, keyPassword.value)
+            DecryptAndVerify.DecryptAndVerifyFile(selectedFilePath.value, pgpKey.value!!.secretRef(), keyPassword.value)
         } else {
-            DecryptAndVerify.DecryptAndVerifyText(inputText.value, pgpKey.value!!.secretKey!!.path, keyPassword.value)
+            DecryptAndVerify.DecryptAndVerifyText(inputText.value, pgpKey.value!!.secretRef(), keyPassword.value)
         }
         val fallback = "Decryption and signature verification failed."
         complete(decryptAndVerifyPgp(request), fallback) { result ->
@@ -198,12 +222,12 @@ open class PgpCryptViewModel(
     }
 
     private suspend fun CryptRun.encryptAndSign(signer: PgpKeyPair) {
-        val publicPath = requireNotNull(pgpKey.value).publicKey.path
-        val privatePath = requireNotNull(signer.secretKey).path
+        val recipient = requireNotNull(pgpKey.value).publicRef()
+        val signingKey = signer.secretRef()
         val request = if (fileTarget) {
-            EncryptAndSignPgp.EncryptAndSignPgpFile(selectedFilePath.value, publicPath, privatePath, keyPassword.value, true)
+            EncryptAndSignPgp.EncryptAndSignPgpFile(selectedFilePath.value, recipient, signingKey, keyPassword.value, true)
         } else {
-            EncryptAndSignPgp.EncryptAndSignPgpText(inputText.value, publicPath, privatePath, keyPassword.value, true)
+            EncryptAndSignPgp.EncryptAndSignPgpText(inputText.value, recipient, signingKey, keyPassword.value, true)
         }
         complete(encryptAndSignPgp(request), "Encryption and signing failed.") {
             showOutput(it)
@@ -247,7 +271,7 @@ open class PgpCryptViewModel(
     private fun selectAction(selectedAction: CryptAction) {
         val wasSigning = action.value == CryptAction.ENCRYPT_AND_SIGN
         val willSign = selectedAction == CryptAction.ENCRYPT_AND_SIGN
-        if (wasSigning != willSign && selectedSigningKey.value?.publicKey?.keyId != keyId) {
+        if (wasSigning != willSign && selectedSigningKey.value?.publicKey?.fingerprint != pgpKey.value?.publicKey?.fingerprint) {
             keyPassword.value = ""
         }
         invalidateOutput()
@@ -255,10 +279,11 @@ open class PgpCryptViewModel(
         action.value = selectedAction
     }
 
-    fun onSigningKeySelected(keyId: Long) {
+    fun onSigningKeySelected(fingerprint: String) {
         viewModelScope.launch {
-            if (selectedSigningKey.value?.publicKey?.keyId == keyId) return@launch
-            val signer = signingKeys.value.firstOrNull { it.publicKey.keyId == keyId } ?: return@launch
+            if (selectedSigningKey.value?.publicKey?.fingerprint == fingerprint) return@launch
+            val signer = signingKeys.value.singleOrNull { it.publicKey.fingerprint == fingerprint } ?: return@launch
+            requiresSignerChoice = false
             changeSigner(signer)
         }
     }
@@ -282,6 +307,7 @@ open class PgpCryptViewModel(
             // Two taps can arrive before the screen disables the action.
             if (activeJob?.isActive == true) return@launch
             val selectedAction = action.value
+            if (selectedAction !in availableActions.value) return@launch
             val signer = selectedSigningKey.value
             if (selectedAction == CryptAction.ENCRYPT_AND_SIGN && signer == null) return@launch
             invalidateOutput()
