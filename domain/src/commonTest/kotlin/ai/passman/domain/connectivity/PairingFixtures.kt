@@ -78,7 +78,7 @@ internal class FakePairingFingerprints(
     }
 }
 
-/** An in-memory store with the one behaviour the ceremony depends on: [add] replaces by name. */
+/** An in-memory store whose [add] replaces by name or normalised fingerprint. */
 internal class FakeTrustedDevices(vararg initial: TrustedDevice) : TrustedDevicesRepository {
     val devices = initial.toMutableList()
 
@@ -87,7 +87,8 @@ internal class FakeTrustedDevices(vararg initial: TrustedDevice) : TrustedDevice
     override suspend fun getAll(): List<TrustedDevice> = devices.toList()
 
     override suspend fun add(device: TrustedDevice, expectedOwner: PairingOwner): Boolean {
-        devices.removeAll { it.name == device.name }
+        val fingerprint = device.fingerprint.replace(":", "").lowercase()
+        devices.removeAll { it.name == device.name || it.fingerprint.replace(":", "").lowercase() == fingerprint }
         devices += device
         return true
     }

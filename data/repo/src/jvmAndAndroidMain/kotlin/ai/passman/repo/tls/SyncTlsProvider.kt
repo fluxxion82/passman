@@ -93,8 +93,8 @@ class SyncTlsProvider(
     /**
      * Every paired device whose frozen RSA SPKI pin matches the caller's verified TLS [pin].
      *
-     * Normally none or one. More than one is reachable: re-pairing the same physical peer under a
-     * new name leaves two records holding the same fingerprint, since the fingerprint is that
+     * Normally none or one. In older builds, re-pairing the same physical peer under a new
+     * name left two records holding the same fingerprint, since the fingerprint is that
      * device's long-term identity and not a property of the pairing ceremony. Exposed as a list so
      * callers can tell "nobody" from "several", which need different answers and very different
      * error messages.
@@ -108,7 +108,7 @@ class SyncTlsProvider(
 
     /**
      * The single paired device behind [pin], or null when no pairing matches — or when more than
-     * one does.
+     * one does in a store written by an older build.
      *
      * One match or nothing, never a first match. What this returns is not a label: it selects the
      * inbound decryption policy and the per-op allowlist, so with two records sharing a fingerprint
