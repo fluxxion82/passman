@@ -110,6 +110,7 @@ private fun PgpSignatureStatus.notice(): String? = when (this) {
     }
     is PgpSignatureStatus.Verified -> buildString {
         append("Signature verified. Key fingerprint: $primaryFingerprint.")
-        userId?.let { append(" Key's own label: $it.") }
+        append(" Signing key ID: ${longToHex(signingKeyId)}.")
+        userId?.let { append(" Name on key (not verified): $it.") }
     }
 }

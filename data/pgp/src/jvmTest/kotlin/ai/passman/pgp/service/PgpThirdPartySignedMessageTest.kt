@@ -9,11 +9,13 @@ import ai.passman.pgp.utils.PgpHelper
 import ai.passman.pgp.utils.PgpKeys
 import java.io.File
 import java.nio.file.Files
+import java.util.Date
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import org.bouncycastle.openpgp.PGPSignature
+import org.bouncycastle.openpgp.operator.jcajce.JcaPGPContentVerifierBuilderProvider
 import org.junit.After
 import org.junit.Test
 
@@ -179,8 +181,140 @@ class PgpThirdPartySignedMessageTest {
     fun `stripping the binding disqualifies the signing subkey`() {
         val ring = fixtures.ring("Signer", signingSubkey = true)
         val message = fixtures.message(text, signers = listOf(ring))
-        val error = assertIs<Outcome.Error>(verify(message, listOf(fixtures.withoutBinding(ring))))
-        assertEquals(ring.signingId, assertIs<PgpFailure.SignerKeyNotFound>(error.cause).keyId)
+        assertInvalid(verify(message, listOf(fixtures.withoutBinding(ring))), invalidBinding)
+    }
+
+    private val invalidBinding = "The signing key is not validly bound to an imported key."
+    private val revoked = "The key that signed this message has been revoked."
+    private val expiredKey = "The key that signed this message had expired when it was signed."
+
+    private fun assertInvalid(result: Outcome<PgpDecryption>, message: String) {
+        val error = assertIs<Outcome.Error>(result)
+        assertEquals(PgpFailure.SignerKeyInvalid, error.cause)
+        assertEquals(message, error.message)
+    }
+
+    @Test
+    fun `a binding without a back signature disqualifies the signing subkey`() {
+        val ring = fixtures.ring("Signer", signingSubkey = true, backSignature = false)
+        val primary = ring.certificate.publicKey
+        val key = ring.candidate.key
+        val binding = key.getSignaturesOfType(PGPSignature.SUBKEY_BINDING).asSequence().single()
+        binding.init(JcaPGPContentVerifierBuilderProvider().setProvider(PgpHelper.BOUNCY_PROVIDER), primary)
+        check(binding.verifyCertification(primary, key))
+        check(binding.hashedSubPackets.embeddedSignatures.isEmpty)
+        check(binding.unhashedSubPackets.embeddedSignatures.isEmpty)
+
+        val message = fixtures.message(text, signers = listOf(ring))
+        assertInvalid(verify(message, listOf(ring.publicPath)), invalidBinding)
+    }
+
+    @Test
+    fun `verify rejects a revoked primary`() {
+        val message = fixtures.message(text)
+        assertInvalid(verify(message, listOf(fixtures.withRevocation(sender))), revoked)
+    }
+
+    @Test
+    fun `verify rejects a revoked signing subkey`() {
+        val ring = fixtures.ring("Signer", signingSubkey = true)
+        val message = fixtures.message(text, signers = listOf(ring))
+        assertInvalid(verify(message, listOf(fixtures.withRevocation(ring))), revoked)
+    }
+
+    @Test
+    fun `a primary revocation in a second copy invalidates the first copy`() {
+        val ring = fixtures.ring("Signer", signingSubkey = true)
+        val message = fixtures.message(text, signers = listOf(ring))
+        val second = fixtures.withRevocation(ring, target = ring.certificate.publicKey)
+        assertInvalid(verify(message, listOf(ring.publicPath, second)), revoked)
+    }
+
+    @Test
+    fun `verify ignores a revocation that does not verify under the primary`() {
+        val path = fixtures.withRevocation(sender, revoker = other)
+        assertDecryption(verify(fixtures.message(text), listOf(path)), text, sender.verified)
+    }
+
+    @Test
+    fun `verify rejects a signature made after primary expiry`() {
+        val ring = fixtures.historicalSigner(lifetimeSeconds = 86_400)
+        val message = fixtures.message(text, signers = listOf(ring))
+        assertInvalid(verify(message, listOf(ring.publicPath)), expiredKey)
+    }
+
+    @Test
+    fun `verify rejects a signature made after signing subkey expiry`() {
+        val ring = fixtures.ring("Signer", signingSubkey = true, subkeyLifetimeSeconds = 60)
+        val afterExpiry = Date(ring.candidate.key.creationTime.time + 120_000)
+        val message = fixtures.message(text, signers = listOf(ring), created = afterExpiry)
+        assertInvalid(verify(message, listOf(ring.publicPath)), expiredKey)
+    }
+
+    @Test
+    fun `verify accepts a primary with an expiry in the future`() {
+        val ring = fixtures.historicalSigner(lifetimeSeconds = 30 * 86_400L)
+        val message = fixtures.message(text, signers = listOf(ring))
+        assertDecryption(verify(message, listOf(ring.publicPath)), text, ring.verified)
+    }
+
+    @Test
+    fun `verify rejects a signature created before the signing key`() {
+        val beforeCreation = Date(sender.candidate.key.creationTime.time - 60_000)
+        val error = assertIs<Outcome.Error>(verify(fixtures.message(text, created = beforeCreation)))
+        assertEquals(PgpFailure.SignerKeyInvalid, error.cause)
+    }
+
+    @Test
+    fun `verify rejects an expired document signature`() {
+        val ring = fixtures.historicalSigner()
+        val yesterday = Date(System.currentTimeMillis() - 86_400_000L)
+        val message = fixtures.message(text, signers = listOf(ring), created = yesterday, lifetimeSeconds = 60)
+        assertInvalid(verify(message, listOf(ring.publicPath)), "This signature has expired.")
+    }
+
+    @Test
+    fun `plain decrypt refuses an AEAD packet with a NULL session algorithm`() {
+        assertIs<Outcome.Error>(decrypt(fixtures.message(text, layout = Layout.NULL_SESSION_AEAD)))
+    }
+
+    @Test
+    fun `verify refuses an AEAD packet with a NULL session algorithm`() {
+        assertIs<Outcome.Error>(verify(fixtures.message(text, layout = Layout.NULL_SESSION_AEAD)))
+    }
+
+    @Test
+    fun `wrong passphrase preserves an existing verification destination`() {
+        input.writeText(fixtures.message(text))
+        output.writeText("existing contents")
+        val result = client.verifyAndDecryptFile(
+            input.absolutePath, output, recipient.secretPath, "wrong", listOf(sender.publicPath),
+        )
+
+        assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(result).cause)
+        assertEquals(true, output.exists())
+        assertEquals("existing contents", output.readText())
+    }
+
+    @Test
+    fun `lookup tries distinct signing keys under the same primary`() {
+        val ring = fixtures.ring("Signer", signingSubkey = true)
+        val message = fixtures.message(text, signers = listOf(ring))
+        val secret = PgpKeys.loadSecretKeyRing(recipient.secretPath)
+        val result = PgpHelper.decryptAndVerify(message.encodeToByteArray(), secret, recipient.password) { id ->
+            assertEquals(ring.signingId, id)
+            // Simulate an id collision within the certificate without generating colliding keys.
+            listOf(PgpHelper.SignerCandidate(ring.certificate, ring.certificate.publicKey), ring.candidate)
+        }
+        assertEquals(text, result.bytes.decodeToString())
+        assertEquals(ring.verified, result.signature)
+    }
+
+    @Test
+    fun `hashed issuer fingerprint excludes a key that verifies the signature`() {
+        val message = fixtures.signedWithMismatchedIssuerFingerprint(text)
+        val error = assertIs<Outcome.Error>(verify(message))
+        assertEquals(sender.signingId, assertIs<PgpFailure.SignerKeyNotFound>(error.cause).keyId)
     }
 
     @Test

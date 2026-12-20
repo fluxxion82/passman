@@ -244,6 +244,97 @@ class PgpCryptViewModelTest {
     }
 
     @Test
+    fun `editing the passphrase cancels verification and discards its result`() = runTest {
+        coEvery { getPgpKey.invoke(any()) } returns keyPair(withSecretKey = true)
+        val gate = CompletableDeferred<Unit>()
+        var finished = false
+        coEvery { decryptAndVerifyPgp.invoke(any()) } coAnswers {
+            try {
+                gate.await()
+                Outcome.Success(PgpDecryption("stale", verified))
+            } finally {
+                finished = true
+            }
+        }
+        val vm = newVm(CryptAction.DECRYPT_AND_VERIFY)
+        vm.onActionClick()
+        assertEquals(true, vm.isLoading.value)
+
+        vm.onPasswordChanged("replacement")
+        runCurrent()
+        val cancelledBeforeRelease = finished
+        gate.complete(Unit)
+        runCurrent()
+
+        assertEquals("", vm.outputText.value)
+        assertEquals(null, vm.signatureStatus.value)
+        assertEquals(false, vm.isLoading.value)
+        assertEquals(true, cancelledBeforeRelease)
+    }
+
+    @Test
+    fun `a second click leaves only one active verification`() = runTest {
+        coEvery { getPgpKey.invoke(any()) } returns keyPair(withSecretKey = true)
+        val gates = listOf(CompletableDeferred<Unit>(), CompletableDeferred<Unit>())
+        var calls = 0
+        val active = mutableSetOf<Int>()
+        coEvery { decryptAndVerifyPgp.invoke(any()) } coAnswers {
+            val index = calls++
+            active.add(index)
+            try {
+                gates[index].await()
+                Outcome.Success(PgpDecryption("result $index", verified))
+            } finally {
+                active.remove(index)
+            }
+        }
+        val vm = newVm(CryptAction.DECRYPT_AND_VERIFY)
+        vm.onActionClick()
+        assertEquals(setOf(0), active.toSet())
+        vm.onActionClick()
+        runCurrent()
+        val running = active.toSet()
+        val loading = vm.isLoading.value
+        // Finish newest first so a late first completion cannot overwrite its output.
+        gates.asReversed().forEach { it.complete(Unit) }
+        runCurrent()
+
+        assertEquals(1, running.size)
+        assertEquals(true, loading)
+        assertEquals("result ${running.single()}", vm.outputText.value)
+        assertEquals(false, vm.isLoading.value)
+    }
+
+    @Test
+    fun `loading follows the active job through input invalidation`() = runTest {
+        coEvery { getPgpKey.invoke(any()) } returns keyPair(withSecretKey = true)
+        val gate = CompletableDeferred<Unit>()
+        var active = false
+        coEvery { decryptPgp.invoke(any()) } coAnswers {
+            active = true
+            try {
+                gate.await()
+                Outcome.Success(PgpDecryption("stale", PgpSignatureStatus.Unsigned))
+            } finally {
+                active = false
+            }
+        }
+        val vm = newVm()
+        vm.onActionClick()
+        assertEquals(true, vm.isLoading.value)
+        vm.onInputTextChanged("changed")
+        runCurrent()
+        val stillRunning = active
+        val loading = vm.isLoading.value
+        gate.complete(Unit)
+        runCurrent()
+
+        assertEquals(stillRunning, loading)
+        assertEquals(false, stillRunning)
+        assertEquals(false, vm.isLoading.value)
+    }
+
+    @Test
     fun `a failed decrypt shows its message and falls back to an action sentence when blank`() = runTest {
         coEvery { getPgpKey.invoke(any()) } returns keyPair(withSecretKey = true)
         coEvery { decryptPgp.invoke(any()) } returns Outcome.Error("wrong passphrase", PgpFailure.WrongPassword)

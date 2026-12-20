@@ -183,6 +183,17 @@ class LocalPgpRepositoryTest {
     }
 
     @Test
+    fun verifyAndDecrypt_ignoresAnUnlistedSecondArmoredBlock() = runBlocking<Unit> {
+        val (sender, encrypted) = signForAlice()
+        publicRingFile.appendBytes(senderFile.readBytes())
+
+        assertEquals(publicRing.publicKey.keyID, repository.getKeys().single().publicKey.keyId)
+        val result = repository.verifyAndDecrypt(encrypted, secretRingFile.absolutePath, "test-password")
+        val error = assertIs<Outcome.Error>(result)
+        assertEquals(sender.keyID, assertIs<PgpFailure.SignerKeyNotFound>(error.cause).keyId)
+    }
+
+    @Test
     fun verifyAndDecrypt_ignoresTheSenderInAnotherAccount() = runBlocking<Unit> {
         val (sender, encrypted) = signForAlice()
         val otherAccount = File(localDir, "pgp/bob").apply { mkdirs() }

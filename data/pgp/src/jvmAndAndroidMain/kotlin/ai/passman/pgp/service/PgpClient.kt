@@ -349,14 +349,15 @@ class PgpClient(
     }
 
     private fun signerLookup(signerKeyPaths: List<String>): (Long) -> List<PgpHelper.SignerCandidate> = { keyId ->
-        signerKeyPaths.flatMap { path ->
+        val certificates = signerKeyPaths.flatMap { path ->
             val file = File(path)
-            catchingCancellable { PgpKeys.findSignersById(file, keyId) }.getOrElse {
+            catchingCancellable { PgpKeys.readCertificates(file) }.getOrElse {
                 // Parser exceptions can contain the path or bytes from the file.
                 KLogger.w { "Skipping unreadable PGP key file: ${file.name}" }
                 emptyList()
             }
         }
+        PgpHelper.signerCandidates(certificates, keyId)
     }
 
     fun verifyAndDecrypt(
@@ -386,20 +387,13 @@ class PgpClient(
         signerKeyPaths: List<String>,
     ): Outcome<PgpDecryption> {
         return catchingCancellable {
-            try {
-                val secretRing = PgpKeys.loadSecretKeyRing(privateKeyPath)
-                val result = PgpHelper.decryptAndVerify(
-                    File(encryptedFilePath).readBytes(), secretRing, keyPassword, signerLookup(signerKeyPaths),
-                )
-                durable.write(newFile) { it.write(result.bytes) }
-                Outcome.Success(PgpDecryption(newFile.absolutePath, result.signature))
-            } catch (t: Throwable) {
-                // The repository can reserve the output before verification even starts.
-                if (newFile.isFile && !newFile.delete()) {
-                    KLogger.w { "Could not remove failed PGP verification output" }
-                }
-                throw t
-            }
+            val secretRing = PgpKeys.loadSecretKeyRing(privateKeyPath)
+            val result = PgpHelper.decryptAndVerify(
+                File(encryptedFilePath).readBytes(), secretRing, keyPassword, signerLookup(signerKeyPaths),
+            )
+            // The writer owns the staging file. Only the repository knows if it reserved the target.
+            durable.write(newFile) { it.write(result.bytes) }
+            Outcome.Success(PgpDecryption(newFile.absolutePath, result.signature))
         }.getOrElse {
             KLogger.e(it) { "failed to decrypt and verify" }
             it.toPgpOutcome("failed to decrypt and verify", PgpFailure.DecryptAndVerifyFailure)

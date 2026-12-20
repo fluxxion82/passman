@@ -37,6 +37,7 @@ fun Throwable.toPgpOutcome(message: String, fallback: Failure): Outcome.Error {
         ?: return Outcome.Error(message, fallback)
     val failure = when (problem) {
         is SignerKeyNotFoundException -> PgpFailure.SignerKeyNotFound(problem.keyId)
+        is SignerKeyInvalidException -> PgpFailure.SignerKeyInvalid
         is SignatureMismatchException -> PgpFailure.SignatureMismatch
         is MessageNotSignedException -> PgpFailure.MessageNotSigned
         is NotEncryptedToKeyException -> PgpFailure.NotEncryptedToKey

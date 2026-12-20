@@ -10,6 +10,16 @@ class SignerKeyNotFoundException(val keyId: Long) : PgpMessageException(
         "Import the sender's public key to verify, or use Decrypt to read it unverified.",
 )
 
+class SignerKeyInvalidException(val reason: Reason) : PgpMessageException(reason.description) {
+    enum class Reason(val description: String) {
+        REVOKED("The key that signed this message has been revoked."),
+        BEFORE_KEY_CREATION("The signature is dated before the key that made it."),
+        KEY_EXPIRED("The key that signed this message had expired when it was signed."),
+        SIGNATURE_EXPIRED("This signature has expired."),
+        INVALID_BINDING("The signing key is not validly bound to an imported key."),
+    }
+}
+
 class SignatureMismatchException : PgpMessageException("The signature does not match this message.")
 
 class MessageNotSignedException : PgpMessageException("This message is not signed. Use Decrypt instead.")

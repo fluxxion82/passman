@@ -18,6 +18,7 @@ sealed class PgpFailure : Failure.FeatureFailure() {
     data object EncryptFailure : FeatureFailure()
     data object DecryptFailure : FeatureFailure()
     class SignerKeyNotFound(val keyId: Long) : FeatureFailure()
+    data object SignerKeyInvalid : FeatureFailure()
     data object SignatureMismatch : FeatureFailure()
     data object MessageNotSigned : FeatureFailure()
     data object NotEncryptedToKey : FeatureFailure()

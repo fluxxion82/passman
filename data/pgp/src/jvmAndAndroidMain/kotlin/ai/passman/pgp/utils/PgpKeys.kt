@@ -285,31 +285,30 @@ object PgpKeys {
         return null
     }
 
-    internal fun findSignersById(file: File, keyID: Long): List<PgpHelper.SignerCandidate> = buildList {
-        var foundRing = false
-        forEachCertificate(file) { ring ->
-            foundRing = true
-            for (key in ring.publicKeys) {
-                if (key.keyID == keyID) add(PgpHelper.SignerCandidate(ring, key))
-            }
-        }
+    internal fun readCertificates(file: File): List<PGPPublicKeyRing> = buildList {
+        forEachCertificate(file) { add(it) }
         // Some invalid files decode to an empty stream without a parser exception.
-        require(foundRing) { "No OpenPGP key ring in file" }
+        require(isNotEmpty()) { "No OpenPGP key ring in file" }
     }
 
     private inline fun forEachCertificate(file: File, visit: (PGPPublicKeyRing) -> Unit) {
         file.inputStream().use { raw ->
-            val input = PGPUtil.getDecoderStream(raw)
-            do {
-                // Armor reports EOF at each block boundary, even if another ring follows.
-                val factory = PGPObjectFactory(input, JcaKeyFingerprintCalculator())
-                while (true) {
-                    when (val packet = factory.nextObject() ?: break) {
-                        is PGPPublicKeyRing -> visit(packet)
-                        is PGPSecretKeyRing -> visit(packet.toCertificate())
+            // The account listing and import inspection stop at the first armor boundary.
+            val factory = PGPObjectFactory(PGPUtil.getDecoderStream(raw), JcaKeyFingerprintCalculator())
+            while (true) {
+                when (val packet = factory.nextObject() ?: break) {
+                    is PGPPublicKeyRing -> if (packet.publicKey.isMasterKey) visit(packet)
+                    is PGPSecretKeyRing -> {
+                        // toCertificate also includes public-only extras that the secret-key listing omits.
+                        val certificate = if (packet.extraPublicKeys.hasNext()) {
+                            PGPPublicKeyRing(packet.secretKeys.asSequence().map { it.publicKey }.toList())
+                        } else {
+                            packet.toCertificate()
+                        }
+                        if (certificate.publicKey.isMasterKey) visit(certificate)
                     }
                 }
-            } while (input is ArmoredInputStream && !input.isEndOfStream)
+            }
         }
     }
 

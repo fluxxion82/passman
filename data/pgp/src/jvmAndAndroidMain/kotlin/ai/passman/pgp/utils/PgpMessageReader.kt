@@ -10,11 +10,13 @@ import java.io.InputStream
 import java.io.OutputStream
 import org.bouncycastle.bcpg.BCPGInputStream
 import org.bouncycastle.bcpg.PacketTags
+import org.bouncycastle.bcpg.SymmetricKeyAlgorithmTags
 import org.bouncycastle.bcpg.UnsupportedPacketVersionException
 import org.bouncycastle.openpgp.*
 import org.bouncycastle.openpgp.operator.bc.BcKeyFingerprintCalculator
 import org.bouncycastle.openpgp.operator.jcajce.JcePBEDataDecryptorFactoryBuilder
 import org.bouncycastle.openpgp.operator.jcajce.JcePublicKeyDataDecryptorFactoryBuilder
+import org.bouncycastle.openpgp.operator.jcajce.JceSessionKeyDataDecryptorFactoryBuilder
 
 private const val MAX_COMPRESSION_DEPTH = 2
 
@@ -41,21 +43,29 @@ internal fun readPgpMessage(
     val entry = selectRecipient(entries, ring, allowPbe)
     if (!entry.isIntegrityProtected && !entry.isAEAD) throw UnprotectedMessageException()
 
-    val clear = when (entry) {
+    val session = when (entry) {
         is PGPPublicKeyEncryptedData -> {
             val key = PgpKeys.findSecretKey(ring, entry.keyIdentifier.keyId, passphrase)
                 ?: throw NotEncryptedToKeyException()
-            entry.getDataStream(
+            entry.getSessionKey(
                 JcePublicKeyDataDecryptorFactoryBuilder()
-                    .setProvider(BOUNCY_PROVIDER).setContentProvider(BOUNCY_PROVIDER).build(key),
+                    .setProvider(BOUNCY_PROVIDER).build(key),
             )
         }
-        is PGPPBEEncryptedData -> entry.getDataStream(
+        is PGPPBEEncryptedData -> entry.getSessionKey(
             JcePBEDataDecryptorFactoryBuilder().setProvider(BOUNCY_PROVIDER).build(passphrase.toCharArray()),
         )
         else -> throw NotEncryptedToKeyException()
     }
 
+    // BC can return the raw packet body for NULL, even when the packet advertises AEAD.
+    if (session.algorithm == SymmetricKeyAlgorithmTags.NULL) throw UnprotectedMessageException()
+    val decryptor = JceSessionKeyDataDecryptorFactoryBuilder().setProvider(BOUNCY_PROVIDER).build(session)
+    val clear = when (entry) {
+        is PGPPublicKeyEncryptedData -> entry.getDataStream(decryptor)
+        is PGPPBEEncryptedData -> entry.getDataStream(decryptor)
+        else -> throw NotEncryptedToKeyException()
+    }
     val signatures = readPackets(clear, out)
     // The root factory has reached EOF, including the final AEAD tag. Only MDC needs verify().
     if (!entry.isAEAD && !entry.verify()) throw PGPException("Message failed integrity check")

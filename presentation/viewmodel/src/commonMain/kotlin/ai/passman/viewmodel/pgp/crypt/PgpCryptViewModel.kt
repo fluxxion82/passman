@@ -12,7 +12,9 @@ import ai.passman.domain.settings.model.ShareFileKind
 import ai.passman.domain.settings.model.ShareFileRequest
 import ai.passman.viewmodel.base.BaseViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 
 open class PgpCryptViewModel(
@@ -79,6 +81,7 @@ open class PgpCryptViewModel(
     // An edit can be undone before a slow operation finishes, so comparing the current input
     // with the original input would still allow a stale result through.
     private var generation = 0L
+    private var activeJob: Job? = null
     private class CryptRun(val id: Long, val fileTarget: Boolean)
 
     private fun <T : Any> CryptRun.complete(outcome: Outcome<T>, fallback: String, onSuccess: (T) -> Unit) {
@@ -171,9 +174,10 @@ open class PgpCryptViewModel(
 
     fun onPasswordChanged(password: String) {
         viewModelScope.launch {
-            isError.emit(false)
-            errorMessage.emit(null)
-            keyPassword.emit(password)
+            if (activeJob != null) invalidateOutput()
+            isError.value = false
+            errorMessage.value = null
+            keyPassword.value = password
         }
     }
 
@@ -202,7 +206,11 @@ open class PgpCryptViewModel(
 
     fun onActionClick() {
         viewModelScope.launch {
+            // Two taps can arrive before the screen disables the action.
+            if (activeJob?.isActive == true) return@launch
             invalidateOutput()
+            val job = coroutineContext.job
+            activeJob = job
             val run = CryptRun(generation, isFileTarget.value)
             isLoading.value = true
             try {
@@ -215,7 +223,11 @@ open class PgpCryptViewModel(
                     CryptAction.DECRYPT_AND_VERIFY -> run.decryptAndVerify()
                 }
             } finally {
-                if (run.id == generation) isLoading.value = false
+                // Cancellation can finish after a replacement run has already started.
+                if (activeJob === job) {
+                    activeJob = null
+                    isLoading.value = false
+                }
             }
         }
     }
@@ -252,11 +264,11 @@ open class PgpCryptViewModel(
 
     private fun invalidateOutput() {
         generation++
+        activeJob?.cancel()
         outputText.value = ""
         signatureStatus.value = null
         outputFilePath.value = null
         pendingShare.value = null
-        isLoading.value = false
         isError.value = false
         errorMessage.value = null
     }
