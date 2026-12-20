@@ -67,7 +67,7 @@ jobs:
       # if-no-files-found: R8 writes missing_rules.txt only when rules are missing.
       - name: Upload R8 diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: r8-release-diagnostics
           path: apps/droid/build/outputs/mapping/release/
@@ -84,7 +84,7 @@ jobs:
 
       - name: Upload test reports
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-reports
           path: '**/build/reports/tests/**'
