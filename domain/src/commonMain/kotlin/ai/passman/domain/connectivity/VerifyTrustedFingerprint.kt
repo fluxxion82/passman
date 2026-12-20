@@ -10,9 +10,8 @@ import ai.passman.domain.settings.exception.TransferFailure
  * Gate a sync session on [device] still being a paired trusted device. Unknown device -> deny
  * (pairing is an explicit ceremony, never silent TOFU on the data path).
  *
- * The check is on [TrustedDevice.name] — the store's identity key — against the record the user
- * actually chose, not on a fresh address lookup. Nothing stops two pairings from holding the same
- * `lastHost` (re-pairing the same physical peer under a new name produces exactly that), so a
+ * The check is on [TrustedDevice.name] against the record the user actually chose, not on a
+ * fresh address lookup. An address edit can leave two pairings holding the same `lastHost`, so a
  * by-host lookup here could clear the session on the strength of a *different* record than the one
  * every later step of the session goes on to use. Checking the chosen record is the only reading
  * that matches what is about to be pinned, stamped and logged.

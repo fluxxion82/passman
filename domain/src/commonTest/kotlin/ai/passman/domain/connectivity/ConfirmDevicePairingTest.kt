@@ -13,8 +13,8 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 
-/** Which fields of a same-named predecessor a completed ceremony may inherit and which are another
- * device's. The ownership and replay halves live in `ManualPairingTest`, against the real store. */
+/** What a completed ceremony inherits from pairings that share its name or fingerprint.
+ * The ownership and replay halves live in `ManualPairingTest`, against the real store. */
 class ConfirmDevicePairingTest {
     private val peer = pairingBundle(0x22)
     private val replacedDevice = pairingBundle(0x33)
@@ -99,6 +99,67 @@ class ConfirmDevicePairingTest {
     }
 
     @Test
+    fun `re-pairing the same device under a new name replaces it and keeps its history`() = runTest {
+        val livePin = fingerprintService.fingerprintOf(peer.rsaSpki)
+        val previous = storedDevice(
+            fingerprint = livePin,
+            name = "desktop at home",
+            knownHosts = listOf("192.0.2.9", "198.51.100.4"),
+        )
+        trustedDevices.devices += previous
+
+        val confirmed = confirmAfterCeremony()
+
+        assertEquals(listOf(confirmed), trustedDevices.devices)
+        assertEquals(DEVICE_NAME, confirmed.name)
+        assertEquals(PAIRING_PEER_HOST, confirmed.lastHost)
+        assertEquals(previous.knownHosts, confirmed.knownHosts)
+        assertEquals(previous.lastSyncedAt, confirmed.lastSyncedAt)
+    }
+
+    @Test
+    fun `the new pairing keeps only ops allowed by every predecessor`() = runTest {
+        trustedDevices.devices += storedDevice(
+            fingerprint = fingerprintService.fingerprintOf(replacedDevice.rsaSpki),
+            allowedOps = setOf(SyncOps.PASSWORDS, SyncOps.PGP),
+        )
+        trustedDevices.devices += storedDevice(
+            fingerprint = fingerprintService.fingerprintOf(peer.rsaSpki),
+            name = "desktop at home",
+            allowedOps = setOf(SyncOps.PASSWORDS, SyncOps.KEYSTORE),
+        )
+
+        val confirmed = confirmAfterCeremony()
+
+        assertEquals(setOf(SyncOps.PASSWORDS), confirmed.allowedOps)
+    }
+
+    @Test
+    fun `duplicate pairings contribute distinct hosts in sync recency order up to the cap`() = runTest {
+        val livePin = fingerprintService.fingerprintOf(peer.rsaSpki)
+        val older = storedDevice(
+            fingerprint = livePin,
+            name = "desktop at home",
+            knownHosts = listOf("192.0.2.4", "192.0.2.2", "192.0.2.1"),
+        )
+        val newer = storedDevice(
+            fingerprint = livePin,
+            name = "desktop at work",
+            knownHosts = listOf("192.0.2.5", "192.0.2.4", "192.0.2.3"),
+        ).copy(lastSyncedAt = LAST_SYNCED_AT + 1)
+        trustedDevices.devices += listOf(older, newer)
+
+        val confirmed = confirmAfterCeremony()
+
+        assertEquals(
+            listOf("192.0.2.5", "192.0.2.4", "192.0.2.3", "192.0.2.2", "192.0.2.1")
+                .take(TrustedDevice.MAX_KNOWN_HOSTS),
+            confirmed.knownHosts,
+        )
+        assertEquals(newer.lastSyncedAt, confirmed.lastSyncedAt)
+    }
+
+    @Test
     fun `a device name of only whitespace is refused with the exchange left to spend`() = runTest {
         assertIs<Outcome.Success<PendingPairing>>(
             beginDevicePairing(BeginDevicePairing.Parameters(host = PAIRING_PEER_HOST)),
@@ -140,11 +201,12 @@ class ConfirmDevicePairingTest {
 
     private fun storedDevice(
         fingerprint: String,
+        name: String = DEVICE_NAME,
         knownHosts: List<String> = emptyList(),
         allowedOps: Set<String> = SyncOps.ALL,
         pairingSecurity: PairingSecurity = PairingSecurity.SignedHybridRequired,
     ) = TrustedDevice(
-        name = DEVICE_NAME,
+        name = name,
         fingerprint = fingerprint,
         lastHost = "192.0.2.9",
         knownHosts = knownHosts,

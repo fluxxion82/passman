@@ -432,9 +432,8 @@ class SyncOutcomeRecordingTest {
     /**
      * The device name on a log row used to be resolved from the row's host, with
      * `TrustedDevicesRepository.getByHost` - a first match over an address two pairings can share.
-     * Re-pairing the same physical peer under a new name is enough to produce that pair (same host,
-     * same fingerprint, two rows), and the log would then attribute the sync to whichever of them
-     * came first in the store rather than to the one the user tapped.
+     * Two different devices can end up at one address via `updateHost`. A first-match lookup
+     * would attribute the sync to whichever pairing came first in the store.
      *
      * The decoy is deliberately first here, so a resolution that still went through the host would
      * name it. Nothing in [RecordSyncOutcome] resolves anything any more, and this is what holds
@@ -480,8 +479,8 @@ class SyncOutcomeRecordingTest {
         const val SECOND_HOST = "192.168.1.77"
         val PAIRED_DEVICE = TrustedDevice(name = "laptop", fingerprint = "AA:BB:CC", lastHost = HOST)
 
-        /** The same physical peer re-paired under a new name: same host, same fingerprint, new row. */
-        val SAME_HOST_DECOY = TrustedDevice(name = "laptop-re-paired", fingerprint = "AA:BB:CC", lastHost = HOST)
+        /** A different device whose address can coincide with [PAIRED_DEVICE]'s via `updateHost`. */
+        val SAME_HOST_DECOY = TrustedDevice(name = "spare laptop", fingerprint = "11:22:33", lastHost = HOST)
     }
 
     // endregion

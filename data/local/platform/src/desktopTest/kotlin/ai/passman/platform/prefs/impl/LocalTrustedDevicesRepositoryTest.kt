@@ -91,6 +91,36 @@ class LocalTrustedDevicesRepositoryTest {
         assertEquals(listOf(phone), devices.getAll(), "a remove under one account must not reach into another")
     }
 
+    @Test
+    fun `adding the same peer under a new name replaces only its pairing`() = runBlocking {
+        val factory = NamedStores()
+        val preferences = SwitchableUser("ster")
+        val devices = repository(factory, preferences)
+        val owner = PairingOwner.current(preferences)
+        val rePairedLaptop = laptop.copy(name = "laptop at work", lastHost = "198.51.100.9")
+
+        assertTrue(devices.add(laptop, owner))
+        assertTrue(devices.add(phone, owner))
+        assertTrue(devices.add(rePairedLaptop, owner))
+
+        assertEquals(listOf(phone, rePairedLaptop), devices.getAll())
+    }
+
+    @Test
+    fun `adding a pairing matches fingerprints regardless of case and colons`() = runBlocking {
+        val factory = NamedStores()
+        val preferences = SwitchableUser("ster")
+        val devices = repository(factory, preferences)
+        val owner = PairingOwner.current(preferences)
+        val original = laptop.copy(fingerprint = "AA:BB:CC")
+        val rePairedLaptop = original.copy(name = "laptop at work", fingerprint = "aabbcc")
+
+        assertTrue(devices.add(original, owner))
+        assertTrue(devices.add(rePairedLaptop, owner))
+
+        assertEquals(listOf(rePairedLaptop), devices.getAll())
+    }
+
     /**
      * A peer answers on a different address on every network its owner takes it to, and one stored
      * `lastHost` is only ever right for the last one. `knownHosts` remembers the addresses a *pinned
@@ -215,9 +245,8 @@ class LocalTrustedDevicesRepositoryTest {
     }
 
     /**
-     * An address is not an identity, and this store never promised it was: [TrustedDevice] has no
-     * id, `add` dedupes on [TrustedDevice.name] alone, and re-pairing the same physical peer under
-     * a new name therefore leaves two rows holding the same `lastHost` *and* the same fingerprint.
+     * Two different devices can claim the same address. Their distinct fingerprints let both
+     * pairings coexist even when their `lastHost` values agree.
      *
      * `getByHost` used to answer such a host with `firstOrNull`, so callers that re-derived a device
      * from an address — the last-sync stamp, the mTLS SPKI pin, the sync log's device name — could
@@ -235,11 +264,10 @@ class LocalTrustedDevicesRepositoryTest {
         devices.add(laptop, PairingOwner.current(preferences))
         assertEquals(laptop, devices.getByHost(laptop.lastHost), "a single claimant still resolves")
 
-        // The same peer, re-paired under a different name: same host, same fingerprint, second row.
-        val rePairedLaptop = laptop.copy(name = "laptop-re-paired")
-        devices.add(rePairedLaptop, PairingOwner.current(preferences))
+        val phoneAtLaptopAddress = phone.copy(lastHost = laptop.lastHost)
+        devices.add(phoneAtLaptopAddress, PairingOwner.current(preferences))
         assertEquals(
-            listOf(laptop, rePairedLaptop),
+            listOf(laptop, phoneAtLaptopAddress),
             devices.getAll(),
             "precondition: nothing stops two pairings from claiming one address",
         )

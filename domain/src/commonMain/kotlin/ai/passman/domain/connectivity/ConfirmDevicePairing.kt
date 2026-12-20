@@ -51,18 +51,21 @@ class ConfirmDevicePairing(
             pendingPairingState.clear()
             return Outcome.Error("pending pairing bundle is invalid", TransferFailure.GeneralTransferFailure)
         }
-        // Match strictly by name — the store's identity key. A same-name record is a predecessor,
-        // not evidence of the same device: [sameDevice] hands over history, [previous] only narrows.
-        val previous = trustedDevices.getAll().firstOrNull { it.name == param.deviceName }
         val peerFingerprint = fingerprintService.fingerprintOf(peer.rsaSpki)
-        val sameDevice = previous?.takeIf { it.fingerprint == peerFingerprint }
+        // Every replaced pairing constrains the grant. Only this key's history belongs to the peer.
+        val predecessors = trustedDevices.getAll().filter {
+            it.name == param.deviceName || it.hasSameKeyAs(peerFingerprint)
+        }
+        val sameDevice = predecessors.filter { it.hasSameKeyAs(peerFingerprint) }
+            .sortedByDescending { it.lastSyncedAt }
         val device = TrustedDevice(
             name = param.deviceName,
             fingerprint = peerFingerprint,
             lastHost = pending.peerAddress,
-            knownHosts = sameDevice?.knownHosts ?: emptyList(),
-            lastSyncedAt = sameDevice?.lastSyncedAt ?: 0L,
-            allowedOps = previous?.allowedOps ?: SyncOps.ALL,
+            knownHosts = sameDevice.flatMap { it.knownHosts }.distinct().take(TrustedDevice.MAX_KNOWN_HOSTS),
+            lastSyncedAt = sameDevice.firstOrNull()?.lastSyncedAt ?: 0L,
+            allowedOps = predecessors.map { it.allowedOps }.reduceOrNull { grant, ops -> grant intersect ops }
+                ?: SyncOps.ALL,
             hybridPublicKey = Base64.Default.encode(peer.hybridPublicKey),
             mldsaPublicKey = Base64.Default.encode(peer.mldsaPublicKey),
             identityDigest = fingerprintService.fingerprintOf(peer.canonicalEncoding()),
