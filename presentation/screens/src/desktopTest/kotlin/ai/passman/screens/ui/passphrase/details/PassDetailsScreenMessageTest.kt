@@ -19,6 +19,9 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlinx.coroutines.launch
 
+// Allow time for real Swing dispatch and cold Compose frames on CI.
+private const val WAIT_TIMEOUT_MILLIS = 10_000L
+
 /**
  * Asserted only once the details destination has actually left the composition: that disposal is
  * what cancels a snackbar the screen showed itself, and so what the hoisted sink exists to survive.
@@ -60,8 +63,8 @@ class PassDetailsScreenMessageTest {
         }
 
         runOnIdle { nav.navigate("details") }
-        waitUntil { host.currentSnackbarData != null }
-        waitUntil { detailsDisposed }
+        waitUntil(timeoutMillis = WAIT_TIMEOUT_MILLIS) { host.currentSnackbarData != null }
+        waitUntil(timeoutMillis = WAIT_TIMEOUT_MILLIS) { detailsDisposed }
         repeat(3) { waitForIdle() }
 
         assertEquals("That entry could not be opened", host.currentSnackbarData?.visuals?.message)

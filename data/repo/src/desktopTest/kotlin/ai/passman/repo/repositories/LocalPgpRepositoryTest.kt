@@ -15,8 +15,10 @@ import ai.passman.domain.base.DefaultContextFacade
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.pgp.exception.PgpFailure
+import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.model.PgpKeyType
+import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.domain.pgp.model.SubKeyAction
 import ai.passman.domain.pgp.model.UserIdAction
 import ai.passman.domain.pgp.repository.PgpPreferences
@@ -39,6 +41,7 @@ import org.bouncycastle.bcpg.BCPGOutputStream
 import org.bouncycastle.bcpg.S2K
 import org.bouncycastle.bcpg.SecretKeyPacket
 import org.bouncycastle.bcpg.SymmetricKeyAlgorithmTags
+import org.bouncycastle.openpgp.PGPPublicKey
 import org.bouncycastle.openpgp.PGPPublicKeyRing
 import org.bouncycastle.openpgp.PGPUtil
 import org.bouncycastle.openpgp.PGPSecretKeyRing
@@ -57,6 +60,7 @@ class LocalPgpRepositoryTest {
 
     private val secretRingFile get() = File(pgpUserDir, "key_secret_ring.asc")
     private val publicRingFile get() = File(pgpUserDir, "key_public_ring.asc")
+    private val senderFile get() = File(localDir, "sender.asc")
 
     private class FakePlatform(private val localPath: File) : Platform() {
         override fun getLocalPath(): String = localPath.absolutePath
@@ -130,6 +134,78 @@ class LocalPgpRepositoryTest {
     @AfterTest
     fun tearDown() {
         localDir.deleteRecursively()
+    }
+
+    // Neither half of the sender's ring belongs to Alice until the test imports it.
+    private fun signForAlice(): Pair<PGPPublicKey, String> {
+        val generator = PgpKeys.createPgpKeyRingGenerator(
+            userId = "Sender <sender@example.com>",
+            algorithm = EDDSA,
+            length = 256,
+            expirationInSeconds = 0,
+            password = "sender-password",
+            s2kCount = 0x60,
+        )
+        val certificate = generator.generatePublicKeyRing()
+        val secret = File(localDir, "sender-secret.asc")
+        PgpKeys.saveSecretKeyRingToFile(generator.generateSecretKeyRing(), secret.absolutePath)
+        PgpKeys.savePublicKeyRingToFile(certificate, senderFile.absolutePath)
+        val encrypted = PgpClient().signAndEncrypt("hello", publicRingFile.absolutePath, secret.absolutePath, "sender-password")
+        return certificate.publicKey to assertIs<Outcome.Success<String>>(encrypted).value
+    }
+
+    @Test
+    fun verifyAndDecrypt_findsTheImportedSender() = runBlocking<Unit> {
+        val (sender, encrypted) = signForAlice()
+        assertIs<Outcome.Success<Unit>>(repository.importPgpFile(senderFile.absolutePath))
+        val input = File(localDir, "message.asc").apply { writeText(encrypted) }
+        val result = repository.verifyAndDecrypt(encrypted, secretRingFile.absolutePath, "test-password")
+        val file = repository.verifyAndDecryptFile(input.absolutePath, secretRingFile.absolutePath, "test-password")
+
+        val expected = PgpSignatureStatus.Verified(
+            sender.fingerprint.joinToString("") { "%02X".format(it) },
+            sender.keyID,
+            sender.userIDs.next(),
+        )
+        assertEquals(PgpDecryption("hello\n", expected), assertIs<Outcome.Success<PgpDecryption>>(result).value)
+        val saved = assertIs<Outcome.Success<PgpDecryption>>(file).value
+        assertEquals(expected, saved.signature)
+        assertEquals("hello\n", File(saved.output).readText())
+    }
+
+    @Test
+    fun verifyAndDecrypt_reportsTheMissingSender() = runBlocking<Unit> {
+        val (sender, encrypted) = signForAlice()
+        val result = repository.verifyAndDecrypt(encrypted, secretRingFile.absolutePath, "test-password")
+
+        val error = assertIs<Outcome.Error>(result)
+        assertEquals(sender.keyID, assertIs<PgpFailure.SignerKeyNotFound>(error.cause).keyId)
+    }
+
+    @Test
+    fun verifyAndDecrypt_ignoresAnUnlistedSecondArmoredBlock() = runBlocking<Unit> {
+        val (sender, encrypted) = signForAlice()
+        publicRingFile.appendBytes(senderFile.readBytes())
+
+        assertEquals(publicRing.publicKey.keyID, repository.getKeys().single().publicKey.keyId)
+        val result = repository.verifyAndDecrypt(encrypted, secretRingFile.absolutePath, "test-password")
+        val error = assertIs<Outcome.Error>(result)
+        assertEquals(sender.keyID, assertIs<PgpFailure.SignerKeyNotFound>(error.cause).keyId)
+    }
+
+    @Test
+    fun verifyAndDecrypt_ignoresTheSenderInAnotherAccount() = runBlocking<Unit> {
+        val (sender, encrypted) = signForAlice()
+        val otherAccount = File(localDir, "pgp/bob").apply { mkdirs() }
+        senderFile.copyTo(File(otherAccount, senderFile.name))
+        val input = File(localDir, "message.asc").apply { writeText(encrypted) }
+        val result = repository.verifyAndDecrypt(encrypted, secretRingFile.absolutePath, "test-password")
+        val file = repository.verifyAndDecryptFile(input.absolutePath, secretRingFile.absolutePath, "test-password")
+
+        for (outcome in listOf(result, file)) {
+            val error = assertIs<Outcome.Error>(outcome)
+            assertEquals(sender.keyID, assertIs<PgpFailure.SignerKeyNotFound>(error.cause).keyId)
+        }
     }
 
     /**

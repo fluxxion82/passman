@@ -16,9 +16,12 @@ import ai.passman.domain.pgp.EncryptAndSignPgp
 import ai.passman.domain.pgp.EncryptPgp
 import ai.passman.domain.pgp.GetPgpKey
 import ai.passman.domain.pgp.VerifyClearSignature
+import ai.passman.domain.pgp.exception.PgpFailure
+import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.PgpKeyType
+import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.domain.pgp.model.UserId
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.ShareFile
@@ -101,23 +104,44 @@ class CryptPlaintextIsNeverLoggedTest {
     }
 
     @Test
-    fun `a pgp encrypt, decrypt and clear-sign never reach a log sink`() = runTest {
+    fun `pgp encryption, decryption, verification and clear-signing never reach a log sink`() = runTest {
         coEvery { encryptPgp.invoke(any()) } returns Outcome.Success(SECRET)
-        coEvery { decryptPgp.invoke(any()) } returns Outcome.Success(SECRET)
+        val decrypted = PgpDecryption(SECRET, PgpSignatureStatus.Unchecked(listOf(7L)))
+        val verified = PgpDecryption(SECRET, PgpSignatureStatus.Verified("ABCD", 7L, "Sender"))
+        coEvery { decryptPgp.invoke(any()) } returns Outcome.Success(decrypted)
+        coEvery { decryptAndVerifyPgp.invoke(any()) } returns Outcome.Success(verified)
         coEvery { clearSign.invoke(any()) } returns Outcome.Success(SECRET)
 
-        for (action in listOf(CryptAction.ENCRYPT, CryptAction.DECRYPT, CryptAction.SIGN)) {
+        for (action in listOf(CryptAction.ENCRYPT, CryptAction.DECRYPT, CryptAction.DECRYPT_AND_VERIFY, CryptAction.SIGN)) {
             val vm = pgpVm(action)
+            vm.onPasswordChanged(PASSPHRASE)
             vm.onActionClick()
             assertEquals(SECRET, vm.outputText.value, "$action still has to produce the result")
+        }
+
+        assertTrue(SECRET !in Outcome.Success(verified).toString())
+        assertNothingLeaked()
+    }
+
+    @Test
+    fun `failed pgp decrypt and verify never log the input or passphrase`() = runTest {
+        coEvery { decryptPgp.invoke(any()) } returns Outcome.Error("Unlock failed.", PgpFailure.WrongPassword)
+        coEvery { decryptAndVerifyPgp.invoke(any()) } returns Outcome.Error("Signature mismatch.", PgpFailure.SignatureMismatch)
+
+        for (action in listOf(CryptAction.DECRYPT, CryptAction.DECRYPT_AND_VERIFY)) {
+            val vm = pgpVm(action)
+            vm.onInputTextChanged(SECRET)
+            vm.onPasswordChanged(PASSPHRASE)
+            vm.onActionClick()
+            assertTrue(vm.isError.value)
+            assertEquals("", vm.outputText.value)
         }
 
         assertNothingLeaked()
     }
 
     private fun assertNothingLeaked() {
-        val leaked = sink.messages.filter { it.contains(SECRET) }
-        assertTrue(leaked.isEmpty(), "crypt output reached the log sink: $leaked")
+        assertTrue(sink.messages.none { SECRET in it || PASSPHRASE in it }, "a secret reached the log sink")
     }
 
     private fun keystoreVm(action: CryptAction) = KeystoreCryptViewModel(
@@ -189,10 +213,13 @@ class CryptPlaintextIsNeverLoggedTest {
             properties: Map<String, String>?
         ) {
             message?.let { messages.add(it) }
+            throwable?.let { messages.add(it.stackTraceToString()) }
+            properties?.let { messages.add(it.toString()) }
         }
     }
 
     private companion object {
+        const val PASSPHRASE = "pgp-key-passphrase"
         const val SECRET = "correct-horse-battery-staple"
     }
 }

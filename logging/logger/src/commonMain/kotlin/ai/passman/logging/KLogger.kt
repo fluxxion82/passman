@@ -1,31 +1,32 @@
 package ai.passman.logging
 
 import ai.passman.logging.Logger.Priority
+import kotlin.concurrent.Volatile
 
 @Suppress("NOTHING_TO_INLINE", "TooManyFunctions")
 object KLogger {
     private var properties: Map<String, String>? = null
 
-    private var loggers = mutableListOf<Logger>()
+    // Each delivery sees one published snapshot. Concurrent writers can overwrite each other's changes.
+    @Volatile
+    private var loggers: List<Logger> = emptyList()
 
     private var explicitTag = Tag("")
 
     fun registerLoggers(logger: Logger, vararg other: Logger) {
-        loggers.add(logger)
-        loggers.addAll(other)
+        loggers = loggers + logger + other
     }
 
     fun registerLoggers(loggers: Collection<Logger>) {
-        KLogger.loggers.addAll(loggers)
+        KLogger.loggers = KLogger.loggers + loggers
     }
 
     fun unregisterLoggers(logger: Logger, vararg other: Logger) {
-        loggers.remove(logger)
-        loggers.removeAll(other)
+        loggers = loggers - logger - other
     }
 
     fun unregisterLoggers(loggers: Collection<Logger>) {
-        KLogger.loggers.removeAll(loggers)
+        KLogger.loggers = KLogger.loggers - loggers
     }
 
     fun v(message: () -> String) {
@@ -207,7 +208,8 @@ object KLogger {
         }
 
         val inferred = inferTag()
-        loggers.forEach {
+        val snapshot = loggers
+        snapshot.forEach {
             it.log(
                 priority = priority,
                 explicitTag = tag.explicit,

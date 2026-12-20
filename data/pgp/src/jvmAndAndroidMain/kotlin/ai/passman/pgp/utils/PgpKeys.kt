@@ -275,30 +275,41 @@ object PgpKeys {
          return null
     }
 
-    fun findPublicKeyById(path: String, keyID: Long): PGPPublicKey? {
-        val bytes = FileInputStream(File(path)).use { fis ->
-            PGPUtil.getDecoderStream(fis).use { ds ->
-                val baos = ByteArrayOutputStream()
-                ds.copyTo(baos)
-                baos.toByteArray()
-            }
+    fun findPublicKeyById(path: String, keyID: Long): PGPPublicKey? =
+        findSignerById(path, keyID)?.key
+
+    internal fun findSignerById(path: String, keyID: Long): PgpHelper.SignerCandidate? {
+        forEachCertificate(File(path)) { ring ->
+            ring.getPublicKey(keyID)?.let { return PgpHelper.SignerCandidate(ring, it) }
         }
-        val factory = PGPObjectFactory(bytes, JcaKeyFingerprintCalculator())
-        var o = factory.nextObject()
-        while (o != null) {
-            when (o) {
-                is PGPPublicKeyRing -> o.getPublicKey(keyID)?.let { return it }
-                is PGPSecretKeyRing -> o.getPublicKey(keyID)?.let { return it }
-                is PGPPublicKeyRingCollection -> o.getPublicKey(keyID)?.let { return it }
-                is PGPSecretKeyRingCollection -> {
-                    for (ring in o.keyRings) {
-                        (ring as PGPSecretKeyRing).getPublicKey(keyID)?.let { return it }
+        return null
+    }
+
+    internal fun readCertificates(file: File): List<PGPPublicKeyRing> = buildList {
+        forEachCertificate(file) { add(it) }
+        // Some invalid files decode to an empty stream without a parser exception.
+        require(isNotEmpty()) { "No OpenPGP key ring in file" }
+    }
+
+    private inline fun forEachCertificate(file: File, visit: (PGPPublicKeyRing) -> Unit) {
+        file.inputStream().use { raw ->
+            // The account listing and import inspection stop at the first armor boundary.
+            val factory = PGPObjectFactory(PGPUtil.getDecoderStream(raw), JcaKeyFingerprintCalculator())
+            while (true) {
+                when (val packet = factory.nextObject() ?: break) {
+                    is PGPPublicKeyRing -> if (packet.publicKey.isMasterKey) visit(packet)
+                    is PGPSecretKeyRing -> {
+                        // toCertificate also includes public-only extras that the secret-key listing omits.
+                        val certificate = if (packet.extraPublicKeys.hasNext()) {
+                            PGPPublicKeyRing(packet.secretKeys.asSequence().map { it.publicKey }.toList())
+                        } else {
+                            packet.toCertificate()
+                        }
+                        if (certificate.publicKey.isMasterKey) visit(certificate)
                     }
                 }
             }
-            o = factory.nextObject()
         }
-        return null
     }
 
     fun loadPublicKeys(path: String): PGPPublicKeyRingCollection {
