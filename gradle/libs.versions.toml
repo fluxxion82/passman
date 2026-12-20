@@ -60,7 +60,7 @@ koin = "4.2.2"
 ktor = "3.5.2"
 
 ## Crypto
-bouncy = "1.85"
+bouncy = "1.87"
 # bcprov-only patch release; fixes BigIntegers.intValueExact crash paths on old Android
 # (bc-java #2369). bcpg/bcpkix/bcutil have no 1.85.2 - mixed BC versions are upstream-normal.
 # strictly: otherwise a future `bouncy` bump would silently outrank this pin via bcpg's
