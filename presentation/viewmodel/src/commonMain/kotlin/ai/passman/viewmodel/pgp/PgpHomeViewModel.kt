@@ -51,13 +51,28 @@ open class PgpHomeViewModel(
     init {
         viewModelScope.launch {
             getAllKeys().collect { keyList ->
+                // Selection and navigation use numeric IDs. A refresh may change what an ID identifies.
+                val byId = keyList.groupBy { it.publicKey.keyId }
+                val previous = keys.value.associate { it.publicKey.keyId to it.publicKey.fingerprint }
+                selectedIds.value = selectedIds.value.filterTo(mutableSetOf()) { id ->
+                    val updated = byId[id]?.singleOrNull() ?: return@filterTo false
+                    previous[id] == updated.publicKey.fingerprint
+                }
                 keys.emit(keyList)
                 isLoading.emit(false)
             }
         }
     }
 
+    private fun ambiguous(key: PgpKeyPair): Boolean {
+        val matches = keys.value.filter { it.publicKey.keyId == key.publicKey.keyId }
+        if (matches.size <= 1 && matches.all { it.publicKey.fingerprint == key.publicKey.fingerprint }) return false
+        userMessages.trySend("This key ID no longer identifies one certificate. Check the imported keys.")
+        return true
+    }
+
     fun onKeyClicked(key: PgpKeyPair) {
+        if (ambiguous(key)) return
         if (inSelectionMode.value) {
             toggleSelect(key)
         } else {
@@ -72,6 +87,7 @@ open class PgpHomeViewModel(
     }
 
     fun toggleSelect(key: PgpKeyPair) {
+        if (ambiguous(key)) return
         val id = key.publicKey.keyId
         val current = selectedIds.value
         selectedIds.value = if (id in current) current - id else current + id

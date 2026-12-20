@@ -1,5 +1,6 @@
 package ai.passman.pgp.service
 
+import ai.passman.pgp.singleKeyRef
 import ai.passman.domain.base.model.Outcome
 import ai.passman.keys.model.RSA
 import ai.passman.pgp.BaseTest
@@ -20,10 +21,10 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
     fun `sign encrypt then verify decrypt round trip with app-generated key ring`() = runTest {
         val original = "hello from an app-generated PGP key ring"
 
-        when (val encrypted = client.signAndEncrypt(original, publicKeyPath, privateKeyPath, password)) {
+        when (val encrypted = client.signAndEncrypt(original, publicKeyPath.singleKeyRef(), privateKeyPath.singleKeyRef(), password)) {
             is Outcome.Success -> {
-                when (val decrypted = client.verifyAndDecrypt(encrypted.value, privateKeyPath, password, listOf(publicKeyPath))) {
-                    is Outcome.Success -> assertEquals("$original\n", decrypted.value.output)
+                when (val decrypted = client.verifyAndDecrypt(encrypted.value, privateKeyPath.singleKeyRef(), password, listOf(publicKeyPath))) {
+                    is Outcome.Success -> assertEquals(original, decrypted.value.output)
                     is Outcome.Error -> assertTrue(false, decrypted.message)
                 }
             }
@@ -36,9 +37,9 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
     fun `encrypt message then decrypt message round trip with app-generated key ring`() = runTest {
         val original = "encrypted message from an app-generated PGP key ring"
 
-        when (val encrypted = client.encryptPgpMessage(original, publicKeyPath)) {
+        when (val encrypted = client.encryptPgpMessage(original, publicKeyPath.singleKeyRef())) {
             is Outcome.Success -> {
-                when (val decrypted = client.decryptPgpMessage(encrypted.value, privateKeyPath, password)) {
+                when (val decrypted = client.decryptPgpMessage(encrypted.value, privateKeyPath.singleKeyRef(), password)) {
                     is Outcome.Success -> assertEquals(original, decrypted.value.output)
                     is Outcome.Error -> assertTrue(false, decrypted.message)
                 }
@@ -52,7 +53,7 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
     fun `clear sign then verify clear signature with app-generated key ring`() = runTest {
         val original = "clear signed message from an app-generated PGP key ring"
 
-        when (val signed = client.clearSign(original, privateKeyPath, password)) {
+        when (val signed = client.clearSign(original, privateKeyPath.singleKeyRef(), password)) {
             is Outcome.Success -> {
                 when (val verified = client.verifyClearSignature(signed.value, publicKeyPath)) {
                     is Outcome.Success -> assertTrue(verified.value == Unit)
@@ -68,7 +69,7 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
     fun `sign then verify signature with app-generated key ring`() = runTest {
         val original = "signed message from an app-generated PGP key ring"
 
-        when (val signed = client.sign(original, privateKeyPath, password, armor = true, digestName = "SHA256")) {
+        when (val signed = client.sign(original, privateKeyPath.singleKeyRef(), password, armor = true, digestName = "SHA256")) {
             is Outcome.Success -> {
                 when (val verified = client.verifySignature(signed.value, publicKeyPath)) {
                     is Outcome.Success -> assertTrue(verified.value == Unit)
@@ -87,9 +88,9 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
         val encryptedFile = File(keyDirectory, "encrypt-file-encrypted.asc")
         val decryptedFile = File(keyDirectory, "encrypt-file-decrypted.txt")
 
-        when (val encrypted = client.encryptPgpFile(plainFile.absolutePath, encryptedFile.absolutePath, publicKeyPath)) {
+        when (val encrypted = client.encryptPgpFile(plainFile.absolutePath, encryptedFile.absolutePath, publicKeyPath.singleKeyRef())) {
             is Outcome.Success -> {
-                when (val decrypted = client.decryptPgpFile(encrypted.value, decryptedFile.absolutePath, privateKeyPath, password)) {
+                when (val decrypted = client.decryptPgpFile(encrypted.value, decryptedFile.absolutePath, privateKeyPath.singleKeyRef(), password)) {
                     is Outcome.Success -> assertEquals(original, File(decrypted.value.output).readText())
                     is Outcome.Error -> assertTrue(false, decrypted.message)
                 }
@@ -105,7 +106,7 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
         val plainFile = File(keyDirectory, "clear-sign-file-plain.txt").apply { writeText(original) }
         val signedFile = File(keyDirectory, "clear-sign-file-signed.asc")
 
-        when (val signed = client.clearSignFile(plainFile.absolutePath, signedFile.absolutePath, privateKeyPath, password)) {
+        when (val signed = client.clearSignFile(plainFile.absolutePath, signedFile.absolutePath, privateKeyPath.singleKeyRef(), password)) {
             is Outcome.Success -> {
                 when (val verified = client.verifyClearSignatureFile(signed.value, publicKeyPath)) {
                     is Outcome.Success -> assertTrue(verified.value == Unit)
@@ -127,19 +128,19 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
         when (val encrypted = client.signAndEncryptFile(
             plainFile.absolutePath,
             encryptedFile.absolutePath,
-            publicKeyPath,
-            privateKeyPath,
+            publicKeyPath.singleKeyRef(),
+            privateKeyPath.singleKeyRef(),
             password,
         )) {
             is Outcome.Success -> {
                 when (val decrypted = client.verifyAndDecryptFile(
                     encrypted.value,
                     decryptedFile,
-                    privateKeyPath,
+                    privateKeyPath.singleKeyRef(),
                     password,
                     listOf(publicKeyPath),
                 )) {
-                    is Outcome.Success -> assertEquals("$original\n", File(decrypted.value.output).readText())
+                    is Outcome.Success -> assertEquals(original, File(decrypted.value.output).readText())
                     is Outcome.Error -> assertTrue(false, decrypted.message)
                 }
             }
@@ -152,9 +153,9 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
     fun `verify decrypt with wrong password fails for app-generated key ring`() = runTest {
         val original = "wrong password should not decrypt"
 
-        when (val encrypted = client.signAndEncrypt(original, publicKeyPath, privateKeyPath, password)) {
+        when (val encrypted = client.signAndEncrypt(original, publicKeyPath.singleKeyRef(), privateKeyPath.singleKeyRef(), password)) {
             is Outcome.Success -> {
-                when (val decrypted = client.verifyAndDecrypt(encrypted.value, privateKeyPath, "wrong-password", listOf(publicKeyPath))) {
+                when (val decrypted = client.verifyAndDecrypt(encrypted.value, privateKeyPath.singleKeyRef(), "wrong-password", listOf(publicKeyPath))) {
                     is Outcome.Success -> assertTrue(false, "Expected decryption with a wrong password to fail")
                     is Outcome.Error -> assertTrue(decrypted.message.isNotEmpty())
                 }
@@ -172,9 +173,9 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
         try {
             val otherPrivateKeyPath = writeKeyRingPair(otherKeyDirectory, "other", password).secretPath
 
-            when (val encrypted = client.signAndEncrypt(original, publicKeyPath, privateKeyPath, password)) {
+            when (val encrypted = client.signAndEncrypt(original, publicKeyPath.singleKeyRef(), privateKeyPath.singleKeyRef(), password)) {
                 is Outcome.Success -> {
-                    when (val decrypted = client.verifyAndDecrypt(encrypted.value, otherPrivateKeyPath, password, listOf(publicKeyPath))) {
+                    when (val decrypted = client.verifyAndDecrypt(encrypted.value, otherPrivateKeyPath.singleKeyRef(), password, listOf(publicKeyPath))) {
                         is Outcome.Success -> assertTrue(false, "Expected decryption with a non-recipient key to fail")
                         is Outcome.Error -> assertTrue(decrypted.message.isNotEmpty())
                     }
@@ -189,7 +190,7 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
 
     @Test
     fun `decrypt message with garbage input fails for app-generated key ring`() = runTest {
-        when (val decrypted = client.decryptPgpMessage("not an encrypted PGP message", privateKeyPath, password)) {
+        when (val decrypted = client.decryptPgpMessage("not an encrypted PGP message", privateKeyPath.singleKeyRef(), password)) {
             is Outcome.Success -> assertTrue(false, "Expected garbage input to fail decryption")
             is Outcome.Error -> assertTrue(decrypted.message.isNotEmpty())
         }

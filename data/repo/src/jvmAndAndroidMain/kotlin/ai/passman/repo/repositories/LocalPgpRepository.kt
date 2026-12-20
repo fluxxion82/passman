@@ -116,9 +116,9 @@ internal class LocalPgpRepository(
         readKeyEntries(user.userName).forEach { entry ->
             val key = entry.key
             if (key.type == PgpKeyType.Secret) {
-                secretKeys[key.keyId.toString()] = key
+                secretKeys[key.fingerprint] = key
             } else {
-                val existing = publicKeys[key.keyId.toString()]
+                val existing = publicKeys[key.fingerprint]
                 // A public entry whose file actually contained a PGPPublicKeyRing must never be
                 // displaced by the public half synthesized from a secret ring: the entry's path
                 // is what share flows hand out. Only when no public ring file exists does the
@@ -126,20 +126,27 @@ internal class LocalPgpRepository(
                 // the same provenance the FIRST file in name order wins, matching how
                 // getPublicKeyPath picks a file, so details and share agree on the same file.
                 if (existing == null || (entry.fromPublicRing && !existing.fromPublicRing)) {
-                    publicKeys[key.keyId.toString()] = entry
+                    publicKeys[key.fingerprint] = entry
                 }
             }
         }
 
+        val certificates = accountCertificates(user.userName)
         publicKeys.forEach { (_, entry) ->
             val publicKey = entry.key
-            secretKeys.values.find { it.keyId == publicKey.keyId }?.let { secretKey ->
-                pairedKeys.add(PgpKeyPair(publicKey, secretKey))
+            secretKeys[publicKey.fingerprint]?.let { secretKey ->
+                val canSign = catchingCancellable {
+                    PgpKeys.readSecretKey(PgpKeyRef(secretKey.path, publicKey.fingerprint), certificates)
+                }.isSuccess
+                pairedKeys.add(PgpKeyPair(publicKey, secretKey, canSign = canSign))
             } ?: pairedKeys.add(PgpKeyPair(publicKey = publicKey, secretKey = null))
         }
 
         pairedKeys
     }
+
+    private fun List<RingEntry>.ambiguousId(keyId: Long): Boolean =
+        asSequence().map { it.key }.filter { it.keyId == keyId }.map { it.fingerprint }.distinct().take(2).count() > 1
 
     override suspend fun getPublicKeyPath(keyId: Long): Outcome<String> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
@@ -151,6 +158,9 @@ internal class LocalPgpRepository(
             // whole file is what gets shared, so any file that also produced a Secret entry is
             // out. If no clean public ring file carries this key, fail rather than fall back.
             val entries = readKeyEntries(user.userName)
+            if (entries.ambiguousId(keyId)) {
+                return@withContext Outcome.Error("Multiple keys share this ID", PgpFailure.SharePublicKeyFailure)
+            }
             val secretPaths = entries.filter { it.key.type == PgpKeyType.Secret }.map { it.key.path }.toSet()
             entries
                 .firstOrNull { it.fromPublicRing && it.key.keyId == keyId && it.key.path !in secretPaths }
@@ -179,6 +189,9 @@ internal class LocalPgpRepository(
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
                 val user = userPreferences.getUser() as AppUser.LoggedIn
+                if (readKeyEntries(user.userName).ambiguousId(keyId)) {
+                    return@withContext Outcome.Error("Multiple keys share this ID", PgpFailure.ExportPrivateKeyFailure)
+                }
                 val files = keyFiles(user.userName)
                 var refusedSharedFile = false
                 for (file in files) {
@@ -289,7 +302,29 @@ internal class LocalPgpRepository(
             }
 
     override suspend fun getKey(keyId: Long): PgpKeyPair? = withContext(coroutinesContextFacade.io) {
-        getKeys().find { key -> key.publicKey.keyId == keyId }
+        getKeys().singleOrNull { key -> key.publicKey.keyId == keyId }
+    }
+
+    override suspend fun getPreferredSigningKeyId(): Long? = withContext(coroutinesContextFacade.io) {
+        catchingCancellable {
+            val user = userPreferences.getUser() as AppUser.LoggedIn
+            pgpPreferences.getPreferredSigningKeyId(user.userName)
+        }.getOrElse {
+            KLogger.w { "Failed to read the preferred signing key" }
+            null
+        }
+    }
+
+    override suspend fun setPreferredSigningKeyId(keyId: Long) {
+        withContext(coroutinesContextFacade.io) {
+            // A preference write must not turn a completed encryption into a failure.
+            catchingCancellable {
+                val user = userPreferences.getUser() as AppUser.LoggedIn
+                pgpPreferences.setPreferredSigningKeyId(user.userName, keyId)
+            }.onFailure {
+                KLogger.w { "Failed to remember the preferred signing key" }
+            }
+        }
     }
 
     override suspend fun createPgpKey(
@@ -359,30 +394,31 @@ internal class LocalPgpRepository(
 
     }
 
-    override suspend fun encryptPgpMessage(plainText: String, publicKeyPath: String): Outcome<String> =
+    override suspend fun encryptPgpMessage(plainText: String, recipient: PgpKeyRef): Outcome<String> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
-                pgpClient.encryptPgpMessage(plainText, publicKeyPath)
+                pgpClient.encryptPgpMessage(plainText, recipient, accountCertificates())
             }.onFailure {
                 KLogger.e(it) { "failed to encrypt message" }
             }.getOrNull() ?: Outcome.Error("failed to encrypt message", PgpFailure.EncryptFailure)
         }
 
-    override suspend fun encryptPgpFile(filePath: String, publicKeyPath: String): Outcome<String> =
+    override suspend fun encryptPgpFile(filePath: String, recipient: PgpKeyRef): Outcome<String> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
+                val certificates = accountCertificates()
                 outputFor(filePath, "encrypted") { newFile ->
-                    pgpClient.encryptPgpFile(filePath, newFile.absolutePath, publicKeyPath)
+                    pgpClient.encryptPgpFile(filePath, newFile.absolutePath, recipient, certificates)
                 }
             }.onFailure {
                 KLogger.e(it) { "failed to encrypt file" }
             }.getOrNull() ?: Outcome.Error("failed to encrypt file", PgpFailure.EncryptFailure)
         }
 
-    override suspend fun decryptPgpMessage(encryptedText: String, secretKeyPath: String, keyPassword: String): Outcome<PgpDecryption> =
+    override suspend fun decryptPgpMessage(encryptedText: String, recipient: PgpKeyRef, keyPassword: String): Outcome<PgpDecryption> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
-                pgpClient.decryptPgpMessage(encryptedText, secretKeyPath, keyPassword)
+                pgpClient.decryptPgpMessage(encryptedText, recipient, keyPassword)
             }.getOrElse {
                 KLogger.e(it) { "failed to decrypt message" }
                 Outcome.Error("failed to decrypt message", PgpFailure.DecryptFailure)
@@ -391,13 +427,13 @@ internal class LocalPgpRepository(
 
     override suspend fun decryptPgpFile(
         encryptedFilePath: String,
-        secretKeyPath: String,
+        recipient: PgpKeyRef,
         keyPassword: String
     ): Outcome<PgpDecryption> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
                 outputFor(encryptedFilePath, "decrypted") { newFile ->
-                    pgpClient.decryptPgpFile(encryptedFilePath, newFile.absolutePath, secretKeyPath, keyPassword)
+                    pgpClient.decryptPgpFile(encryptedFilePath, newFile.absolutePath, recipient, keyPassword)
                 }
             }.getOrElse {
                 KLogger.e(it) { "failed to decrypt file" }
@@ -405,10 +441,10 @@ internal class LocalPgpRepository(
             }
         }
 
-    override suspend fun clearSign(plainText: String, privateKeyPath: String, keyPassword: String): Outcome<String> =
+    override suspend fun clearSign(plainText: String, signer: PgpKeyRef, keyPassword: String): Outcome<String> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
-                pgpClient.clearSign(plainText, privateKeyPath, keyPassword)
+                pgpClient.clearSign(plainText, signer, keyPassword, accountCertificates())
             }.getOrElse {
                 KLogger.e(it) { "failed to clear sign" }
                 Outcome.Error("clear sign failure", PgpFailure.SignFailure)
@@ -417,13 +453,14 @@ internal class LocalPgpRepository(
 
     override suspend fun clearSignFile(
         plainFilePath: String,
-        privateKeyPath: String,
+        signer: PgpKeyRef,
         keyPassword: String
     ): Outcome<String> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
+                val certificates = accountCertificates()
                 outputFor(plainFilePath, "signed") { newFile ->
-                    pgpClient.clearSignFile(plainFilePath, newFile.absolutePath, privateKeyPath, keyPassword)
+                    pgpClient.clearSignFile(plainFilePath, newFile.absolutePath, signer, keyPassword, certificates)
                 }
             }.getOrElse {
                 KLogger.e(it) { "failed to clear sign file" }
@@ -433,12 +470,12 @@ internal class LocalPgpRepository(
 
     override suspend fun sign(
         plainText: String,
-        privateKeyPath: String,
+        signer: PgpKeyRef,
         passPhrase: String,
         armor: Boolean,
         digestName: String
     ): Outcome<String> = withContext(coroutinesContextFacade.io) {
-        pgpClient.sign(plainText, privateKeyPath, passPhrase, armor, digestName)
+        pgpClient.sign(plainText, signer, passPhrase, armor, digestName, accountCertificates())
     }
 
     override suspend fun verifyClearSignature(encryptedText: String, publicKeyPath: String): Outcome<Unit> =
@@ -470,12 +507,12 @@ internal class LocalPgpRepository(
 
     override suspend fun signAndEncrypt(
         plainText: String,
-        publicKeyPath: String,
-        privateKeyPath: String,
+        recipient: PgpKeyRef,
+        signer: PgpKeyRef,
         keyPassword: String
     ): Outcome<String> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
-            pgpClient.signAndEncrypt(plainText, publicKeyPath, privateKeyPath, keyPassword)
+            pgpClient.signAndEncrypt(plainText, recipient, signer, keyPassword, accountCertificates())
         }.getOrElse {
             KLogger.e(it) { "failed to sign and encrypt" }
             Outcome.Error("failed to sign and encrypt", PgpFailure.SignAndEncryptFailure)
@@ -484,18 +521,20 @@ internal class LocalPgpRepository(
 
     override suspend fun signAndEncryptFile(
         plainFilePath: String,
-        publicKeyPath: String,
-        privateKeyPath: String,
+        recipient: PgpKeyRef,
+        signer: PgpKeyRef,
         keyPassword: String
     ): Outcome<String> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
+            val certificates = accountCertificates()
             outputFor(plainFilePath, "encrypted_signed") { newFile ->
                 pgpClient.signAndEncryptFile(
                     plainFilePath = plainFilePath,
                     newFilePath = newFile.absolutePath,
-                    publicKeyPath = publicKeyPath,
-                    privateKeyPath = privateKeyPath,
+                    recipient = recipient,
+                    signer = signer,
                     keyPassword = keyPassword,
+                    account = certificates,
                 )
             }
         }.getOrElse {
@@ -504,6 +543,14 @@ internal class LocalPgpRepository(
         }
     }
 
+    private fun accountCertificates(userName: String): List<PGPPublicKeyRing> =
+        keyFiles(userName).flatMap { file ->
+            catchingCancellable { PgpKeys.readCertificates(file) }.getOrElse { emptyList() }
+        }
+
+    private suspend fun accountCertificates(): List<PGPPublicKeyRing> =
+        accountCertificates((userPreferences.getUser() as AppUser.LoggedIn).userName)
+
     private suspend fun signerKeyPaths(): List<String> {
         val user = userPreferences.getUser() as AppUser.LoggedIn
         return keyFiles(user.userName).map { it.absolutePath }
@@ -511,11 +558,11 @@ internal class LocalPgpRepository(
 
     override suspend fun verifyAndDecrypt(
         encryptedText: String,
-        privateKeyPath: String,
+        recipient: PgpKeyRef,
         keyPassword: String,
     ): Outcome<PgpDecryption> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
-            pgpClient.verifyAndDecrypt(encryptedText, privateKeyPath, keyPassword, signerKeyPaths())
+            pgpClient.verifyAndDecrypt(encryptedText, recipient, keyPassword, signerKeyPaths())
         }.getOrElse {
             KLogger.e(it) { "failed to decrypt and verify" }
             Outcome.Error("failed to decrypt and verify", PgpFailure.DecryptAndVerifyFailure)
@@ -524,13 +571,13 @@ internal class LocalPgpRepository(
 
     override suspend fun verifyAndDecryptFile(
         encryptedFilePath: String,
-        privateKeyPath: String,
+        recipient: PgpKeyRef,
         keyPassword: String,
     ): Outcome<PgpDecryption> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
             val paths = signerKeyPaths()
             outputFor(encryptedFilePath, "decrypted_verified") { newFile ->
-                pgpClient.verifyAndDecryptFile(encryptedFilePath, newFile, privateKeyPath, keyPassword, paths)
+                pgpClient.verifyAndDecryptFile(encryptedFilePath, newFile, recipient, keyPassword, paths)
             }
         }.getOrElse {
             KLogger.e(it) { "failed to decrypt and verify file" }
@@ -885,10 +932,13 @@ internal class LocalPgpRepository(
             // strength of that answer - read and delete both inside, or a sync could replace a ring
             // between the two and the delete would remove a file nobody inspected.
             inKeyDirectory(user.userName) {
-                keyFiles(user.userName).forEach { file ->
-                    val primaries = catchingCancellable { processKeyRing(file.absolutePath, file.name) }
-                        .getOrElse { emptyList() }
-                        .map { it.key }
+                val entries = readKeyEntries(user.userName)
+                if (entries.ambiguousId(keyId)) {
+                    return@inKeyDirectory Outcome.Error("Multiple keys share this ID", PgpFailure.DeleteKeyPairFailure)
+                }
+                entries.groupBy { it.key.path }.forEach { (path, fileEntries) ->
+                    val file = File(path)
+                    val primaries = fileEntries.map { it.key }
                     if (primaries.none { it.keyId == keyId }) return@forEach
                     if (primaries.any { it.keyId != keyId }) {
                         // Mixed-ring file (e.g. an imported collection): deleting the whole file would
@@ -898,11 +948,11 @@ internal class LocalPgpRepository(
                     }
                     if (file.delete()) deletedAny = true
                 }
-            }
-            if (deletedAny) {
-                Outcome.Success(Unit)
-            } else {
-                Outcome.Error("key not found", PgpFailure.DeleteKeyPairFailure)
+                if (deletedAny) {
+                    Outcome.Success(Unit)
+                } else {
+                    Outcome.Error("key not found", PgpFailure.DeleteKeyPairFailure)
+                }
             }
         }.onFailure {
             KLogger.e(it) { "failed to delete key pair" }

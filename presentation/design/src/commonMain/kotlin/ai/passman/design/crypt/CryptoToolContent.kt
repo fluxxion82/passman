@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -64,7 +66,7 @@ fun CryptoToolContent(
     toolSet: ToolSet,
     action: CryptAction,
     availableActions: List<CryptAction> = CryptAction.entries.toList(),
-    keyAlgorithm: KeystoreKeyAlgorithm,
+    keyAlgorithm: KeystoreKeyAlgorithm? = null,
     isFileTarget: Boolean,
     keyName: String,
     keyAlias: String,
@@ -103,13 +105,33 @@ fun CryptoToolContent(
      * way in, exactly as before.
      */
     onUseSavedPassword: (() -> Unit)? = null,
+    /** Signer choices for Encrypt and sign. An empty list hides the picker. */
+    signingKeyLabels: List<String> = emptyList(),
+    /** Index in [signingKeyLabels], or -1 when no signer is selected. */
+    selectedSigningKeyIndex: Int = -1,
+    /** Resets password visibility even when a new certificate occupies the same index. */
+    selectedSignerFingerprint: String? = null,
+    /** Receives the index of the signer chosen from [signingKeyLabels]. */
+    onSigningKeySelected: (Int) -> Unit = {},
+    /** Enables both the action button and keyboard submission when the tool is idle. */
+    actionEnabled: Boolean = true,
 ) {
-    var passwordVisibility by remember { mutableStateOf(false) }
+    val signing = toolSet == ToolSet.PGP && action == CryptAction.ENCRYPT_AND_SIGN
+    var passwordVisibility by remember(action, keyFingerprint, selectedSignerFingerprint.takeIf { signing }) {
+        mutableStateOf(false)
+    }
     val selectedBaseAction = action.baseAction()
+    val showSigner = signing && signingKeyLabels.isNotEmpty()
+    val canExecute = actionEnabled && !isLoading
     val scrollState = rememberScrollState()
+    val noticeRequester = remember { BringIntoViewRequester() }
 
     LaunchedEffect(outputData.isNotEmpty(), outputNotice, errorMessage) {
-        if (outputData.isNotEmpty() || outputNotice != null || errorMessage != null) {
+        if (outputNotice != null) {
+            // Show as much of the output as fits below the signature status, even with the IME open.
+            scrollState.scrollTo(scrollState.maxValue)
+            noticeRequester.bringIntoView()
+        } else if (outputData.isNotEmpty() || errorMessage != null) {
             scrollState.animateScrollTo(scrollState.maxValue)
         }
     }
@@ -123,11 +145,15 @@ fun CryptoToolContent(
             // Enter in the multiline message/signature fields still inserts a newline — those
             // fields consume the key before this post handler; only single-line fields submit.
             .formKeyboardNavigation(
-                onSubmit = { if (!isLoading) { onExecuteAction(); true } else false },
+                onSubmit = {
+                    if (canExecute) onExecuteAction()
+                    canExecute
+                },
             ),
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
         KeyIdentityHeader(
+            showRecipient = signing,
             toolSet = toolSet,
             keyAlgorithm = keyAlgorithm,
             keyName = keyName,
@@ -152,15 +178,16 @@ fun CryptoToolContent(
             }
 
             selectedBaseAction.combinedAction()?.let { combinedAction ->
+                val canToggle = combinedAction in availableActions || action == combinedAction
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(
                         checked = action == combinedAction,
-                        onCheckedChange = if (combinedAction in availableActions) {
+                        onCheckedChange = if (canToggle) {
                             { checked -> onActionSelected(if (checked) combinedAction else selectedBaseAction) }
                         } else {
                             null
                         },
-                        enabled = combinedAction in availableActions,
+                        enabled = canToggle,
                     )
                     Text(
                         text = when (selectedBaseAction) {
@@ -230,12 +257,25 @@ fun CryptoToolContent(
                 )
             }
 
-            if (action.requiresPassword()) {
+            if (signing && !showSigner) {
+                Text("No signing key is available. Choose another key or turn off Also sign.")
+            } else if (action.requiresPassword()) {
+                val signerLabel = if (showSigner) signingKeyLabels.getOrNull(selectedSigningKeyIndex) else null
+                if (showSigner) {
+                    DropdownField(
+                        modifier = Modifier.fillMaxWidth(),
+                        label = "Sign with",
+                        value = signerLabel.orEmpty(),
+                        items = signingKeyLabels,
+                        selectedIndex = selectedSigningKeyIndex,
+                        onItemSelected = { index, _ -> onSigningKeySelected(index) },
+                    )
+                }
                 OutlinedTextField(
                     value = password,
                     onValueChange = onPasswordChanged,
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Passphrase") },
+                    label = { Text(if (signerLabel == null) "Passphrase" else "Passphrase for $signerLabel") },
                     singleLine = true,
                     isError = isError,
                     colors = passmanTextFieldColors(),
@@ -268,7 +308,7 @@ fun CryptoToolContent(
             PassmanPrimaryButton(
                 onClick = onExecuteAction,
                 modifier = Modifier.fillMaxWidth(),
-                enabled = !isLoading,
+                enabled = canExecute,
             ) {
                 if (isLoading) {
                     CircularProgressIndicator(
@@ -317,7 +357,7 @@ fun CryptoToolContent(
                 color = MaterialTheme.colorScheme.secondaryContainer,
                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                 shape = MaterialTheme.shapes.small,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().bringIntoViewRequester(noticeRequester),
             ) {
                 Text(
                     text = notice,
@@ -376,8 +416,9 @@ fun CryptoToolContent(
 
 @Composable
 private fun KeyIdentityHeader(
+    showRecipient: Boolean,
     toolSet: ToolSet,
-    keyAlgorithm: KeystoreKeyAlgorithm,
+    keyAlgorithm: KeystoreKeyAlgorithm?,
     keyName: String,
     keyAlias: String,
     keyFingerprint: String,
@@ -386,6 +427,9 @@ private fun KeyIdentityHeader(
     onUserIdSelected: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (showRecipient) {
+            Text(text = "Recipient", style = MaterialTheme.typography.labelLarge)
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -404,11 +448,13 @@ private fun KeyIdentityHeader(
                     )
                 }
             }
-            Badge(
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            ) {
-                Text(text = keyAlgorithm.name, style = MaterialTheme.typography.labelSmall)
+            if (toolSet == ToolSet.KEYSTORE && keyAlgorithm != null) {
+                Badge(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                ) {
+                    Text(text = keyAlgorithm.name, style = MaterialTheme.typography.labelSmall)
+                }
             }
         }
 

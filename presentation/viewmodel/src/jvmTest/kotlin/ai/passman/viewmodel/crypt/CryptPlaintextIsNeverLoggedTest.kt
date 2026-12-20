@@ -14,7 +14,10 @@ import ai.passman.domain.pgp.DecryptAndVerify
 import ai.passman.domain.pgp.DecryptPgp
 import ai.passman.domain.pgp.EncryptAndSignPgp
 import ai.passman.domain.pgp.EncryptPgp
+import ai.passman.domain.pgp.GetAllPgpKeys
 import ai.passman.domain.pgp.GetPgpKey
+import ai.passman.domain.pgp.GetPreferredSigningKey
+import ai.passman.domain.pgp.RememberSigningKey
 import ai.passman.domain.pgp.VerifyClearSignature
 import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpDecryption
@@ -38,6 +41,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -59,6 +63,9 @@ class CryptPlaintextIsNeverLoggedTest {
     private val verifySignatureKeystore: VerifySignatureKeystore = mockk(relaxed = true)
 
     private val getPgpKey: GetPgpKey = mockk(relaxed = true)
+    private val getAllPgpKeys: GetAllPgpKeys = mockk()
+    private val getPreferredSigningKey: GetPreferredSigningKey = mockk()
+    private val rememberSigningKey: RememberSigningKey = mockk(relaxed = true)
     private val encryptPgp: EncryptPgp = mockk(relaxed = true)
     private val encryptAndSignPgp: EncryptAndSignPgp = mockk(relaxed = true)
     private val decryptPgp: DecryptPgp = mockk(relaxed = true)
@@ -79,6 +86,8 @@ class CryptPlaintextIsNeverLoggedTest {
             keyAlgorithm = KeystoreKeyAlgorithm.RSA,
         )
         coEvery { getPgpKey.invoke(any()) } returns pgpKeyPair()
+        coEvery { getAllPgpKeys.invoke(Unit) } returns flowOf(emptyList())
+        coEvery { getPreferredSigningKey.invoke(Unit) } returns null
     }
 
     @AfterTest
@@ -164,6 +173,9 @@ class CryptPlaintextIsNeverLoggedTest {
         initialAction = action,
         initialFileTarget = false,
         getPgpKey = getPgpKey,
+        getAllPgpKeys = getAllPgpKeys,
+        getPreferredSigningKey = getPreferredSigningKey,
+        rememberSigningKey = rememberSigningKey,
         encryptPgp = encryptPgp,
         encryptAndSignPgp = encryptAndSignPgp,
         decryptPgp = decryptPgp,

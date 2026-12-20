@@ -5,13 +5,14 @@ import ai.passman.design.dialog.ConfirmShareDialog
 import ai.passman.design.crypt.model.ToolSet
 import ai.passman.design.pgp.longToHex
 import ai.passman.screens.ui.password.rememberSavedPasswordPicker
-import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
+import ai.passman.domain.crypto.model.CryptAction
 import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.viewmodel.pgp.crypt.PgpCryptViewModel
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.navigation.NavController
@@ -29,6 +30,15 @@ fun PgpToolsScreen(navController: NavController, snackbarHostState: SnackbarHost
     val outputData by presenter.outputText.collectAsState()
     val signatureStatus by presenter.signatureStatus.collectAsState()
     val pgpKey by presenter.pgpKey.collectAsState()
+    val signingKeys by presenter.signingKeys.collectAsState()
+    val selectedSigningKey by presenter.selectedSigningKey.collectAsState()
+    val signingKeyLabels = remember(signingKeys) {
+        signingKeys.map { pair ->
+            val key = pair.publicKey
+            val name = key.userIds.firstOrNull()?.wireForm() ?: key.fileName
+            "$name • ${longToHex(key.keyId)}"
+        }
+    }
     val action by presenter.action.collectAsState()
     val availableActions by presenter.availableActions.collectAsState()
     val isFileTarget by presenter.isFileTarget.collectAsState()
@@ -54,11 +64,19 @@ fun PgpToolsScreen(navController: NavController, snackbarHostState: SnackbarHost
         )
     }
 
+    val selectedFingerprint = selectedSigningKey?.publicKey?.fingerprint
+    val signerIndex = signingKeys.indexOfFirst { it.publicKey.fingerprint == selectedFingerprint }
     CryptoToolContent(
         toolSet = ToolSet.PGP,
         action = action,
         availableActions = availableActions,
-        keyAlgorithm = KeystoreKeyAlgorithm.RSA, // only for keystores atm
+        signingKeyLabels = signingKeyLabels,
+        selectedSigningKeyIndex = signerIndex,
+        selectedSignerFingerprint = selectedFingerprint,
+        onSigningKeySelected = { index ->
+            signingKeys.getOrNull(index)?.let { presenter.onSigningKeySelected(it.publicKey.fingerprint) }
+        },
+        actionEnabled = action in availableActions && (action != CryptAction.ENCRYPT_AND_SIGN || signerIndex >= 0),
         isFileTarget = isFileTarget,
         keyName = pgpKey?.publicKey?.keyId?.let { longToHex(it).takeLast(8) }.orEmpty(),
         keyAlias = pgpKey?.publicKey?.fileName.orEmpty(),
