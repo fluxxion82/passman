@@ -17,6 +17,11 @@ import ai.passman.domain.settings.exception.TransferFailure
 fun friendlyMessage(failure: Failure, fallback: String): String = when (failure) {
     is TransferFailure.NoSavedAddress ->
         "No saved peer IP - set one via Settings > Transfer first."
+    is TransferFailure.DuplicatePairing -> {
+        val names = (listOf(failure.deviceName) + failure.otherNames).joinToString { "'$it'" }
+        "The same device was paired more than once ($names). " +
+            "In Settings > Trusted Devices, remove all but one of these pairings, then tap Sync again."
+    }
     is TransferFailure.PeerUnreachable ->
         "Could not reach ${failure.host}. The peer's IP may have changed."
     is TransferFailure.PublicKeyFetchFailure ->

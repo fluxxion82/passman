@@ -58,6 +58,10 @@ data class TrustedDevice(
     val identityDigest: String? = null,
     val pairingSecurity: PairingSecurity = PairingSecurity.LegacyRsa,
 ) {
+    /** Compare RSA fingerprints in the same pin form as the TLS transport. */
+    fun hasSameKeyAs(otherFingerprint: String): Boolean =
+        fingerprint.replace(":", "").lowercase() == otherFingerprint.replace(":", "").lowercase()
+
     companion object {
         /** Home, office, a hotspot and one friend's house. Past that, failing fast beats guessing. */
         const val MAX_KNOWN_HOSTS = 4

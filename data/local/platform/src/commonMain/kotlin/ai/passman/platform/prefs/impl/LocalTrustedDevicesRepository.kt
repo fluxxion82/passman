@@ -141,10 +141,10 @@ class LocalTrustedDevicesRepository(
     /**
      * One match, or nothing — never a first match.
      *
-     * Two records really can claim one address: [add] dedupes on [TrustedDevice.name], [updateHost]
-     * repoints on name with no collision check, and re-pairing the same physical peer under a new
-     * name produces a second record holding the same `lastHost` *and* the same fingerprint. A
-     * `firstOrNull` here answered one of them arbitrarily, and every caller that trusted the answer
+     * Two records really can claim one address: [updateHost] repoints on name with no collision
+     * check, and older builds could save the same peer under two names with the same `lastHost`
+     * *and* the same fingerprint. A `firstOrNull` here answered one of them arbitrarily, and
+     * every caller that trusted the answer
      * — the last-sync stamp, the mTLS SPKI pin, the sync log's device name — could then act on a
      * pairing the user never chose. Those callers now carry the chosen [TrustedDevice] instead, and
      * what is left for this method is resolving a *typed* address, where there is no chosen record
@@ -167,7 +167,7 @@ class LocalTrustedDevicesRepository(
 
     override suspend fun add(device: TrustedDevice, expectedOwner: PairingOwner): Boolean =
         mutate("add ${device.name}", expectedOwner) { devices ->
-            devices.filterNot { it.name == device.name } + device
+            devices.filterNot { it.name == device.name || it.hasSameKeyAs(device.fingerprint) } + device
         }
 
     override suspend fun remove(name: String) {

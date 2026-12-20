@@ -95,6 +95,35 @@ class SyncSessionTest {
     }
 
     @Test
+    fun `duplicate pairing is refused before any probe or server start`() = runTest {
+        val transfer = FakeTransferRepository()
+        val push = Script("push", Outcome.Success(Unit), onCall = { transfer.completeHandshake() })
+        val pull = Script("pull", Outcome.Success(Unit))
+        val probe = ScriptedProbe { ProbeResult.PeerConfirmed }
+        val failure = TransferFailure.DuplicatePairing(PAIRED_DEVICE.name, listOf(SAME_FINGERPRINT_TWIN.name))
+
+        val states = session(
+            transfer = transfer,
+            trusted = FakeTrustedDevices(PAIRED_DEVICE, SAME_FINGERPRINT_TWIN),
+            push = push,
+            pull = pull,
+            probe = probe,
+        ).toList()
+
+        val message = friendlyMessage(failure, "")
+        assertEquals(listOf(SyncSessionState.Idle, SyncSessionState.Error(failure, message)), states)
+        assertTrue(PAIRED_DEVICE.name in message)
+        assertTrue(SAME_FINGERPRINT_TWIN.name in message)
+        assertTrue("Settings > Trusted Devices" in message)
+        assertEquals(0, probe.totalCalls)
+        assertEquals(0, push.calls)
+        assertEquals(0, pull.calls)
+        assertEquals(0, transfer.leasesTaken)
+        assertEquals(0, transfer.leasesReleased)
+        assertEquals(0L, testScheduler.currentTime)
+    }
+
+    @Test
     fun `first-try success runs push then pull then holds for handshake`() = runTest {
         val transfer = FakeTransferRepository()
         val push = Script("push", Outcome.Success(Unit), onCall = {
@@ -740,19 +769,6 @@ class SyncSessionTest {
     }
 
     /**
-     * The defect this whole change exists for.
-     *
-     * [TrustedDevice] has no id — the name is its identity key — and two records can legitimately
-     * hold one address: `add` dedupes by name, `updateHost` repoints by name with no collision
-     * check, and re-pairing the same physical peer under a new name leaves a second record with the
-     * same host *and* the same fingerprint. The session used to be handed a bare host string and
-     * re-derive the device from it with a first-match lookup, so a success could stamp
-     * [SAME_HOST_DECOY] while the device the user actually tapped kept reading "Never synced" — and
-     * the chooser, which sorts on that stamp, would put the wrong row on top.
-     *
-     * The decoy is deliberately *first* in the store, so any by-host resolution resolves to it.
-     */
-    /**
      * The chooser reads the trusted-device list once, when it opens. Anything that changes a
      * pairing after that — most importantly a peer's keys being marked for re-verification — leaves
      * the record the user taps older than the store. Since the sync client dispatches on
@@ -785,6 +801,7 @@ class SyncSessionTest {
         assertEquals(PairingSecurity.AwaitingConfirmation, pull.lastDevice?.pairingSecurity)
     }
 
+    /** A first-match lookup by address would stamp [SAME_HOST_DECOY], which is stored first. */
     @Test
     fun `a successful session stamps the device it was given, not another record sharing its host`() = runTest {
         val transfer = FakeTransferRepository()
@@ -1207,16 +1224,15 @@ class SyncSessionTest {
             lastHost = HOST,
         )
 
-        /**
-         * The same physical peer, re-paired under a new name: same address, same fingerprint, a
-         * second row. Nothing in the store prevents this, which is why a lookup keyed on either of
-         * those fields cannot tell the two apart.
-         */
+        /** A different device whose address can coincide with [PAIRED_DEVICE]'s via `updateHost`. */
         val SAME_HOST_DECOY = TrustedDevice(
-            name = "laptop-re-paired",
-            fingerprint = "AA:BB:CC",
+            name = "spare laptop",
+            fingerprint = "11:22:33",
             lastHost = HOST,
         )
+
+        /** A second pairing for the same device left by an older store. */
+        val SAME_FINGERPRINT_TWIN = PAIRED_DEVICE.copy(name = "office notebook", lastHost = SECOND_HOST)
     }
 
     // endregion

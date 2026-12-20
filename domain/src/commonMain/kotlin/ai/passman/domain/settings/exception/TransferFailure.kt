@@ -7,6 +7,8 @@ sealed class TransferFailure {
     data object GeneralTransferFailure: Failure.FeatureFailure()
     data class PeerUnreachable(val host: String): Failure.FeatureFailure()
     data object NoSavedAddress: Failure.FeatureFailure()
+    /** [deviceName] shares its fingerprint with the pairings in [otherNames]. */
+    data class DuplicatePairing(val deviceName: String, val otherNames: List<String>): Failure.FeatureFailure()
     data class FingerprintMismatch(
         val host: String,
         val deviceName: String,

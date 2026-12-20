@@ -321,7 +321,7 @@ private fun remainingSeconds(clock: Clock, deadlineMs: Long): Int =
  * however the flow ended - but only if this session actually took one (see step 2 below).
  *
  * Lifecycle:
- *  1. Verify [device] is still paired, by name. Unpaired -> emit Error and stop.
+ *  1. Verify [device] is still paired, by name. Missing record or duplicate pin -> emit Error and stop.
  *     No lease has been taken yet, so the `finally` must not release one either.
  *  2. Start receive server. [TransferRepository.startTransferServer] is refcounted and throws on a
  *     failed bind instead of swallowing it (see its KDoc); it returns this session's lease, keyed
@@ -354,9 +354,8 @@ private fun remainingSeconds(clock: Clock, deadlineMs: Long): Int =
  *     and timeout). The holder is per collection, so two concurrent collectors cannot share one.
  *
  * [device] is the whole record the user chose in the sync-target chooser, not just its address.
- * [TrustedDevice] has no id — [TrustedDevice.name] is its identity key — and nothing keeps two
- * pairings from sharing a [TrustedDevice.lastHost]: `add` dedupes by name, `updateHost` repoints by
- * name with no collision check, and re-pairing one physical peer under a new name leaves two
+ * Nothing keeps two pairings from sharing a [TrustedDevice.lastHost]: `updateHost` repoints by
+ * name with no collision check, and older builds could save one peer under two names, leaving two
  * records with the same host and the same fingerprint. Every consumer that used to re-derive the
  * device from the address (this session's last-sync stamp, the transport's SPKI pin, the sync log's
  * device name) was therefore a first-match lookup that could answer with a different record than
@@ -394,6 +393,14 @@ internal fun runSyncSession(
         // populated - a pairing marked for re-verification in between must refuse this session, not
         // run it on the copy that predates the mark.
         val paired = (verify as Outcome.Success<TrustedDevice>).value
+        val otherNames = trustedDevices.getAll()
+            .filter { it.name != paired.name && it.hasSameKeyAs(paired.fingerprint) }
+            .map { it.name }
+        if (otherNames.isNotEmpty()) {
+            val failure = TransferFailure.DuplicatePairing(paired.name, otherNames)
+            emit(SyncSessionState.Error(failure, friendlyMessage(failure, "")))
+            return@flow
+        }
 
         // The address comes off the *stored* record too, never the chooser's copy. Taking it from
         // the copy meant a host the user edited while the dialog sat open was ignored for the
