@@ -1,7 +1,8 @@
 # Third-party notices
 
-Passman itself is licensed under the [GNU Affero General Public License v3.0](LICENSE). Assets and
-components bundled in this repository or in built artifacts carry their own licenses, listed here.
+Passman itself is licensed under the [GNU Affero General Public License v3.0](LICENSE). The bundled
+assets and submodule below carry their own licenses. External dependencies retain their respective
+licenses.
 
 ## Bundled assets
 
@@ -25,6 +26,10 @@ ships with the submodule at `k2k/LICENSE`.
 
 ## Dependencies
 
-Runtime and build dependencies are declared in `gradle/libs.versions.toml` and resolved from Maven
-Central, Google's Maven repository, and the JetBrains Compose repository. They are not vendored
-here; each is governed by its own license.
+Dependencies are declared in `gradle/libs.versions.toml` and module build files, including the
+`k2k` submodule. Configured repositories include Maven Central, Google Maven, the Gradle Plugin
+Portal, JitPack and JetBrains Compose. JavaScript dependencies are recorded in
+`kotlin-js-store/yarn.lock`. They are not vendored here; each is governed by its own license.
+
+Android packaging keeps a copy of Bouncy Castle's own `META-INF/LICENSE.md` and
+`META-INF/NOTICE.md` files.

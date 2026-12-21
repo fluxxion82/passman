@@ -1,6 +1,6 @@
 # Security Policy
 
-Passman is a local-only password manager: there is no server component, and vaults never leave the user's devices except over the LAN sync described in the [README](README.md). Vulnerabilities in the crypto, key storage, pairing, or sync layers are all in scope, including the `k2k` submodule.
+Passman is a local-only password manager: there is no hosted account or storage service, and vaults leave the user's devices only over the direct device-to-device sync and transfer described in the [README](README.md). Devices open temporary listeners for pairing, sync and manual password transfer. Vulnerabilities in the crypto, key storage, pairing, or sync layers are all in scope, including the `k2k` submodule. So are portable vault recovery, the OpenPGP tools (encryption, signing and signature verification), manual transfers and those listeners.
 
 ## Reporting a vulnerability
 
