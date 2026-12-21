@@ -4,10 +4,13 @@ import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.keys.model.DSA
 import ai.passman.keys.model.ELGAMAL
 import ai.passman.keys.model.RSA
+import ai.passman.pgp.SelectedKeyUnavailableException
 import ai.passman.pgp.toPgpOutcome
 import ai.passman.pgp.unlocking
 import ai.passman.domain.base.catchingCancellable
+import ai.passman.pgp.utils.KeyRingSlot
 import ai.passman.pgp.utils.PgpHelper
+import ai.passman.pgp.utils.UNSAFE_KEY_EDIT
 import ai.passman.pgp.utils.changeSecretKeyPassword
 import ai.passman.crypto.io.DurableFiles
 import ai.passman.crypto.io.DurableWriter
@@ -135,9 +138,9 @@ class PgpClient(
             val plainFile = File(filePath)
 
             val encryptedFile = File(newFilePath)
-            val encryptOutputStream = FileOutputStream(encryptedFile)
-
-            PgpHelper.encryptFile(encryptOutputStream, plainFile, pubKey, armor = true, withIntegrityCheck = true)
+            encryptedFile.outputStream().use { out ->
+                PgpHelper.encryptFile(out, plainFile, pubKey, armor = true, withIntegrityCheck = true)
+            }
 
             Outcome.Success(encryptedFile.absolutePath)
         }.getOrElse {
@@ -268,37 +271,42 @@ class PgpClient(
         }
     }
 
-    fun verifyClearSignature(encryptedText: String, publicKeyPath: String): Outcome<Unit> {
-        return catchingCancellable {
-            val text = StringBuilder(encryptedText).append("\n").toString()
+    /** Verify a clear-signed text against the chosen certificate. [account] supplies other copies of it. */
+    fun verifyClearSignature(
+        signedText: String,
+        signer: PgpKeyRef,
+        account: List<PGPPublicKeyRing> = emptyList(),
+    ): Outcome<PgpSignatureStatus.Verified> =
+        verifyClearSigned(signer, account) { StringBuilder(signedText).append("\n").toString().toByteArray() }
 
-            if (PgpHelper.verifyClearSign(text.toByteArray(), publicKeyPath)) {
-                Outcome.Success(Unit)
-            } else {
-                Outcome.Error("failed to verify clear signature", PgpFailure.SignVerifyFailure)
+    fun verifyClearSignatureFile(
+        filePath: String,
+        signer: PgpKeyRef,
+        account: List<PGPPublicKeyRing> = emptyList(),
+    ): Outcome<PgpSignatureStatus.Verified> =
+        // Verification is a read. It used to append a newline to the signed file first, which
+        // grew the file by a byte on every check — cumulative damage to the very artifact whose
+        // integrity was being confirmed.
+        verifyClearSigned(signer, account) { File(filePath).readBytes() }
+
+    private fun verifyClearSigned(
+        signer: PgpKeyRef,
+        account: List<PGPPublicKeyRing>,
+        message: () -> ByteArray,
+    ): Outcome<PgpSignatureStatus.Verified> =
+        catchingCancellable {
+            val chosen = { ring: PGPPublicKeyRing ->
+                ring.publicKey.fingerprint.toHexString().equals(signer.primaryFingerprint, ignoreCase = true)
             }
+            // Only the chosen certificate can be the signer; other copies of it in the account
+            // still contribute their revocations and expiry.
+            val selected = PgpKeys.readCertificates(File(signer.path)).filter(chosen)
+            if (selected.isEmpty()) throw SelectedKeyUnavailableException()
+            Outcome.Success(PgpHelper.verifyClearSign(message(), selected + account.filter(chosen)))
         }.getOrElse {
             KLogger.e(it) { "failed to verify clear signature" }
-            Outcome.Error("failed to verify clear signature", PgpFailure.SignVerifyFailure)
+            it.toPgpOutcome("failed to verify clear signature", PgpFailure.SignVerifyFailure)
         }
-    }
-
-    fun verifyClearSignatureFile(filePath: String, publicKeyPath: String): Outcome<Unit> {
-        return catchingCancellable {
-            val file = File(filePath)
-            // Verification is a read. It used to append a newline to the signed file first, which
-            // grew the file by a byte on every check — cumulative damage to the very artifact whose
-            // integrity was being confirmed.
-            if (PgpHelper.verifyClearSign(file.readBytes(), publicKeyPath)) {
-                Outcome.Success(Unit)
-            } else {
-                Outcome.Error("failed to verify clear signature", PgpFailure.SignVerifyFailure)
-            }
-        }.getOrElse {
-            KLogger.e(it) { "failed to verify clear signature" }
-            Outcome.Error("failed to verify clear signature", PgpFailure.SignVerifyFailure)
-        }
-    }
 
     fun verifySignature(signatureText: String, publicKeyPath: String): Outcome<Unit> {
         return catchingCancellable {
@@ -445,21 +453,67 @@ class PgpClient(
         PgpKeys.addPublicKeyToRing(pgpPublicRing, keyPair)
     }
 
+    /** The two independently stored copies of the selected certificate, read before any edit. */
+    private inner class KeyFiles(pair: PgpKeyPair) {
+        private val selected = requireNotNull(pair.secretKey)
+        private val fingerprint = selected.fingerprint.ifEmpty { pair.publicKey.fingerprint }
+        private val secretFile = File(selected.path)
+        private val publicFile = File(pair.publicKey.path)
+        private val secretBytes = secretFile.readBytes()
+        private val secretSlot = KeyRingSlot.locate(secretBytes, fingerprint, PGPSecretKeyRing::class.java)
+        private val publicSlot = KeyRingSlot.locate(publicFile.readBytes(), fingerprint, PGPPublicKeyRing::class.java)
+        val secret = secretSlot.ring
+        val public = publicSlot.ring
+
+        init {
+            // Legacy single-ring callers can omit the fingerprint.
+            if (!secret.publicKey.hasFingerprint(public.publicKey.fingerprint)) throw PGPException(UNSAFE_KEY_EDIT)
+        }
+
+        fun subkeys(id: String): Pair<PGPPublicKey, PGPPublicKey> {
+            fun PGPKeyRing.findSubkey() = publicKeys.asSequence().singleOrNull { it.keyID.toString() == id }
+                ?.takeUnless { it.isMasterKey } ?: throw PGPException(UNSAFE_KEY_EDIT)
+
+            val secretCopy = secret.findSubkey()
+            val publicCopy = public.findSubkey()
+            if (!secretCopy.hasFingerprint(publicCopy.fingerprint)) throw PGPException(UNSAFE_KEY_EDIT)
+            return secretCopy to publicCopy
+        }
+
+        fun write(updatedSecret: PGPSecretKeyRing, updatedPublic: PGPPublicKeyRing, removedFingerprint: ByteArray? = null) {
+            writeKeyFiles(
+                secretFile, secretBytes, secretSlot.replacedWith(updatedSecret, removedFingerprint),
+                publicFile, publicSlot.replacedWith(updatedPublic, removedFingerprint),
+            )
+        }
+    }
+
+    /**
+     * Add, revoke or remove [userId] on the selected certificate.
+     *
+     * Only the selected ring changes, in the secret file and in the public file; every other ring
+     * in either keeps its bytes (see [KeyRingSlot]). Both files are parsed, edited and checked in
+     * full before either is written, and the secret file is put back if the public one cannot be.
+     */
     fun modifyUserId(keyPair: PgpKeyPair, userId: String, password: String, action: UserIdAction) {
-        val secretKeyRing = getSecretKeyRing(keyPair.secretKey!!.path, password)
-        val publicKeyRing = getPublicKeyRing(keyPair.publicKey.path)
+        val files = KeyFiles(keyPair)
+        val secretKey = files.secret.secretKey
+        val publicKey = files.public.publicKey
 
-        val secretKey = secretKeyRing.secretKey
-        val publicKey = publicKeyRing.publicKey
+        // The passphrase is checked for every action, removal included, before anything is written.
+        val pgpPrivateKey = unlocking {
+            secretKey.extractPrivateKey(
+                JcePBESecretKeyDecryptorBuilder()
+                    .setProvider(BouncyCastleRegistry.provider).build(password.toCharArray())
+            )
+        }
 
-        val newPublicKey = if (action != UserIdAction.REMOVE) {
-            val pgpPrivateKey = unlocking {
-                secretKey!!.extractPrivateKey(
-                    JcePBESecretKeyDecryptorBuilder()
-                        .setProvider(BouncyCastleRegistry.provider).build(password.toCharArray())
-                )
-            }
-
+        val (secretPrimary, publicPrimary) = if (action == UserIdAction.REMOVE) {
+            val secret = PGPPublicKey.removeCertification(secretKey.publicKey, userId)
+            val public = PGPPublicKey.removeCertification(publicKey, userId)
+            if (secret == null && public == null) throw PGPException(UNSAFE_KEY_EDIT)
+            (secret ?: secretKey.publicKey) to (public ?: publicKey)
+        } else {
             val signerBuilder = JcaPGPContentSignerBuilder(publicKey.algorithm, HashAlgorithmTags.SHA256)
             val signatureGenerator = PGPSignatureGenerator(signerBuilder, publicKey)
 
@@ -477,20 +531,14 @@ class PgpClient(
                 }
             }
 
-            val updatedSignature = signatureGenerator.generateCertification(userId, publicKey)
-
-            PGPPublicKey.addCertification(publicKey, userId, updatedSignature)
-        } else {
-            PGPPublicKey.removeCertification(publicKey, userId)
+            val signature = signatureGenerator.generateCertification(userId, publicKey)
+            PGPPublicKey.addCertification(secretKey.publicKey, userId, signature) to
+                PGPPublicKey.addCertification(publicKey, userId, signature)
         }
 
-        updateKeyRingsWithNewKey(
-            newPublicKey = newPublicKey,
-            secretKey = secretKey,
-            publicKeyRing = publicKeyRing,
-            secretKeyRing = secretKeyRing,
-            publicKeyPath = keyPair.publicKey.path,
-            secretKeyPath = keyPair.secretKey!!.path,
+        files.write(
+            PGPSecretKeyRing.insertOrReplacePublicKey(files.secret, secretPrimary),
+            PGPPublicKeyRing.insertPublicKey(files.public, publicPrimary),
         )
     }
 
@@ -502,11 +550,9 @@ class PgpClient(
         keyFlags: Int,
         expirationTimeInSeconds: Long,
     ) {
-        val secretKeyRing = getSecretKeyRing(keyPair.secretKey!!.path, passphrase)
-        val publicKeyRing = getPublicKeyRing(keyPair.publicKey.path)
-
-        val secretKey = secretKeyRing.secretKey
-        val publicKey = publicKeyRing.publicKey
+        val files = KeyFiles(keyPair)
+        val secretKey = files.secret.secretKey
+        val publicKey = files.public.publicKey
 
         val algo = when (algorithm) {
             "RSA" -> RSA
@@ -514,6 +560,15 @@ class PgpClient(
             "ElGamal" -> ELGAMAL
             else -> RSA
         }
+        val provider = BcPGPDigestCalculatorProvider()
+
+        // Checked before a key is generated, as loading the ring used to check it.
+        val pgpPrivateKey = unlocking {
+            secretKey!!.extractPrivateKey(
+                BcPBESecretKeyDecryptorBuilder(provider).build(passphrase.toCharArray())
+            )
+        }
+
         val newKeyPair = PgpKeys.createKeyPair(length, algo)
         val contentSignerBuilder: PGPContentSignerBuilder =
             BcPGPContentSignerBuilder(
@@ -533,15 +588,8 @@ class PgpClient(
             subPacketGenerator.setKeyExpirationTime(false, expirationTimeInSeconds)
         }
 
-        val provider = BcPGPDigestCalculatorProvider()
         // bcpg only supports SHA-1 for the secret-key checksum; the S2K digest is SHA-256.
         val sha1Calc = provider[HashAlgorithmTags.SHA1]
-
-        val pgpPrivateKey = unlocking {
-            secretKey!!.extractPrivateKey(
-                BcPBESecretKeyDecryptorBuilder(provider).build(passphrase.toCharArray())
-            )
-        }
 
         val secretKeyEncryptor = PgpKeys.createSecretKeyEncryptor(passphrase.toCharArray())
 
@@ -557,18 +605,10 @@ class PgpClient(
             secretKeyEncryptor,
         )
 
-        val newPublicKeyRing = PGPPublicKeyRing.insertPublicKey(publicKeyRing, newSubKey.publicKey)
-        val newSecretKeyRing = PGPSecretKeyRing.insertSecretKey(secretKeyRing, newSubKey)
-
-        // Secret ring first, deliberately. Each write is durable on its own but the pair is not one
-        // transaction, so a crash between them leaves one file newer than the other. Public-lagging
-        // means a subkey exists privately and is not yet advertised; secret-lagging would advertise a
-        // public subkey whose private half was never written, which is the unrecoverable direction.
-        // The secret ring does embed its public packets, so the public file is reconstructible with
-        // external tooling - but nothing in this app does that, and listing prefers the physical
-        // public file when both exist.
-        writeRing(keyPair.secretKey!!.path) { newSecretKeyRing.encode(it) }
-        writeRing(keyPair.publicKey.path) { newPublicKeyRing.encode(it) }
+        files.write(
+            PGPSecretKeyRing.insertSecretKey(files.secret, newSubKey),
+            PGPPublicKeyRing.insertPublicKey(files.public, newSubKey.publicKey),
+        )
     }
 
     fun removeSubkey(
@@ -576,20 +616,35 @@ class PgpClient(
         passphrase: String,
         subkeyId: String,
     ) {
-        val secretKeyRing = getSecretKeyRing(keyPair.secretKey!!.path, passphrase)
-        val publicKeyRing = getPublicKeyRing(keyPair.publicKey.path)
+        val files = KeyFiles(keyPair)
 
-        val newPublicKeyRing = PGPPublicKeyRing(publicKeyRing.publicKeys.asSequence().filterNot {
-            it.keyID.toString() == subkeyId
-        }.toList())
+        // Loading the ring used to check the passphrase; removal still requires it.
+        unlocking {
+            files.secret.secretKey.extractPrivateKey(
+                BcPBESecretKeyDecryptorBuilder(BcPGPDigestCalculatorProvider()).build(passphrase.toCharArray())
+            )
+        }
 
-        val newSecretKeyRing = PGPSecretKeyRing(secretKeyRing.secretKeys.asSequence().filterNot {
-            it.keyID.toString() == subkeyId
-        }.toList())
-
-        // Secret ring first — see addSubKey.
-        writeRing(keyPair.secretKey!!.path) { newSecretKeyRing.encode(it) }
-        writeRing(keyPair.publicKey.path) { newPublicKeyRing.encode(it) }
+        val (secretCopy, publicCopy) = files.subkeys(subkeyId)
+        val secretKey = files.secret.getSecretKey(secretCopy.fingerprint)
+        val updatedSecret = if (secretKey != null) {
+            PGPSecretKeyRing.removeSecretKey(files.secret, secretKey)
+        } else {
+            // BC has no remove operation for an extra public key. Reattach every other extra,
+            // refusing if BC's key-ID lookup would replace a key instead of inserting it.
+            var kept = PGPSecretKeyRing(files.secret.secretKeys.asSequence().toList())
+            for (extra in files.secret.extraPublicKeys) {
+                if (extra.hasFingerprint(secretCopy.fingerprint)) continue
+                if (kept.getPublicKey(extra.keyID) != null) throw PGPException(UNSAFE_KEY_EDIT)
+                kept = PGPSecretKeyRing.insertOrReplacePublicKey(kept, extra)
+            }
+            kept
+        }
+        files.write(
+            updatedSecret,
+            PGPPublicKeyRing.removePublicKey(files.public, publicCopy),
+            removedFingerprint = secretCopy.fingerprint,
+        )
     }
 
     fun revokeSubkey(
@@ -597,15 +652,10 @@ class PgpClient(
         passphrase: String,
         subkeyId: String,
     ) {
-        val secretKeyRing = getSecretKeyRing(keyPair.secretKey!!.path, passphrase)
-        val publicKeyRing = getPublicKeyRing(keyPair.publicKey.path)
-
-        val secretKey = secretKeyRing.secretKey
-        val publicKey = publicKeyRing.publicKey
-
-        val subKeys = secretKeyRing.publicKeys.asSequence().toList().filter { !it.isMasterKey }
-        val subKey = subKeys.find { it.keyID.toString() == subkeyId }
-
+        val files = KeyFiles(keyPair)
+        val (secretCopy, publicCopy) = files.subkeys(subkeyId)
+        val secretKey = files.secret.secretKey
+        val publicKey = files.public.publicKey
 
         val pgpPrivateKey = unlocking {
             secretKey!!.extractPrivateKey(
@@ -623,16 +673,10 @@ class PgpClient(
         signatureGenerator.setHashedSubpackets(subHashedPacketsGen.generate())
 
         signatureGenerator.init(PGPSignature.SUBKEY_REVOCATION, pgpPrivateKey)
-        val signature = signatureGenerator.generateCertification(publicKey, subKey)
-        val newPublicKey = PGPPublicKey.addCertification(subKey, signature)
-
-        updateKeyRingsWithNewKey(
-            newPublicKey = newPublicKey,
-            secretKey = secretKeyRing.getSecretKey(newPublicKey.keyID),
-            publicKeyRing = publicKeyRing,
-            secretKeyRing = secretKeyRing,
-            publicKeyPath = keyPair.publicKey.path,
-            secretKeyPath = keyPair.secretKey!!.path,
+        val signature = signatureGenerator.generateCertification(publicKey, publicCopy)
+        files.write(
+            PGPSecretKeyRing.insertOrReplacePublicKey(files.secret, PGPPublicKey.addCertification(secretCopy, signature)),
+            PGPPublicKeyRing.insertPublicKey(files.public, PGPPublicKey.addCertification(publicCopy, signature)),
         )
     }
 
@@ -648,45 +692,36 @@ class PgpClient(
         durable.write(file) { it.write(updated) }
     }
 
-    private fun updateKeyRingsWithNewKey(
-        newPublicKey: PGPPublicKey,
-        secretKey: PGPSecretKey,
-        publicKeyRing: PGPPublicKeyRing,
-        secretKeyRing: PGPSecretKeyRing,
-        publicKeyPath: String,
-        secretKeyPath: String,
-    ) {
-        val newPublicKeyRing = PGPPublicKeyRing(publicKeyRing.publicKeys.asSequence().map {
-            if (it.keyID == newPublicKey.keyID) newPublicKey else it
-        }.toList())
-
-        val newSecretKey = PGPSecretKey.replacePublicKey(secretKey, newPublicKey)
-        val newSecretKeyRing = PGPSecretKeyRing(secretKeyRing.secretKeys.asSequence().map {
-            if (it.keyID == newSecretKey.keyID) newSecretKey else it
-        }.toList())
-
-        // Secret ring first — see addSubKey.
-        writeRing(secretKeyPath) { newSecretKeyRing.encode(it) }
-        writeRing(publicKeyPath) { newPublicKeyRing.encode(it) }
-    }
-
     /**
-     * Publish one armored key ring durably.
+     * Publish an edited secret file and its public file, both already checked in full.
      *
-     * Every site used to open the live file with a truncating `FileOutputStream`, so a throw, a full
-     * disk or a power cut part-way left a partial key ring where the only copy had been — and the
-     * `close()` calls were not `use`-guarded either, so a throwing `encode` leaked the descriptor on
-     * top of it.
-     *
-     * **The armored stream is closed inside the block, and that is not tidiness.**
-     * `ArmoredOutputStream` emits its CRC and `-----END-----` footer on `close()`, not on `flush()`.
-     * Close it after the fsync and the file is published complete-looking and unparseable — a corrupt
-     * ring written durably, which is worse than the truncating write this replaces. `DurableFiles`
-     * hands out a close-shielded stream precisely so this `use` cannot take the descriptor it still
-     * has to sync.
+     * Secret file first, deliberately. Each write is durable on its own but the pair is not one
+     * transaction, so a crash between them leaves one file newer than the other. Public-lagging
+     * means a subkey exists privately and is not yet advertised; secret-lagging would advertise a
+     * public subkey whose private half was never written, which is the unrecoverable direction.
+     * A public write that fails with an exception puts the secret file back, so the pair never
+     * disagrees through an error the app saw.
      */
-    private fun writeRing(path: String, encode: (ArmoredOutputStream) -> Unit) {
-        durable.write(File(path)) { raw -> ArmoredOutputStream(raw).use { encode(it) } }
+    private fun writeKeyFiles(
+        secretFile: File,
+        originalSecret: ByteArray,
+        updatedSecret: ByteArray,
+        publicFile: File,
+        updatedPublic: ByteArray,
+    ) {
+        // Two independent edits of one file would each drop the other's change.
+        if (secretFile.canonicalFile == publicFile.canonicalFile) throw PGPException(UNSAFE_KEY_EDIT)
+        durable.write(secretFile) { it.write(updatedSecret) }
+        try {
+            durable.write(publicFile) { it.write(updatedPublic) }
+        } catch (failure: Throwable) {
+            try {
+                durable.write(secretFile) { it.write(originalSecret) }
+            } catch (restore: Exception) {
+                failure.addSuppressed(restore)
+            }
+            throw failure
+        }
     }
 
     private companion object {

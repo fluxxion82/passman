@@ -55,8 +55,8 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
 
         when (val signed = client.clearSign(original, privateKeyPath.singleKeyRef(), password)) {
             is Outcome.Success -> {
-                when (val verified = client.verifyClearSignature(signed.value, publicKeyPath)) {
-                    is Outcome.Success -> assertTrue(verified.value == Unit)
+                when (val verified = client.verifyClearSignature(signed.value, publicKeyPath.singleKeyRef())) {
+                    is Outcome.Success -> assertEquals(publicKeyPath.singleKeyRef().primaryFingerprint, verified.value.primaryFingerprint)
                     is Outcome.Error -> assertTrue(false, verified.message)
                 }
             }
@@ -108,8 +108,8 @@ class PgpGeneratedRingRoundTripTest : BaseTest() {
 
         when (val signed = client.clearSignFile(plainFile.absolutePath, signedFile.absolutePath, privateKeyPath.singleKeyRef(), password)) {
             is Outcome.Success -> {
-                when (val verified = client.verifyClearSignatureFile(signed.value, publicKeyPath)) {
-                    is Outcome.Success -> assertTrue(verified.value == Unit)
+                when (val verified = client.verifyClearSignatureFile(signed.value, publicKeyPath.singleKeyRef())) {
+                    is Outcome.Success -> assertEquals(publicKeyPath.singleKeyRef().primaryFingerprint, verified.value.primaryFingerprint)
                     is Outcome.Error -> assertTrue(false, verified.message)
                 }
             }

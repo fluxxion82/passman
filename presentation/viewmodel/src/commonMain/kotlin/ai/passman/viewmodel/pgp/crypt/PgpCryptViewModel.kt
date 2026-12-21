@@ -252,12 +252,17 @@ open class PgpCryptViewModel(
     }
 
     private suspend fun CryptRun.verifySign() {
+        // The opened certificate, by fingerprint: another certificate in the same file is not it.
+        val signer = pgpKey.value!!.publicRef()
         val request = if (fileTarget) {
-            VerifyClearSignature.VerifyClearSignPgpFile(selectedFilePath.value, pgpKey.value!!.publicKey.path)
+            VerifyClearSignature.VerifyClearSignPgpFile(selectedFilePath.value, signer)
         } else {
-            VerifyClearSignature.VerifyClearSignPgpText(inputText.value, pgpKey.value!!.publicKey.path)
+            VerifyClearSignature.VerifyClearSignPgpText(inputText.value, signer)
         }
-        complete(verifyClearSignature(request), "Signature verification failed.") { outputText.value = "Signature is valid." }
+        complete(verifyClearSignature(request), "Signature verification failed.") { verified ->
+            signatureStatus.value = verified
+            outputText.value = "Signature is valid."
+        }
     }
 
     private suspend fun CryptRun.decryptAndVerify() {

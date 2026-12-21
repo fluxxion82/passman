@@ -13,6 +13,7 @@ import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.Security
 import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
 import org.bouncycastle.bcpg.ArmoredOutputStream
@@ -104,8 +105,8 @@ class PgpTest : BaseTest() {
 
         val signed = PgpHelper.clearSign(plainText.readBytes(), privateKey, signer.password.toCharArray(), "SHA512")
 
-        val verified = PgpHelper.verifyClearSign(signed, signer.publicPath)
-        assertTrue(verified)
+        val verified = PgpHelper.verifyClearSign(signed, PgpKeys.readCertificates(File(signer.publicPath)))
+        assertEquals(signer.verified, verified)
     }
 
     @Test
@@ -131,7 +132,7 @@ class PgpTest : BaseTest() {
         }
         KLogger.registerLoggers(capture)
         try {
-            assertTrue(PgpHelper.verifyClearSign(signed, signer.publicPath))
+            assertEquals(signer.verified, PgpHelper.verifyClearSign(signed, PgpKeys.readCertificates(File(signer.publicPath))))
         } finally {
             KLogger.unregisterLoggers(capture)
         }

@@ -241,6 +241,7 @@ class PgpHardeningTest {
     fun `the secret ring is written before the public one`() {
         val (secretRing, publicRing) = generateKeyRings()
         val keyFiles = writeKeyFiles(secretRing, publicRing)
+        // This relies on the writer failing every write from the second onward, including the secret restore.
         val writer = ThrowsAfterWriting(failOnCall = 2)
 
         try {

@@ -3,6 +3,7 @@ package ai.passman.pgp.utils
 import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.pgp.unlocking
 import ai.passman.pgp.MessageNotSignedException
+import ai.passman.pgp.NotSignedBySelectedKeyException
 import ai.passman.pgp.SignatureMismatchException
 import ai.passman.pgp.SignerKeyInvalidException
 import ai.passman.pgp.SignerKeyInvalidException.Reason
@@ -127,64 +128,59 @@ object PgpHelper {
         return out.toByteArray()
     }
 
-    fun verifyClearSign(message: ByteArray, publicKeyPath: String): Boolean = runCatching {
+    /**
+     * Verify a cleartext-signed [message] against the certificate the user chose. [certificate]
+     * holds every known copy of that one certificate, so a revocation or a newer expiry in any
+     * copy counts. Candidate resolution, signature policy and validity are those of
+     * [decryptAndVerify]; a signature by any other key is refused, wherever that key is imported.
+     */
+    fun verifyClearSign(message: ByteArray, certificate: List<PGPPublicKeyRing>): PgpSignatureStatus.Verified {
+        val chosen = certificate.first().publicKey.fingerprint
+        require(certificate.all { it.publicKey.hasFingerprint(chosen) })
         val aIn = ArmoredInputStream(ByteArrayInputStream(message))
+        // ArmoredInputStream parses the BEGIN PGP SIGNED MESSAGE header in its constructor.
+        if (!aIn.isClearText) throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
         val bout = ByteArrayOutputStream()
 
         // write out signed section.
         // note: trailing white space needs to be removed from the end of
         // each line RFC 4880 Section 7.1
         val lineOut = ByteArrayOutputStream()
-        // ArmoredInputStream parses the BEGIN PGP SIGNED MESSAGE header in its constructor,
-        // so isClearText is already true here for a properly-formatted clearsigned input.
-        val isFirstLineClearText = aIn.isClearText
         var lookAhead = readInputLine(lineOut, aIn)
-        if (isFirstLineClearText) {
-            // Always write the first line we read while in clearText mode, even when
-            // lookAhead came back as -1 (single-line cleartext: the byte after the trailing
-            // newline triggers the transition to signature mode and returns -1).
+        // Always write the first line we read while in clearText mode, even when
+        // lookAhead came back as -1 (single-line cleartext: the byte after the trailing
+        // newline triggers the transition to signature mode and returns -1).
+        bout.write(lineOut.toByteArray())
+        while (lookAhead != -1 && aIn.isClearText) {
+            lookAhead = readInputLine(lineOut, lookAhead, aIn)
             bout.write(lineOut.toByteArray())
-            while (lookAhead != -1 && aIn.isClearText) {
-                lookAhead = readInputLine(lineOut, lookAhead, aIn)
-                bout.write(lineOut.toByteArray())
+        }
+
+        val factory = PGPObjectFactory(aIn, JcaKeyFingerprintCalculator())
+        val signatures = factory.nextObject() as? PGPSignatureList ?: throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
+        if (signatures.isEmpty) throw MessageNotSignedException()
+        if (signatures.size() > 1) throw UnsupportedMessageException(MULTIPLE_SIGNATURES)
+        if (factory.nextObject() != null) throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
+        val signature = signatures[0].requireSupported()
+        val keyId = signature.hashedSubPackets?.issuerFingerprint?.keyID
+            ?: signature.keyID.takeUnless { it == 0L }
+            ?: throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
+
+        val signed = bout.toByteArray()
+        return verifiedSigner(signature, keyId, { id -> signerCandidates(certificate, id) }, ::NotSignedBySelectedKeyException) {
+            // read the input, making sure we ignore the last newline.
+            val sigIn = ByteArrayInputStream(signed)
+            val line = ByteArrayOutputStream()
+            var ahead = readInputLine(line, sigIn)
+            processLine(it, line.toByteArray())
+            while (ahead != -1) {
+                ahead = readInputLine(line, ahead, sigIn)
+                it.update('\r'.code.toByte())
+                it.update('\n'.code.toByte())
+                processLine(it, line.toByteArray())
             }
         }
-
-        var pgpFact = PGPObjectFactory(aIn, JcaKeyFingerprintCalculator())
-
-        val p3: PGPSignatureList = when (val o = pgpFact.nextObject()) {
-            is PGPCompressedData -> {
-                pgpFact = PGPObjectFactory(o.dataStream, BcKeyFingerprintCalculator())
-                pgpFact.nextObject() as? PGPSignatureList
-                    ?: error("no signature packet inside compressed data")
-            }
-            is PGPSignatureList -> o
-            null -> error("no PGP object found after cleartext; armored input may be malformed or missing the signature block")
-            else -> error("unexpected PGP object type after cleartext: ${o.javaClass.simpleName}")
-        }
-
-        val sig = p3[0]
-
-        val publicKey = PgpKeys.findPublicKeyById(publicKeyPath, sig.keyID)
-            ?: error("no public key matching signature keyId 0x${sig.keyID.toString(16)} found in $publicKeyPath")
-
-        sig.init(JcaPGPContentVerifierBuilderProvider().setProvider(BOUNCY_PROVIDER), publicKey)
-
-        // read the input, making sure we ignore the last newline.
-        val sigIn = ByteArrayInputStream(bout.toByteArray())
-        lookAhead = readInputLine(lineOut, sigIn)
-        processLine(sig, lineOut.toByteArray())
-        if (lookAhead != -1) {
-            do {
-                lookAhead = readInputLine(lineOut, lookAhead, sigIn)
-                sig.update('\r'.code.toByte())
-                sig.update('\n'.code.toByte())
-                processLine(sig, lineOut.toByteArray())
-            } while (lookAhead != -1)
-        }
-        sigIn.close()
-        sig.verify()
-    }.getOrDefault(false)
+    }
 
     private fun ByteArray.toHex(): String = joinToString("") { ((it.toInt() and 0xff)).toString(16).padStart(2, '0') }
 
@@ -384,10 +380,27 @@ object PgpHelper {
         val issuer = signature.hashedSubPackets?.issuerFingerprint
         val keyId = issuer?.keyID ?: signature.keyID.takeUnless { it == 0L } ?: packets.onePass.singleOrNull()?.keyID
             ?: throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
+        val bytes = buffer.toByteArray()
+        val verified = verifiedSigner(signature, keyId, signerLookup, ::SignerKeyNotFoundException) { it.update(bytes) }
+        return DecryptedMessage(bytes, verified)
+    }
 
+    /**
+     * The one eligible signer under [signerLookup] whose key verifies [signature] over what [feed]
+     * supplies, checked for binding, revocation and expiry as of the signing time. Shared by
+     * decrypt-and-verify and clear-sign verification. [missing] reports a lookup that finds nothing.
+     */
+    private fun verifiedSigner(
+        signature: PGPSignature,
+        keyId: Long,
+        signerLookup: (Long) -> List<SignerCandidate>,
+        missing: (Long) -> Exception,
+        feed: (PGPSignature) -> Unit,
+    ): PgpSignatureStatus.Verified {
+        val issuer = signature.hashedSubPackets?.issuerFingerprint
         val candidates = signerLookup(keyId)
             .filter { issuer == null || it.key.hasFingerprint(issuer.fingerprint) }
-        if (candidates.isEmpty()) throw SignerKeyNotFoundException(keyId)
+        if (candidates.isEmpty()) throw missing(keyId)
 
         // Keep the copies for revocations and expiry, but verify the document just once per key pair.
         val groups = candidates.groupBy { it.ring.publicKey.fingerprint.toHex() to it.key.fingerprint.toHex() }
@@ -398,11 +411,10 @@ object PgpHelper {
         }
         if (eligible.isEmpty()) throw SignerKeyInvalidException(Reason.INVALID_BINDING)
 
-        val bytes = buffer.toByteArray()
         val matches = eligible.filter { signer ->
             // init builds a fresh verifier and resets the canonical-text line ending state.
             verifyWith(signer.key, signature) {
-                update(bytes)
+                feed(this)
                 verify()
             }
         }.distinctBy { it.primary.fingerprint.toHex() }
@@ -410,12 +422,11 @@ object PgpHelper {
         val signer = matches.singleOrNull() ?: throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
         signer.checkValidity(signature, verifiedAt)
         val primary = signer.primary
-        val verified = PgpSignatureStatus.Verified(
+        return PgpSignatureStatus.Verified(
             primaryFingerprint = primary.fingerprint.toHex().uppercase(),
             signingKeyId = signer.key.keyID,
             userId = primary.userIDs.asSequence().firstOrNull()?.safeLabel(),
         )
-        return DecryptedMessage(bytes, verified)
     }
 
     private val supportedCriticalTags = setOf(
@@ -440,17 +451,22 @@ object PgpHelper {
                 header.keyAlgorithm != signature.keyAlgorithm
             ) throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
         }
-        if (signature.signatureType != PGPSignature.BINARY_DOCUMENT &&
-            signature.signatureType != PGPSignature.CANONICAL_TEXT_DOCUMENT
+        return signature.requireSupported()
+    }
+
+    /** The document-signature policy both verification paths apply. */
+    private fun PGPSignature.requireSupported(): PGPSignature {
+        if (signatureType != PGPSignature.BINARY_DOCUMENT &&
+            signatureType != PGPSignature.CANONICAL_TEXT_DOCUMENT
         ) throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
-        when (signature.hashAlgorithm) {
+        when (hashAlgorithm) {
             HashAlgorithmTags.MD5, HashAlgorithmTags.SHA1, HashAlgorithmTags.RIPEMD160 ->
                 throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
         }
-        if (signature.hashedSubPackets?.criticalTags?.any { it !in supportedCriticalTags } == true) {
+        if (hashedSubPackets?.criticalTags?.any { it !in supportedCriticalTags } == true) {
             throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
         }
-        return signature
+        return this
     }
 
     private class EligibleKey(
