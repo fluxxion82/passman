@@ -106,7 +106,7 @@ class PgpTest : BaseTest() {
         val signed = PgpHelper.clearSign(plainText.readBytes(), privateKey, signer.password.toCharArray(), "SHA512")
 
         val verified = PgpHelper.verifyClearSign(signed, PgpKeys.readCertificates(File(signer.publicPath)))
-        assertEquals(signer.verified, verified)
+        assertEquals(signer.verified, verified.signature)
     }
 
     @Test
@@ -132,7 +132,8 @@ class PgpTest : BaseTest() {
         }
         KLogger.registerLoggers(capture)
         try {
-            assertEquals(signer.verified, PgpHelper.verifyClearSign(signed, PgpKeys.readCertificates(File(signer.publicPath))))
+            val verified = PgpHelper.verifyClearSign(signed, PgpKeys.readCertificates(File(signer.publicPath)))
+            assertEquals(signer.verified, verified.signature)
         } finally {
             KLogger.unregisterLoggers(capture)
         }

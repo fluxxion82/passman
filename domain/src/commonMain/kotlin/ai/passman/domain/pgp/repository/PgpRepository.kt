@@ -41,8 +41,8 @@ interface PgpRepository {
     suspend fun sign(plainText: String, signer: PgpKeyRef, passPhrase: String, armor: Boolean, digestName: String): Outcome<String>
 
     /** Verifies a clear-signed text against the chosen certificate [signer], and no other. */
-    suspend fun verifyClearSignature(signedText: String, signer: PgpKeyRef): Outcome<PgpSignatureStatus.Verified>
-    suspend fun verifyClearSignatureFile(signedFilePath: String, signer: PgpKeyRef): Outcome<PgpSignatureStatus.Verified>
+    suspend fun verifyClearSignature(signedText: String, signer: PgpKeyRef): Outcome<PgpVerifiedText>
+    suspend fun verifyClearSignatureFile(signedFilePath: String, signer: PgpKeyRef): Outcome<PgpVerifiedText>
     suspend fun verifySignature(signatureText: String, publicKeyPath: String): Outcome<Unit>
     suspend fun signAndEncrypt(plainText: String, recipient: PgpKeyRef, signer: PgpKeyRef, keyPassword: String): Outcome<String>
     suspend fun signAndEncryptFile(plainFilePath: String, recipient: PgpKeyRef, signer: PgpKeyRef, keyPassword: String): Outcome<String>

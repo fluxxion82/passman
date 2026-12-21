@@ -1,6 +1,7 @@
 package ai.passman.pgp.utils
 
 import ai.passman.domain.pgp.model.PgpSignatureStatus
+import ai.passman.domain.pgp.model.PgpVerifiedText
 import ai.passman.pgp.unlocking
 import ai.passman.pgp.MessageNotSignedException
 import ai.passman.pgp.NotSignedBySelectedKeyException
@@ -14,6 +15,7 @@ import ai.passman.pgp.UnsupportedMessageException.Reason.UNSIGNED_CONTENT
 import ai.passman.pgp.UnsupportedMessageException.Reason.UNSUPPORTED_FORMAT
 import ai.passman.pgp.utils.TextUtils.processLine
 import ai.passman.pgp.utils.TextUtils.readInputLine
+import ai.passman.pgp.utils.TextUtils.writeSignedLine
 import java.io.*
 import java.security.SecureRandom
 import java.util.*
@@ -135,7 +137,7 @@ object PgpHelper {
      * copy counts. Candidate resolution, signature policy and validity are those of
      * [decryptAndVerify]; a signature by any other key is refused, wherever that key is imported.
      */
-    fun verifyClearSign(message: ByteArray, certificate: List<PGPPublicKeyRing>): PgpSignatureStatus.Verified {
+    fun verifyClearSign(message: ByteArray, certificate: List<PGPPublicKeyRing>): PgpVerifiedText {
         val chosen = certificate.first().publicKey.fingerprint
         require(certificate.all { it.publicKey.hasFingerprint(chosen) })
         val input = ByteArrayInputStream(message)
@@ -143,20 +145,21 @@ object PgpHelper {
         // ArmoredInputStream parses the BEGIN PGP SIGNED MESSAGE header in its constructor.
         if (!aIn.isClearText) throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
         requireOneSignedBlock(message)
-        val bout = ByteArrayOutputStream()
 
-        // write out signed section.
-        // note: trailing white space needs to be removed from the end of
-        // each line RFC 4880 Section 7.1
+        // The armor reader removes dash escapes. Keep the signed bytes of each line
+        // with canonical CRLF only between lines, so the final separator is excluded.
+        val canonical = ByteArrayOutputStream()
         val lineOut = ByteArrayOutputStream()
         var lookAhead = readInputLine(lineOut, aIn)
         // Always write the first line we read while in clearText mode, even when
         // lookAhead came back as -1 (single-line cleartext: the byte after the trailing
         // newline triggers the transition to signature mode and returns -1).
-        bout.write(lineOut.toByteArray())
+        writeSignedLine(canonical, lineOut.toByteArray())
         while (lookAhead != -1 && aIn.isClearText) {
             lookAhead = readInputLine(lineOut, lookAhead, aIn)
-            bout.write(lineOut.toByteArray())
+            canonical.write('\r'.code)
+            canonical.write('\n'.code)
+            writeSignedLine(canonical, lineOut.toByteArray())
         }
 
         val factory = PGPObjectFactory(aIn, JcaKeyFingerprintCalculator())
@@ -171,20 +174,11 @@ object PgpHelper {
             ?: signature.keyID.takeUnless { it == 0L }
             ?: throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
 
-        val signed = bout.toByteArray()
-        return verifiedSigner(signature, keyId, { id -> signerCandidates(certificate, id) }, ::NotSignedBySelectedKeyException) {
-            // read the input, making sure we ignore the last newline.
-            val sigIn = ByteArrayInputStream(signed)
-            val line = ByteArrayOutputStream()
-            var ahead = readInputLine(line, sigIn)
-            processLine(it, line.toByteArray())
-            while (ahead != -1) {
-                ahead = readInputLine(line, ahead, sigIn)
-                it.update('\r'.code.toByte())
-                it.update('\n'.code.toByte())
-                processLine(it, line.toByteArray())
-            }
+        val signed = canonical.toByteArray()
+        val verified = verifiedSigner(signature, keyId, { id -> signerCandidates(certificate, id) }, ::NotSignedBySelectedKeyException) {
+            it.update(signed)
         }
+        return PgpVerifiedText(signed.decodeToString().replace("\r\n", "\n"), verified)
     }
 
     /**
@@ -789,32 +783,6 @@ object PgpHelper {
             aOut.close()
         }
         return byteOut.toByteArray()
-    }
-
-    fun extractContentFromClearSign(signedMessage: ByteArray): ByteArray {
-        return try {
-            val aIn = ArmoredInputStream(ByteArrayInputStream(signedMessage))
-            val bout = ByteArrayOutputStream()
-
-            //
-            // write out signed section using the local line separator.
-            // note: trailing white space needs to be removed from the end of
-            // each line RFC 4880 Section 7.1
-            //
-            val lineOut = ByteArrayOutputStream()
-            val isFirstLineText: Boolean = aIn.isClearText
-            var lookAhead: Int = readInputLine(lineOut, aIn)
-            if (lookAhead != -1 && isFirstLineText) {
-                bout.write(lineOut.toByteArray())
-                while (lookAhead != -1 && aIn.isClearText) {
-                    lookAhead = readInputLine(lineOut, lookAhead, aIn)
-                    bout.write(lineOut.toByteArray())
-                }
-            }
-            bout.toByteArray()
-        } catch (ex: Exception) {
-            throw PGPException("", ex)
-        }
     }
 
     fun createDetachedSignature(secretKey: PGPSecretKey, password: CharArray, data: ByteArray): ByteArray {

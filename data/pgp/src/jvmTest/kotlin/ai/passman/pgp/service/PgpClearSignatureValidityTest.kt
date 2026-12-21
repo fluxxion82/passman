@@ -5,6 +5,7 @@ import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.domain.pgp.model.PgpKeyRef
 import ai.passman.domain.pgp.model.PgpSignatureStatus
+import ai.passman.domain.pgp.model.PgpVerifiedText
 import ai.passman.pgp.singleKeyRef
 import ai.passman.pgp.utils.PgpKeys
 import java.io.File
@@ -51,8 +52,10 @@ class PgpClearSignatureValidityTest {
         writeBytes(sender.certificate.encoded + other.certificate.encoded)
     }
 
-    private fun assertVerified(expected: PgpSignatureStatus.Verified, outcome: Outcome<PgpSignatureStatus.Verified>) {
-        assertEquals(expected, assertIs<Outcome.Success<PgpSignatureStatus.Verified>>(outcome, (outcome as? Outcome.Error)?.message).value)
+    private fun assertVerified(expected: PgpSignatureStatus.Verified, outcome: Outcome<PgpVerifiedText>): PgpVerifiedText {
+        val verified = assertIs<Outcome.Success<PgpVerifiedText>>(outcome, (outcome as? Outcome.Error)?.message).value
+        assertEquals(expected, verified.signature)
+        return verified
     }
 
     private fun assertInvalid(message: String, outcome: Outcome<*>) {
@@ -62,8 +65,38 @@ class PgpClearSignatureValidityTest {
     }
 
     @Test
-    fun `a clear signature by the chosen primary verifies and names its signer`() {
-        assertVerified(sender.verified, verify(fixtures.clearSigned(text), sender.publicPath))
+    fun `a clear signature by the chosen primary returns the signed text and names its signer`() {
+        val verified = assertVerified(sender.verified, verify(fixtures.clearSigned(text), sender.publicPath))
+        assertEquals(text, verified.text)
+    }
+
+    @Test
+    fun `trailing spaces and tabs added after signing verify but are absent from the signed text`() {
+        val original = "  first line\n\n\tsecond line"
+        val signed = fixtures.clearSigned(original)
+        val padded = signed.replace(original, "  first line \t\n \t\n\tsecond line\t ")
+        check(padded != signed)
+
+        val verified = assertVerified(sender.verified, verify(padded, sender.publicPath))
+        assertEquals(original, verified.text)
+    }
+
+    @Test
+    fun `an empty signed message returns empty text`() {
+        val verified = assertVerified(sender.verified, verify(fixtures.clearSigned(""), sender.publicPath))
+        assertEquals("", verified.text)
+    }
+
+    @Test
+    fun `a file and pasted text return the same signed text`() {
+        val signed = fixtures.clearSigned("first line \t\nsecond line\t ")
+        val file = File(dir, "signed.txt.asc").apply { writeText(signed) }
+        val chosen = sender.publicPath.singleKeyRef()
+
+        val pasted = assertVerified(sender.verified, verify(signed, chosen))
+        val opened = assertVerified(sender.verified, client.verifyClearSignatureFile(file.path, chosen))
+        assertEquals(text, pasted.text)
+        assertEquals(pasted.text, opened.text)
     }
 
     @Test
@@ -225,21 +258,24 @@ class PgpClearSignatureValidityTest {
     }
 
     @Test
-    fun `the usual Version and Comment headers of a signature block still verify`() {
+    fun `Version and Comment headers of a signature block verify but are absent from the signed text`() {
         val signed = fixtures.clearSigned(text).replace("\r\n", "\n")
         val headers = "Version: GnuPG v1.4.11 (GNU/Linux)\nComment: https://example.org/keys\n"
         val message = signed.replace("-----BEGIN PGP SIGNATURE-----\n", "-----BEGIN PGP SIGNATURE-----\n$headers")
         check(message != signed)
-        assertVerified(sender.verified, verify(message, sender.publicPath))
+        val verified = assertVerified(sender.verified, verify(message, sender.publicPath))
+        assertEquals(text, verified.text)
     }
 
     @Test
-    fun `a dash-escaped line and CRLF line endings still verify`() {
-        val dashed = "- a list item\n-----not a header\nlast"
+    fun `verification removes dash escapes and returns UTF-8 text with LF even for CRLF input`() {
+        val dashed = "- a list item\n-----not a header\ncafé 二"
         val made = client.clearSign(dashed, sender.secretPath.singleKeyRef(), sender.password)
         val signed = assertIs<Outcome.Success<String>>(made).value.replace("\r\n", "\n")
-        assertVerified(sender.verified, verify(signed, sender.publicPath))
-        assertVerified(sender.verified, verify(signed.replace("\n", "\r\n"), sender.publicPath))
+        val lf = assertVerified(sender.verified, verify(signed, sender.publicPath))
+        val crlf = assertVerified(sender.verified, verify(signed.replace("\n", "\r\n"), sender.publicPath))
+        assertEquals(dashed, lf.text)
+        assertEquals(dashed, crlf.text)
     }
 
     @Test

@@ -215,9 +215,9 @@ open class PgpCryptViewModel(
         }
     }
 
-    private fun CryptRun.showOutput(output: String, signature: PgpSignatureStatus? = null) {
+    private fun CryptRun.showOutput(output: String, signature: PgpSignatureStatus? = null, hasOutputFile: Boolean = fileTarget) {
         signatureStatus.value = signature.takeUnless { it == PgpSignatureStatus.Unsigned }
-        outputFilePath.value = if (fileTarget) output else null
+        outputFilePath.value = if (hasOutputFile) output else null
         outputText.value = output
     }
 
@@ -260,8 +260,7 @@ open class PgpCryptViewModel(
             VerifyClearSignature.VerifyClearSignPgpText(inputText.value, signer)
         }
         complete(verifyClearSignature(request), "Signature verification failed.") { verified ->
-            signatureStatus.value = verified
-            outputText.value = "Signature is valid."
+            showOutput(verified.text, verified.signature, hasOutputFile = false)
         }
     }
 

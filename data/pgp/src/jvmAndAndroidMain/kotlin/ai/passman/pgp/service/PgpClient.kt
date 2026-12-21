@@ -22,6 +22,7 @@ import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.PgpKeyRef
 import ai.passman.domain.pgp.model.PgpSignatureStatus
+import ai.passman.domain.pgp.model.PgpVerifiedText
 import ai.passman.domain.pgp.model.UserIdAction
 import java.io.*
 import java.nio.file.Files
@@ -276,14 +277,14 @@ class PgpClient(
         signedText: String,
         signer: PgpKeyRef,
         account: List<PGPPublicKeyRing> = emptyList(),
-    ): Outcome<PgpSignatureStatus.Verified> =
+    ): Outcome<PgpVerifiedText> =
         verifyClearSigned(signer, account) { StringBuilder(signedText).append("\n").toString().toByteArray() }
 
     fun verifyClearSignatureFile(
         filePath: String,
         signer: PgpKeyRef,
         account: List<PGPPublicKeyRing> = emptyList(),
-    ): Outcome<PgpSignatureStatus.Verified> =
+    ): Outcome<PgpVerifiedText> =
         // Verification is a read. It used to append a newline to the signed file first, which
         // grew the file by a byte on every check — cumulative damage to the very artifact whose
         // integrity was being confirmed.
@@ -293,7 +294,7 @@ class PgpClient(
         signer: PgpKeyRef,
         account: List<PGPPublicKeyRing>,
         message: () -> ByteArray,
-    ): Outcome<PgpSignatureStatus.Verified> =
+    ): Outcome<PgpVerifiedText> =
         catchingCancellable {
             val chosen = { ring: PGPPublicKeyRing ->
                 ring.publicKey.fingerprint.toHexString().equals(signer.primaryFingerprint, ignoreCase = true)
@@ -304,7 +305,7 @@ class PgpClient(
             if (selected.isEmpty()) throw SelectedKeyUnavailableException()
             Outcome.Success(PgpHelper.verifyClearSign(message(), selected + account.filter(chosen)))
         }.getOrElse {
-            KLogger.e(it) { "failed to verify clear signature" }
+            KLogger.e { "failed to verify clear signature: ${it::class.simpleName}" }
             it.toPgpOutcome("failed to verify clear signature", PgpFailure.SignVerifyFailure)
         }
 

@@ -608,21 +608,21 @@ internal class LocalPgpRepository(
         pgpClient.sign(plainText, signer, passPhrase, armor, digestName, accountCertificates())
     }
 
-    override suspend fun verifyClearSignature(signedText: String, signer: PgpKeyRef): Outcome<PgpSignatureStatus.Verified> =
+    override suspend fun verifyClearSignature(signedText: String, signer: PgpKeyRef): Outcome<PgpVerifiedText> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
                 pgpClient.verifyClearSignature(signedText, signer, accountCertificates())
             }.onFailure {
-                KLogger.e(it) { "failed to verify signature, ${it.message}" }
+                KLogger.e { "failed to verify clear signature: ${it::class.simpleName}" }
             }.getOrNull() ?: Outcome.Error("failed to verify signature", PgpFailure.SignVerifyFailure)
         }
 
-    override suspend fun verifyClearSignatureFile(signedFilePath: String, signer: PgpKeyRef): Outcome<PgpSignatureStatus.Verified> =
+    override suspend fun verifyClearSignatureFile(signedFilePath: String, signer: PgpKeyRef): Outcome<PgpVerifiedText> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
                 pgpClient.verifyClearSignatureFile(signedFilePath, signer, accountCertificates())
             }.onFailure {
-                KLogger.e(it) { "failed to verify signature, ${it.message}" }
+                KLogger.e { "failed to verify clear signature file: ${it::class.simpleName}" }
             }.getOrNull() ?: Outcome.Error("failed to verify signature", PgpFailure.SignVerifyFailure)
         }
 
