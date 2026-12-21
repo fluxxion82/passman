@@ -362,6 +362,30 @@ class PgpThirdPartySignedMessageTest {
     }
 
     @Test
+    fun `a user id added after signing cannot cover a gap after the first certification expired`() {
+        val (message, signer) = messageBeforeSecondUserId(firstLifetimeSeconds = 7 * DAY)
+        assertInvalid(verify(message, listOf(signer.publicPath)), "This signature has expired.")
+    }
+
+    @Test
+    fun `a user id added after signing preserves verification when the first certification was live`() {
+        val (message, signer) = messageBeforeSecondUserId(firstLifetimeSeconds = 0)
+        assertDecryption(verify(message, listOf(signer.publicPath)), text, signer.verified)
+    }
+
+    private fun messageBeforeSecondUserId(firstLifetimeSeconds: Long): Pair<String, PgpMessageFixtures.Ring> {
+        val primary = fixtures.datedKey(created = Date(System.currentTimeMillis() - 30 * DAY * 1000))
+        fun day(number: Long) = Date(primary.publicKey.creationTime.time + number * DAY * 1000)
+
+        val original = fixtures.historicalSigner(
+            key = primary, certifiedAt = day(1), certificationLifetimeSeconds = firstLifetimeSeconds,
+        )
+        val message = fixtures.message(text, signers = listOf(original), created = day(10))
+        val refreshed = fixtures.withSecondUserId(original) { setSignatureCreationTime(false, day(20)) }
+        return message to refreshed
+    }
+
+    @Test
     fun `a revoked user id's old expiry does not invalidate a signer renewed on another id`() {
         val ring = fixtures.renewedAfterRevokedUserId()
         val message = fixtures.message(text, signers = listOf(ring))
