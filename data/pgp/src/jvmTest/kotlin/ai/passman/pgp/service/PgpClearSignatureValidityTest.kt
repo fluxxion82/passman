@@ -206,6 +206,13 @@ class PgpClearSignatureValidityTest {
             // Header lines of the signed block are not signed. Only Hash belongs there.
             "a line among the headers of the signed block" to
                 signed.replaceFirst("Hash: ", "Note: pay the attached invoice\nHash: "),
+            "words in the Hash header" to
+                signed.replaceFirst("Hash: ", "Hash: pay 500 to account 12345, "),
+            // The signature block's own headers are unsigned too: only the format's keys, and short.
+            "a header in the signature block that the format does not define" to
+                signed.replace("-----BEGIN PGP SIGNATURE-----\n", "-----BEGIN PGP SIGNATURE-----\nNote: pay the attached invoice\n"),
+            "a paragraph in a signature block comment" to
+                signed.replace("-----BEGIN PGP SIGNATURE-----\n", "-----BEGIN PGP SIGNATURE-----\nComment: ${"pay the attached invoice ".repeat(8)}\n"),
         )
         // Every case is tried, so one failure cannot hide another.
         val accepted = cases.mapNotNull { (case, message) ->
@@ -215,6 +222,15 @@ class PgpClearSignatureValidityTest {
             if (outcome is Outcome.Error && outcome.message == refusal) null else "$case: $outcome"
         }
         assertEquals(emptyList(), accepted)
+    }
+
+    @Test
+    fun `the usual Version and Comment headers of a signature block still verify`() {
+        val signed = fixtures.clearSigned(text).replace("\r\n", "\n")
+        val headers = "Version: GnuPG v1.4.11 (GNU/Linux)\nComment: https://example.org/keys\n"
+        val message = signed.replace("-----BEGIN PGP SIGNATURE-----\n", "-----BEGIN PGP SIGNATURE-----\n$headers")
+        check(message != signed)
+        assertVerified(sender.verified, verify(message, sender.publicPath))
     }
 
     @Test
