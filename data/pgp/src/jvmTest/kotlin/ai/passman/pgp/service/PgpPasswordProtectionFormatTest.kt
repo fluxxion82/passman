@@ -16,10 +16,10 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.test.AfterTest
 import kotlin.test.Test
-import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import org.bouncycastle.bcpg.AEADAlgorithmTags
 import org.bouncycastle.bcpg.ArmoredOutputStream
 import org.bouncycastle.bcpg.BCPGInputStream
@@ -73,7 +73,8 @@ class PgpPasswordProtectionFormatTest {
         assertRefused(Protection.GNU_DIVERT_TO_CARD)
 
     @Test
-    fun `every protection format either keeps the key material or leaves the file untouched`() {
+    fun `supported formats keep key material and only unsupported formats may refuse without writing`() {
+        val supported = setOf(Protection.UNPROTECTED, Protection.SHA1_CFB, Protection.CHECKSUM_CFB)
         val problems = buildList {
             for (format in Protection.entries) {
                 for (subkeyOnly in listOf(true, false)) {
@@ -85,6 +86,7 @@ class PgpPasswordProtectionFormatTest {
                         .toList()
                     val failure = runCatching { client.changePassword(selected, old, "new-password") }.exceptionOrNull()
                     if (failure != null) {
+                        if (format in supported) add("$label: refused a supported format")
                         if (failure.message != unsafe) add("$label: refused with ${failure.javaClass.simpleName}")
                         if (!before.contentEquals(file.readBytes())) add("$label: refused after changing the file")
                         continue
@@ -108,7 +110,7 @@ class PgpPasswordProtectionFormatTest {
         val before = file.readBytes()
         val failure = assertFailsWith<PGPException> { client.changePassword(selected, old, "new-password") }
         assertEquals(unsafe, failure.message)
-        assertContentEquals(before, file.readBytes())
+        assertTrue(before.contentEquals(file.readBytes()), "$format refusal changed the key file")
     }
 
     /** An ordinary two-key ring with the subkey (or every key) rewritten into [format]. */
@@ -135,7 +137,9 @@ class PgpPasswordProtectionFormatTest {
         for ((before, after) in keys.zip(parsed)) {
             if (subkeyOnly && before.isMasterKey) continue
             assertEquals(format.usage, after.s2KUsage, "$format usage octet")
-            if (format.unlocks) assertContentEquals(material(before, old), material(after, old), "$format unlock")
+            if (format.unlocks) {
+                assertTrue(material(before, old).contentEquals(material(after, old)), "$format changed the key material")
+            }
         }
         if (format == Protection.GNU_DIVERT_TO_CARD) {
             // BC 1.87 reads the card serial number as an IV plus "secret" data, not as a stub.

@@ -193,6 +193,18 @@ class PgpSubkeyValidityTest {
     }
 
     @Test
+    fun `a revoked user id in a refreshed public copy cannot grant signing through an older secret ring`() {
+        val original = fixtures.historicalSigner(primaryFlags = KeyFlags.CERTIFY_OTHER or KeyFlags.SIGN_DATA)
+        val signer = original.secretPath.singleKeyRef()
+        assertEquals(original.signingId, PgpKeys.readSecretKey(signer).keyID)
+
+        // The second ID has no flags of its own. Only the revoked ID ever granted signing.
+        val refreshed = fixtures.withSecondUserId(original, revokeFirst = true)
+        val account = PgpKeys.readCertificates(File(refreshed.publicPath))
+        assertFailsWith<SigningKeyUnavailableException> { PgpKeys.readSecretKey(signer, account) }
+    }
+
+    @Test
     fun `a revoked user id's old expiry does not end a certificate renewed on another id`() {
         val ring = fixtures.renewedAfterRevokedUserId()
         assertTrue(PgpKeys.readPublicKey(ring.publicPath.singleKeyRef()).isMasterKey)

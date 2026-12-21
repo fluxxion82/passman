@@ -296,11 +296,24 @@ internal class PgpMessageFixtures(private val directory: File) {
      */
     fun renewedAfterRevokedUserId(): Ring {
         val key = datedKey(rsa = true)
-        val created = key.publicKey.creationTime.time
         val flags = KeyFlags.CERTIFY_OTHER or KeyFlags.SIGN_DATA or KeyFlags.ENCRYPT_COMMS or KeyFlags.ENCRYPT_STORAGE
         val old = "Old <old@example.com>"
         val ring = historicalSigner(rsa = true, key = key, primaryFlags = flags, lifetimeSeconds = 2 * DAY, userId = old)
+        return withSecondUserId(ring, revokeFirst = true) {
+            setKeyFlags(true, flags)
+            setKeyExpirationTime(false, 30 * DAY)
+        }
+    }
+
+    /** Certify a second ID on day four, leaving the original files available as older copies. */
+    fun withSecondUserId(
+        ring: Ring,
+        revokeFirst: Boolean = false,
+        certification: PGPSignatureSubpacketGenerator.() -> Unit = {},
+    ): Ring {
         val primary = ring.certificate.publicKey
+        val created = primary.creationTime.time
+        val old = primary.userIDs.asSequence().single()
         val private = PgpKeys.getPrivateKey(ring.signingKey, ring.password)
         fun selfSignature(type: Int, day: Long, id: String, hashed: PGPSignatureSubpacketGenerator.() -> Unit = {}) =
             PGPSignatureGenerator(signerBuilder(primary), primary).apply {
@@ -311,15 +324,15 @@ internal class PgpMessageFixtures(private val directory: File) {
                 }.generate())
             }.generateCertification(id, primary)
         val new = "New <new@example.com>"
-        val revoked = PGPPublicKey.addCertification(primary, old, selfSignature(PGPSignature.CERTIFICATION_REVOCATION, 3, old))
+        val updated = if (revokeFirst) {
+            PGPPublicKey.addCertification(primary, old, selfSignature(PGPSignature.CERTIFICATION_REVOCATION, 3, old))
+        } else {
+            primary
+        }
         val renewed = PGPPublicKey.addCertification(
-            revoked, new,
-            selfSignature(PGPSignature.POSITIVE_CERTIFICATION, 4, new) {
-                setKeyFlags(true, flags)
-                setKeyExpirationTime(false, 30 * DAY)
-            },
+            updated, new, selfSignature(PGPSignature.POSITIVE_CERTIFICATION, 4, new, certification),
         )
-        return replaceCertificate(ring, PGPPublicKeyRing(listOf(renewed)), "renewed")
+        return replaceCertificate(ring, PGPPublicKeyRing.insertPublicKey(ring.certificate, renewed), "renewed")
     }
 
     private fun replaceCertificate(ring: Ring, certificate: PGPPublicKeyRing, name: String): Ring {
