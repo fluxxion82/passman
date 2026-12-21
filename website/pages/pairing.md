@@ -1,33 +1,33 @@
 # Pairing
 
-Pairing is how two devices you own come to trust each other. It happens once per pair of devices, it is explicit and mutual, and there is no trust-on-first-use: until both of you have confirmed, an unpaired device is simply refused by the sync server.
+Pairing is how two devices you own come to trust each other. When you tap **Confirm pairing**, that device saves its own pairing. For a new pair, confirm on both devices before you sync. Cancelling on one device leaves any confirmation already saved on the other in place. A saved pairing stays on the device until you remove or replace it. There is no trust-on-first-use: the sync server refuses any device that is not paired.
 
 ## Before you start
 
-- Both devices on the same local network. Guest Wi-Fi with client isolation will not work.
-- Both signed in to Passman, on the same app version.
+- Both devices able to reach each other directly. The same local network is the usual setup, though routed addresses can work. Guest or public Wi-Fi may block devices from reaching each other.
+- Both signed in to Passman. Use the same app version on both devices for [sync](sync.md#running-a-sync).
 - Firewalls allowing inbound TCP 2323 (sync) and 2324 (pairing) on both devices.
-- Settings → **Manage Paired Devices** open on both.
+- Settings → **Manage Paired Devices** open on both. The screen is titled **Manage paired devices**.
 
-Opening that screen is what starts the pairing listener on port 2324. It serves exactly one thing, this device's public identity bundle, and it stops the moment you leave the screen. No vault data is reachable on it.
+Opening that screen starts the pairing listener on port 2324. It sends and accepts public identity bundles and serves the legacy RSA public key at `GET /download/publicKey`. No vault data is reachable on that port. Bundles are capped at 16 KiB, and downloads and submissions share a limit of eight bundle requests per 60 seconds per listener. Leaving the screen closes the pairing listener.
 
 ## Three ways to run the ceremony
 
-Every pairing ends the same way: both devices hold the other's public identity, and both humans have confirmed. What differs is how you prove there is nobody in the middle.
+Every completed pairing leaves each device with the other's public identity and your confirmation. By default you pair using the displayed code, either by scanning it or by pasting it. You can also type the peer's address and compare the safety numbers yourself.
 
 ### Scan a code
 
-The default. One device shows a QR code; the other scans it.
+One device shows a QR code. The other scans it on Android. **Scan QR** appears only on devices where the app supports camera scanning.
 
-1. Device A shows its pairing code on screen. If A has several network addresses, pick the one B can reach; the code is rebuilt for it.
-2. On device B, scan the code (Android) or paste it into the address field (see below).
-3. B fetches A's identity bundle from the address in the code, checks it against the digest in the code, then pushes its own bundle to A together with a proof: an HMAC keyed by the code's single-use nonce over both bundles.
-4. A verifies the proof. Both devices now show a **Confirm** card. The 25-digit safety number is still displayed, but you do not have to compare it: the proof already shows that B saw A's screen and that the two identities are bound to each other.
-5. On each device, enter a name for the other device, choose what it may sync, and confirm.
+1. Device A shows its pairing code under **Pair with this device**. If A has several network addresses, pick the one B can reach and Passman rebuilds the code for it.
+2. On device B, tap **Scan QR** and point the camera at A's code. You can also [paste the code](#paste-a-code).
+3. B fetches A's identity bundle from the address in the code and checks it against the digest in the code. Then B sends its own bundle to A with a proof, an HMAC over both bundles keyed by the code's single-use nonce.
+4. B shows the confirmation card after checking the digest and sending its bundle. A shows its card after verifying the proof. Both cards still display the 25-digit safety number, which you can compare if you want to.
+5. Once both screens show a confirmation card, enter a name for the other device on each one and tap **Confirm pairing** on each.
 
 ### Paste a code
 
-For a desktop with no camera. On device A tap **Copy code**; the code goes through the same expiring clipboard as a password. On device B paste it into the address field and begin pairing. Passman recognises a pairing code and treats it exactly like a scan.
+Use this option on desktop or whenever you prefer to paste. On device A tap **Copy code**. If clipboard expiry is enabled, Passman clears the copied code the same way it clears a copied password. On device B tap **Enter address manually**, paste into **Peer address or pairing code**, then tap **Start pairing**. Passman recognises the code and uses the same exchange as a scan. Confirm on both devices as above.
 
 A pairing code looks like this:
 
@@ -35,63 +35,65 @@ A pairing code looks like this:
 passman-pair:v1?host=192.168.1.20&port=2324&digest=…&nonce=…
 ```
 
-It carries an address, the pairing port, a SHA-256 digest of A's identity bundle, and a random nonce. There is no key material in it. The nonce is what gives the code meaning, and it is single-use: a verified proof spends it, showing a fresh code retires the old one, and a scan of an already-spent code is dropped.
+It carries an address, the pairing port, a SHA-256 digest of A's identity bundle, and a random nonce. The device's keys are exchanged separately. Use the code currently on screen. A verified proof spends the nonce, so reusing that code cannot open another confirmation card on the device that displayed it. Showing a fresh code, switching to manual entry, or leaving the screen retires the old code.
 
 ### Type the address
 
-Choose **Enter address manually** and type the peer's IP address, which the peer's screen shows. Both devices fetch each other's bundle and both screens show the same **25-digit safety number** in five groups of five. Compare them by eye, tick the box saying you did, and confirm on both. A mismatch means a mistyped address or someone on the path substituting keys. Cancel, and nothing is recorded.
+On each device, choose **Enter address manually**, type the IP address shown on the other device into **Peer address or pairing code**, then tap **Start pairing**. Both devices fetch each other's bundle and display a 25-digit safety number in five groups of five. Compare all the digits. If they match, tick **I compared these values on both devices and they match**, enter a name for the other device, and tap **Confirm pairing** on each. If the digits differ, tap **Cancel**. The devices are comparing different bundles, which can happen if an address was mistyped or someone interfered with the exchange.
 
-You also land here automatically when a scanned code's proof does not hold up: an app that predates pairing codes, a stale code, a re-scan of a spent code, or someone on the network trying their luck. Nothing is armed by a failed proof; the humans fall back to comparing numbers.
+If a code proof fails, the device showing the code displays "Pairing failed" with **Show QR again** and **Enter address manually**. Tap **Show QR again** to get a fresh code, or choose **Enter address manually** and start a new exchange to compare the numbers.
 
 ## What the safety number is
 
-`SHA-256("passman-device-safety-number-v1" ‖ bundleA ‖ bundleB)`, with the two bundles ordered by their own digests so both sides compute the same value, rendered as 25 decimal digits. It commits to both devices' public keys at once. Anyone who swapped a key on the wire would produce a different number on one screen.
+Passman computes `SHA-256("passman-device-safety-number-v1" ‖ bundleA ‖ bundleB)` with the two canonical bundles ordered by their own digests so both sides compute the same value. It writes the result as a decimal number and displays its first 25 digits, in five groups of five. That number checks both devices' bundles, including all three public keys in each. Different digits mean you should cancel the exchange.
 
 ## What gets pinned
 
 On confirm, each device stores the other's:
 
-- RSA-2048 public key (SPKI) pin, used for mutual TLS on every sync
+- SHA-256 fingerprint of the peer's DER-encoded RSA-2048 public key (SPKI), used as the mutual TLS pin on every sync
 - X25519 + ML-KEM-768 public key, used to seal sync payloads
 - ML-DSA-65 public key, used to verify the signature on sync payloads
 - a digest of the whole identity bundle
 
-These are never re-fetched. Every future sync verifies against the copies pinned at the ceremony.
+A confirmed signed pairing uses the stored keys for sync. Run the ceremony again to update them. Legacy pairings use the stored TLS pin and fetch peer keys over that pinned connection, as described below.
 
-The pending exchange stays open for 5 minutes. After that, or if you cancel, it is discarded and you start again.
+You have five minutes to confirm a pending exchange. If it expires or you cancel it, start a fresh exchange on that device.
 
 ## Per-device permissions
 
-While pairing, and later from the device's row, each device chooses what the other is allowed to sync: **passwords**, **PGP keys**, **keystores**. These are enforced on the receiving side on every request, not only in the UI. A device without the PGP box ticked cannot push or pull your keyrings no matter what it asks for.
+A new pairing allows all three kinds of sync. To change permissions, go to **Manage Paired Devices** after pairing and use the **Allowed sync** checkboxes on the other device's card (**Passwords**, **PGP**, and **Keystore**). The device receiving a sync request checks these permissions every time. If you clear **PGP** on a peer's card, that peer cannot push or pull your keyrings.
 
 ## Device names
 
-The name you give a peer is the identity key of the pairing record. Re-running the ceremony under the **same name** updates the address and the post-quantum keys while the TLS pin carries over. Use a name you will recognise later, and reuse it deliberately.
+Use a name you will recognise later. When you confirm a pairing, Passman replaces any saved record with the same name or TLS pin and saves the address and keys from the new exchange. If you reuse a name for a device with a different TLS pin, the new pairing takes that name and loses the old device's address history. If you pair the same TLS pin under a new name, the records become one and the history for that pin carries over. An artifact stays allowed only if every record being replaced allowed it.
 
 ## Pairing security states
 
-Pairings made before post-quantum sealing shipped carry a weaker state until upgraded.
+The label on each paired device's card tells you which keys sync uses and whether you need to run the ceremony again.
 
 | State | Meaning |
 | --- | --- |
-| Legacy RSA | Made before the ceremony existed. Syncs use classical RSA-OAEP + AES-GCM sealing, unsigned, with peer keys fetched over the pinned TLS channel each time. Run **Upgrade pairing security** from the device's row to re-run the ceremony. |
-| Awaiting confirmation | The peer's pinned post-quantum keys went stale, for example because it had to regenerate a key file. Sync is refused in both directions until the ceremony is re-run. |
-| Signed hybrid required | Current. Only signed post-quantum payloads are accepted, under exactly the keys pinned at pairing. |
+| **Legacy transport pin** | Sync fetches the peer's hybrid key over pinned mutual TLS and sends hybrid-encrypted payloads, signed when the peer supports it. It can still receive older payloads encrypted with RSA-OAEP + AES-GCM. Tap **Upgrade pairing security** to run the ceremony again, pin the post-quantum keys, and require ML-DSA signatures. |
+| **Re-verification needed — sync is paused until the safety number is re-confirmed** | Passman can put signed pairings in this state after setting aside an unusable post-quantum key file on this device. Sync is paused in both directions for those pairings. Tap **Re-verify pairing** to run the ceremony again. |
+| **Post-quantum signed sync** | Sync uses the pinned hybrid key for sealing and requires payloads signed by the peer's pinned ML-DSA key. |
 
 A successful sync never promotes a pairing. Only a confirmed ceremony does.
 
 ## When a device's address changes
 
-The address is what you paired *at*, not what you paired *with*. Passman remembers every address a peer has answered on, and before a sync it checks which of them sit on a network this device is currently attached to. Back on your home network after a trip, the old address is tried first and usually just works. If the peer's address changed on the same network, the sync target chooser lets you enter the new one, or you re-run pairing under the same name.
+Passman tries the saved address first, then up to four addresses where a sync succeeded, most recent first. An address joins that history only after a completed sync. If Passman can tell that none of the saved addresses is on a network this device is on, it gives them 10 seconds instead of 60. An address reached through a route can still work.
+
+To change the saved address, open **Sync with device**, tap the pencil beside the peer (for example, **Edit address for Laptop**), enter the new address, and tap **Save**. **Devices** on a sync error opens the same dialog, even if you have just one pairing. Editing the address leaves the pinned keys in place.
 
 See [Syncing](sync.md#when-the-peer-moved) for how this behaves when neither device is where it was.
 
 ## Removing a device
 
-Removing a paired device stops every future sync with it, in both directions. It cannot take back what that device already copied. If a device is lost, remove it, and treat every credential it held as exposed.
+Tap the **Remove device** icon on the peer's card, then tap **Remove** in **Remove device?**. This stops future syncs with that pairing in both directions. Any data the other device already copied stays with it. To sync with it again, run the pairing ceremony again.
 
 ## What an observer on your network sees
 
-During pairing: the public identity bundles, in the clear, on port 2324. Those are public keys, and substituting them is exactly what the safety number or the code's proof detects. The pairing exchange is plaintext by design: there is no shared trust yet to authenticate a TLS channel with, so authenticity comes from the humans, not the wire.
+During pairing, the public identity bundles travel in the clear on port 2324. The pairing exchange uses plaintext because the devices have yet to establish trust. With a code, the digest ties the fetched bundle to the code and the proof ties the two bundles to the same exchange. With manual entry, you check the bundles by comparing the safety numbers on the two screens.
 
-There is no broadcast, no discovery, and nothing listening when the screen is closed. If you see Passman traffic you did not initiate, that is a bug worth reporting.
+Pairing uses direct connections to the peer's address, with no broadcast discovery. Leaving **Manage paired devices** closes the pairing listener. Sync and **Receive** mode under **Transfer Passwords** can open the separate data listener on port 2323.

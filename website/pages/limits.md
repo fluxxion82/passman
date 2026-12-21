@@ -1,46 +1,47 @@
 # Known limits
 
-The honest list. Some of these are design decisions that will not change; some are tracked work. Where there is a workaround, it is here.
+The honest list of what the current app does not do, or does only partly. Where there is a workaround, it is here.
 
 ## Sync
 
-- **Manual only.** No background or scheduled sync. Each artifact (passwords, PGP keys, keystores) syncs separately, and both devices have to tap within 60 seconds of each other.
+- **Manual only.** Start sync on both devices within the countdown. Passwords, PGP keys, and keystores each have their own session. The countdown is normally 60 seconds. If Passman can tell that none of your saved peer addresses is on a local network this device is connected to, you have 10 seconds and it still tries those addresses. **Receive** in **Settings** → **Transfer Passwords** also opens the data listener.
 - **Whole-artifact transfers**, never deltas.
-- **Same build on both devices.** Cross-version sync is unsupported. A peer on an older build re-serialises only the fields it knows, and if its copy wins a merge, fields it never knew are silently dropped. A build old enough to predate entry history drops deletion records and syncs deleted entries back alive.
-- **Merge is whole-entry**, newest wins, on device wall clocks. Concurrent edits to different fields of one entry keep only one side's changes. A device with a skewed clock consistently wins or loses.
-- **Deleted entries stay deleted for 90 days.** A device out of contact for longer can bring an entry back.
-- **Deleted PGP keys and keystores come back.** File-level sync has no deletion records; delete on both devices.
-- **LAN only.** No relay, no internet sync. Nothing crosses a NAT unless you build the network path yourself.
-- **No discovery.** Addresses are typed, scanned, or remembered from earlier syncs. A first visit to a new network needs a re-pair under the same device name.
+- **Same version on both devices.** Cross-version sync is unsupported, and Passman does not check version equality before syncing. An older build re-serialises only the fields it knows. If its copy wins a merge, fields it never knew can be silently dropped. A build old enough to predate entry history can drop deletion records and sync deleted entries back alive. PGP sync copies keyring files even if the receiving build cannot read their algorithms. It may then fail to list or use those keys.
+- **Credential fields merge together.** Entries match by UUID. For two live copies, the newer modification time (`dateCreated`) wins for the name, username, password, website, notes, TOTP seed, and custom fields. Passman keeps the local fields on a tie. Concurrent edits to different fields keep only one side's changes, and a skewed clock can decide which. Passman combines activity histories, keeps up to 20 records with deletions taking priority, and retains the earliest known creation time (`createdAt`). A legacy entry without a UUID gets one derived from its name and username when read. If those differ across devices before the UUID is saved, the entry can appear twice. A saved UUID survives a rename.
+- **Deleted entries stay deleted for 90 days.** Deletion wins over an edit regardless of the devices' clocks. Once the deletion record ages out, a peer still holding the live entry can bring it back.
+- **Deleted PGP keys and keystores can come back.** File sync has no deletion records. Delete these files on both devices. Sync compares paths relative to the artifact directory, skips identical files, and moves a differing local version into the sibling `.conflicts` directory before replacing it.
+- **Bundle limits.** An incoming PGP or keystore bundle can contain up to 1,024 entries and 50 MiB of uncompressed data. The pairing listener on port 2324 caps bundles at 16 KiB and allows eight bundle requests per 60 seconds per listener. The legacy public-key download endpoint, `/download/publicKey`, is on the same port.
+- **Designed for a LAN.** Passman connects directly to the paired device. There is no relay or NAT traversal service. A routed address can work if your network makes it reachable.
+- **No discovery.** Sync tries the saved address first, then up to four addresses where a sync completed, most recent first. To change an address, open **Sync with device**, tap the pencil next to the device (**Edit address for `<name>`**), enter the new address, and tap **Save**. **Devices** on a sync error opens the same chooser. Editing the address keeps your pairing and pinned keys.
 - **Both devices must be on a network that allows peers to talk.** Guest Wi-Fi with client isolation defeats it.
 
 ## Backup and recovery
 
-- **A second device is not a backup.** It holds your entries, not this device's keys.
-- **No escrow.** Lose `keyring.pmk` or forget the login password and the sync identity and post-quantum keys are gone. The vault survives only if you saved the 24-word recovery phrase.
-- **Copying the data directory to a new machine is not a restore.** The login credential lives in the OS preference store. Move by pairing and syncing, or read the vault with OpenSSL. See [Backup & restore](backup.md#a-new-machine).
-- **Android files cannot leave the phone.** No export of the raw vault or recovery files without a rooted device. Keep a desktop paired.
-- **The recovery phrase opens the vault, not the PGP keys or keystores.** Those are protected by the passphrases you gave them, and their files have to be backed up as files.
+- **A second device is not a backup.** A paired device holds the entries, PGP rings and user keystores you synced to it, not this device's keys. Keep a separate copy of this device's vault and recovery material.
+- **No escrow.** Losing `keyring.pmk` makes the device's protected identity and sync keys unavailable. If you forget the login password, a valid biometric enrolment can still unlock the profile on that device. To open the vault outside Passman, keep the vault file, its matching recovery P12, and the recovery phrase or legacy password for that P12.
+- **Moving to a new machine.** The encrypted login verifier lives outside the data directory. Create a profile on the new machine, pair it with the old one, and sync each artifact you want to move. If you have the recovery files and their secret, you can read the vault with OpenSSL. See [Backup & restore](backup.md#a-new-machine).
+- **Android keeps the vault and recovery files in app-private storage.** Passman can display or copy the recovery secret and sync your entries, but it has no Android export for the raw vault or recovery files. Android app backup is disabled and the extraction rules exclude app data from cloud backup and device transfer. A paired desktop can hold a synced copy and has its own recovery files.
+- **PGP and keystore recovery.** Back up their files and keep the passwords or passphrases that protect them. The recovery phrase opens the matching recovery P12.
 
 ## Cryptography
 
-- **The CMS vault profile** uses RSA PKCS#1 v1.5 key transport and AES-256-CBC with integrity from the inner signature. No decryption oracle exists in the app, but RSA-OAEP with AES-GCM is the profile it should use, and moving to it is tracked. See the [Security model](security.md#the-vault-at-rest).
-- **Transport identity is RSA-2048** and not quantum-resistant. The payload sealing is what covers recorded traffic. Revisited when post-quantum certificates are practical in stock TLS.
-- **Legacy pairings** keep classical, unsigned sealing until you run **Upgrade pairing security**.
-- **OpenPGP stays classical.** There is no post-quantum OpenPGP in BouncyCastle yet.
+- **The CMS vault profile** uses RSA PKCS#1 v1.5 key transport and AES-256-CBC with integrity from the inner signature. Passman opens the CMS vault locally in your signed-in session. Sync handles network payloads in a separate format. The CMS algorithms are a known limitation. A profile using RSA-OAEP key transport and AES-GCM content encryption would address it. See the [Security model](security.md#the-vault-at-rest).
+- **Transport identity is RSA-2048.** The TLS identity uses classical cryptography. Current pairings use signed hybrid encryption on the payload itself.
+- **Legacy pairings.** With **Legacy transport pin**, Passman fetches the peer's hybrid key over pinned mutual TLS before pushing a hybrid-encrypted payload. It signs the push when the peer supports signatures and can still receive older payloads encrypted with RSA-OAEP and AES-GCM. **Upgrade pairing security** pins the peer's post-quantum keys and makes ML-DSA signatures mandatory. When a pairing is marked **Re-verification needed — sync is paused until the safety number is re-confirmed**, use **Re-verify pairing** before trying to sync.
+- **OpenPGP stays classical.** Passman's OpenPGP key creation choices use classical algorithms.
 - **Memory hygiene is best-effort** on the JVM.
-- **TOTP imports accept SHA-1 only.** SHA-256 and SHA-512 setup codes are refused rather than miscomputed.
+- **TOTP imports accept SHA-1 only.** You can enter a raw Base32 secret or an `otpauth://totp/` URI. A URI can specify 6–8 digits and a positive period, with defaults of 6 digits and 30 seconds. Passman refuses HOTP and setup codes that specify SHA-256 or SHA-512.
 
 ## Platform
 
-- **Biometric unlock:** Android and macOS with Touch ID only. Windows and Linux have no equivalent yet.
-- **Screenshots are blocked on Android only.** Desktop operating systems offer no equivalent; treat screen-sharing with the vault open accordingly.
+- **Biometric unlock.** Android needs an enrolled strong biometric. On macOS you need Touch ID and a build that can use the Secure Enclave key. Passman offers biometric unlock on those platforms only.
+- **Screenshots are blocked on Android only.** The desktop app leaves the window visible to screenshot and screen-sharing tools.
 - **Clipboard clearing is best-effort.** Clipboard managers and history are outside Passman's control.
-- **Linux builds are ARM64 Debian/Ubuntu only** for now. Other distributions build from source.
-- **iOS is not yet supported.** The shared code compiles for iOS, but the keyring, vault cipher, and LAN transport have no iOS implementations.
+- **Linux downloads.** The published 1.0.5 Linux package is an ARM64 `.deb`. The desktop build packages a `.deb` for the architecture it runs on, so build from source for another architecture. See [Build from source](install.md#build-from-source).
+- **iOS is unsupported.** Some shared modules declare iOS targets. There is no iOS app with working vault and LAN sync support.
 - **No browser extension.** Copy and paste, with the expiring clipboard.
 
 ## Project
 
-- **No independent security audit.** One maintainer, alpha software. Reports are welcome; see [SECURITY.md](https://github.com/fluxxion82/passman/blob/main/SECURITY.md).
+- **No independent security audit.** One maintainer, alpha software. Send security reports through the private channel in [SECURITY.md](https://github.com/fluxxion82/passman/blob/main/SECURITY.md).
 - **Only the latest release is supported.**
