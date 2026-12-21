@@ -47,8 +47,13 @@ import com.k2k.test.server.PairingBundleExchange
 import com.k2k.test.tls.K2kServerTls
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.ApplicationStarting
+import io.ktor.server.application.call
 import io.ktor.server.engine.*
 import io.ktor.server.netty.*
+import io.netty.channel.ChannelHandler
+import io.netty.channel.ChannelHandlerContext
+import io.netty.channel.ChannelOutboundHandlerAdapter
+import io.netty.channel.ChannelPromise
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -715,14 +720,21 @@ internal interface DataServerHandle {
 /**
  * The data server as [FileTransferRepository] starts and stops it.
  *
- * [stop] waits for the calls already in flight before it stops the engine. Ktor stops Netty's
- * acceptor with no quiet period and then shuts the worker loops down, and a worker loop closes
- * every connection it holds the moment its shutdown begins: the grace period only keeps its thread
- * alive for queued tasks. So a stop closes any response that has left its handler but not yet
- * reached the socket. The sync session releases its lease as soon as the peer's final pull is
- * recorded, which is inside that pull's own handler, so without the drain the stop raced exactly
- * that response and the peer failed with "unexpected end of stream" whenever the response was the
- * slower of the two.
+ * [stop] waits until every response already in flight has reached the socket before it stops the
+ * engine. Ktor stops Netty's acceptor with no quiet period and then shuts the worker loops down, and
+ * a worker loop closes every connection it holds the moment its shutdown begins: the grace period
+ * only keeps its thread alive for queued tasks. So a stop closes any response not yet written. The
+ * sync session releases its lease as soon as the peer's final pull is recorded, which is inside that
+ * pull's own handler, so without the wait the stop raced exactly that response and the peer failed
+ * with "unexpected end of stream" whenever the response was the slower of the two.
+ *
+ * One count covers a response end to end, with no gap between the two halves:
+ * - a call counts from the Setup phase until Ktor has issued its response writes. Ktor runs the
+ *   handler off the I/O thread and issues the writes later on it; [NettyApplicationCall.responseWriteJob]
+ *   completes only after they are issued.
+ * - each write counts from the moment Ktor issues it until its promise completes, which TLS and the
+ *   transport do only once the encrypted bytes are on the socket ([UnwrittenWrites]).
+ * A write is issued, and counted, before the job that releases its call completes.
  */
 internal class KtorDataServerHandle(private val engine: NettyServer) : DataServerHandle {
     private val inFlight = MutableStateFlow(0)
@@ -736,21 +748,54 @@ internal class KtorDataServerHandle(private val engine: NettyServer) : DataServe
                 try {
                     proceed()
                 } finally {
-                    inFlight.update { it - 1 }
+                    val writes = (call as? NettyApplicationCall)?.responseWriteJob
+                    if (writes == null) {
+                        inFlight.update { it - 1 }
+                    } else {
+                        writes.invokeOnCompletion { inFlight.update { it - 1 } }
+                    }
                 }
             }
+        }
+        // Read when the engine binds, so it must be in place before start().
+        val configure = engine.engineConfig.channelPipelineConfig
+        engine.engineConfig.channelPipelineConfig = {
+            configure()
+            // Right in front of Ktor's HTTP/1.1 handler, whose context issues every response
+            // write: the first handler each write passes, before encoding and TLS.
+            addBefore(KTOR_HTTP1_HANDLER, UNWRITTEN_WRITES, UnwrittenWrites(inFlight))
         }
         engine.start()
     }
 
     override suspend fun stop() {
-        // Bounded, so a peer that stalls mid-upload cannot hold the port: past the bound the
-        // stop goes ahead and cuts it, as it always did.
+        // Bounded, so a peer that stalls mid-upload or stops reading cannot hold the port: past
+        // the bound the stop goes ahead and cuts it, as it always did.
         withTimeoutOrNull(DRAIN_TIMEOUT_MS) { inFlight.first { it == 0 } }
         engine.stopSuspend(gracePeriodMillis = 1_500, timeoutMillis = 4_000)
     }
 
+    /**
+     * Counts each write until its promise completes. Behind it the HTTP codec completes the promise
+     * when all its encoded parts are written, and SslHandler hands the plaintext promises to the
+     * write of the encrypted record, which the transport completes once it is on the socket.
+     * A failed or cancelled write completes its promise too.
+     */
+    @ChannelHandler.Sharable
+    private class UnwrittenWrites(private val count: MutableStateFlow<Int>) : ChannelOutboundHandlerAdapter() {
+        override fun write(ctx: ChannelHandlerContext, msg: Any, promise: ChannelPromise) {
+            val tracked = promise.unvoid()
+            count.update { it + 1 }
+            tracked.addListener { count.update { it - 1 } }
+            ctx.write(msg, tracked)
+        }
+    }
+
     private companion object {
         const val DRAIN_TIMEOUT_MS = 4_000L
+
+        /** The name Ktor's NettyChannelInitializer gives its HTTP/1.1 handler. */
+        const val KTOR_HTTP1_HANDLER = "http1"
+        const val UNWRITTEN_WRITES = "passman-unwritten-writes"
     }
 }
