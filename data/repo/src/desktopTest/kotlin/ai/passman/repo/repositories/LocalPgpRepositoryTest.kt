@@ -20,6 +20,7 @@ import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.model.PgpKeyType
 import ai.passman.domain.pgp.model.PgpSignatureStatus
+import ai.passman.domain.pgp.model.PgpVerifiedText
 import ai.passman.domain.pgp.model.SubKeyAction
 import ai.passman.domain.pgp.model.UserIdAction
 import ai.passman.domain.pgp.repository.PgpPreferences
@@ -1609,14 +1610,30 @@ class LocalPgpRepositoryTest {
     }
 
     @Test
+    fun verifyClearSignature_returnsTheSignedTextForPastedTextAndFiles() = runBlocking<Unit> {
+        val chosen = publicRingFile.ref(publicRing.publicKey)
+        val text = "first line\n- second line"
+        val signed = assertIs<Outcome.Success<String>>(
+            repository.clearSign(text, secretRingFile.ref(secretRing.publicKey), "test-password"),
+        ).value
+        val file = File(localDir, "message.asc").apply { writeText(signed) }
+
+        val pasted = assertIs<Outcome.Success<PgpVerifiedText>>(repository.verifyClearSignature(signed, chosen)).value
+        val opened = assertIs<Outcome.Success<PgpVerifiedText>>(repository.verifyClearSignatureFile(file.absolutePath, chosen)).value
+        assertEquals(text, pasted.text)
+        assertEquals(chosen.primaryFingerprint, pasted.signature.primaryFingerprint)
+        assertEquals(pasted, opened)
+    }
+
+    @Test
     fun verifyClearSignature_checksTheChosenCertificateAgainstTheAccountsCopies() = runBlocking<Unit> {
         val chosen = publicRingFile.ref(publicRing.publicKey)
         val signed = assertIs<Outcome.Success<String>>(
             repository.clearSign("account text", secretRingFile.ref(secretRing.publicKey), "test-password"),
         ).value
 
-        val verified = assertIs<Outcome.Success<PgpSignatureStatus.Verified>>(repository.verifyClearSignature(signed, chosen)).value
-        assertEquals(chosen.primaryFingerprint, verified.primaryFingerprint)
+        val verified = assertIs<Outcome.Success<PgpVerifiedText>>(repository.verifyClearSignature(signed, chosen)).value
+        assertEquals(chosen.primaryFingerprint, verified.signature.primaryFingerprint)
 
         // A revoked copy of the same certificate, in another file of the account.
         val primary = publicRing.publicKey

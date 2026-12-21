@@ -3,7 +3,6 @@ package ai.passman.pgp.utils
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
-import org.bouncycastle.openpgp.PGPSignature
 import org.bouncycastle.openpgp.PGPSignatureGenerator
 
 object TextUtils {
@@ -38,11 +37,8 @@ object TextUtils {
         return readAhead
     }
 
-    fun processLine(sig: PGPSignature, line: ByteArray) {
-        val length = getLengthWithoutWhiteSpace(line)
-        if (length > 0) {
-            sig.update(line, 0, length)
-        }
+    internal fun writeSignedLine(out: OutputStream, line: ByteArray) {
+        out.write(line, 0, getLengthWithoutWhiteSpace(line))
     }
 
     fun processLine(aOut: OutputStream, sGen: PGPSignatureGenerator, line: ByteArray) {

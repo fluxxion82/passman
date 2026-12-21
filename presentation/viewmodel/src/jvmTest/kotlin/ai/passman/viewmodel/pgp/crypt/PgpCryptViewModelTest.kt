@@ -19,6 +19,7 @@ import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.PgpKeyRef
 import ai.passman.domain.pgp.model.PgpKeyType
 import ai.passman.domain.pgp.model.PgpSignatureStatus
+import ai.passman.domain.pgp.model.PgpVerifiedText
 import ai.passman.domain.pgp.model.UserId
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.ShareFile
@@ -1209,27 +1210,48 @@ class PgpCryptViewModelTest {
     }
 
     @Test
-    fun `clear-sign verification checks the opened certificate by fingerprint and shows its signer`() = runTest {
+    fun `clear-sign verification checks the opened certificate by fingerprint and shows the signed text and signer`() = runTest {
         val opened = keyPair(withSecretKey = false)
         stubKeys(opened)
-        coEvery { verifyClearSignature.invoke(any()) } returns Outcome.Success(verified)
+        val text = "first line\n- second line"
+        coEvery { verifyClearSignature.invoke(any()) } returns Outcome.Success(PgpVerifiedText(text, verified))
         val vm = newVm(CryptAction.VERIFY)
-        vm.onInputTextChanged("signed text")
+        vm.onInputTextChanged("pasted signed block")
 
         vm.onActionClick()
 
         val chosen = PgpKeyRef(opened.publicKey.path, opened.publicKey.fingerprint)
-        coVerify { verifyClearSignature.invoke(VerifyClearSignature.VerifyClearSignPgpText("signed text", chosen)) }
-        assertEquals("Signature is valid.", vm.outputText.value)
+        coVerify { verifyClearSignature.invoke(VerifyClearSignature.VerifyClearSignPgpText("pasted signed block", chosen)) }
+        assertEquals(text, vm.outputText.value)
         assertEquals(verified, vm.signatureStatus.value)
+    }
+
+    @Test
+    fun `verifying a clear-signed file shows the signed text and signer without an output file`() = runTest {
+        val opened = keyPair(withSecretKey = false)
+        stubKeys(opened)
+        val text = "signed file contents"
+        coEvery { verifyClearSignature.invoke(any()) } returns Outcome.Success(PgpVerifiedText(text, verified))
+        val vm = newVm(CryptAction.VERIFY)
+        vm.onTargetToggle(true)
+        vm.onFileSelectedChanged("/message.asc")
+
+        vm.onActionClick()
+
+        val chosen = PgpKeyRef(opened.publicKey.path, opened.publicKey.fingerprint)
+        coVerify { verifyClearSignature.invoke(VerifyClearSignature.VerifyClearSignPgpFile("/message.asc", chosen)) }
+        assertEquals(text, vm.outputText.value)
+        assertEquals(verified, vm.signatureStatus.value)
+        assertNull(vm.outputFilePath.value)
     }
 
     @Test
     fun `a failed clear-sign verification clears an earlier valid result and shows the reason`() = runTest {
         stubKeys(keyPair(withSecretKey = false))
-        coEvery { verifyClearSignature.invoke(any()) } returns Outcome.Success(verified)
+        coEvery { verifyClearSignature.invoke(any()) } returns Outcome.Success(PgpVerifiedText("earlier result", verified))
         val vm = newVm(CryptAction.VERIFY)
         vm.onActionClick()
+        assertEquals("earlier result", vm.outputText.value)
         assertEquals(verified, vm.signatureStatus.value)
 
         val message = "This message was not signed by the selected key."
