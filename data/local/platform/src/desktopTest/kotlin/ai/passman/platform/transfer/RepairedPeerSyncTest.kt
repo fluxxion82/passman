@@ -14,6 +14,7 @@ import ai.passman.domain.connectivity.PendingPairing
 import ai.passman.domain.connectivity.PendingPairingState
 import ai.passman.domain.connectivity.model.DeviceIdentityBundle
 import ai.passman.domain.connectivity.model.SyncOps
+import ai.passman.domain.connectivity.model.SyncPorts
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.keystore.model.KeystoreEvent
@@ -43,7 +44,10 @@ import ai.passman.platform.crypto.JvmSha256Service
 import ai.passman.platform.network.IpAddressProvider
 import ai.passman.platform.prefs.EncryptionSettingsFactory
 import ai.passman.platform.prefs.impl.LocalTrustedDevicesRepository
+import ai.passman.platform.repository.DataServerHandle
 import ai.passman.platform.repository.FileTransferRepository
+import ai.passman.platform.repository.KtorDataServerHandle
+import ai.passman.platform.repository.boundPort
 import ai.passman.platform.repository.PasswordEntryIdentity
 import ai.passman.platform.repository.unarmedQrPairingSession
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
@@ -61,7 +65,7 @@ import com.russhwolf.settings.MapSettings
 import com.russhwolf.settings.Settings
 import java.io.File
 import java.lang.reflect.Proxy
-import java.net.ServerSocket
+import java.net.ConnectException
 import java.nio.file.Files
 import java.security.Key
 import java.security.KeyPair
@@ -107,7 +111,8 @@ import org.koin.mp.KoinPlatform
  * Everything on the path is the production class - the trusted-device store, [ConfirmDevicePairing],
  * [SyncPasswords], the pinned probe, [ArtifactSyncClient], [FileTransferRepository] and the k2k
  * mTLS server with its authorizer. Only the two things one JVM cannot hold twice are substituted:
- * the fixed data port (each device gets its own) and the vault read behind the push.
+ * the fixed data port (each device binds port 0 and peers dial whatever it got) and the vault read
+ * behind the push.
  */
 class RepairedPeerSyncTest {
 
@@ -234,7 +239,16 @@ class RepairedPeerSyncTest {
 
     private inner class Device(val user: String, private val rsa: KeyPair) {
         val root: File = Files.createTempDirectory("dup-pairing-$user").toFile()
-        val port: Int = ServerSocket(0).use { it.localPort }
+        /**
+         * The port this device's data server is bound to, or null while it is down.
+         *
+         * Bound by the OS when the server starts, never picked in advance: a port chosen with
+         * `ServerSocket(0)` and bound seconds later can be taken in between by any test running in
+         * parallel, and the peer would then talk to a stranger's listener.
+         */
+        @Volatile
+        var port: Int? = null
+            private set
         val pin: String get() = TlsIdentity.fingerprintToPin(fingerprints.fingerprintOf(rsa.public.encoded))
 
         private val platform = object : Platform() {
@@ -257,7 +271,6 @@ class RepairedPeerSyncTest {
         private val syncTls = SyncTlsProvider(preferences, devices)
         private val hybrid = HybridKeyManager(platform, crypto, preferences, devices)
         private val mlDsa = MlDsaKeyManager(platform, crypto, preferences, devices)
-        private val client = ArtifactSyncClient(syncTls, hybrid, mlDsa)
         private val fingerprints = JvmFingerprintService(preferences, hybrid, mlDsa)
         private val syncLog = InMemorySyncLog()
 
@@ -278,7 +291,21 @@ class RepairedPeerSyncTest {
             vaultCipher = vaultCipher,
             entryIdentity = PasswordEntryIdentity(JvmSha256Service()),
             qrPairingSession = unarmedQrPairingSession(),
-            dataPort = port,
+            dataPort = 0,
+            serverFactory = { engine ->
+                object : DataServerHandle {
+                    private val delegate = KtorDataServerHandle(engine)
+                    override suspend fun start() {
+                        delegate.start()
+                        port = engine.boundPort()
+                    }
+
+                    override suspend fun stop() {
+                        port = null
+                        delegate.stop()
+                    }
+                }
+            },
         )
 
         init {
@@ -329,24 +356,25 @@ class RepairedPeerSyncTest {
                 fingerprintService = fingerprints,
                 passwordEventPersistence = NoopPasswordEvents,
                 recordSyncOutcome = RecordSyncOutcome(syncLog),
-                peerProbe = TlsPeerProbe(syncTls, OnPort(peer.port)),
+                peerProbe = TlsPeerProbe(syncTls, OnPort(peer)),
             )(target)
         }
 
         suspend fun authorize(op: String, pin: String): Boolean = syncTls.authorize(op, pin)
 
         /** The transfer half of `LocalPasswordRepository`, dialling [peer]'s port instead of 2323. */
-        private fun passwordsVia(peer: Device): PasswordRepository =
-            object : PasswordRepository by unused() {
-                override suspend fun pushPasswordDatabase(device: TrustedDevice): Outcome<Unit> =
-                    client.push(SyncArtifact.Passwords, VAULT, "${user.hashCode()}", device, peer.port)
+        private fun passwordsVia(peer: Device): PasswordRepository = object : PasswordRepository by unused() {
+            private val client = ArtifactSyncClient(syncTls, hybrid, mlDsa, OnPort(peer))
 
-                override suspend fun pullPasswordDatabase(device: TrustedDevice): Outcome<Unit> =
-                    when (val pulled = client.pull(SyncArtifact.Passwords, device, peer.port)) {
-                        is Outcome.Success -> Outcome.Success(Unit)
-                        is Outcome.Error -> Outcome.Error(pulled.message, pulled.cause)
-                    }
-            }
+            override suspend fun pushPasswordDatabase(device: TrustedDevice): Outcome<Unit> =
+                client.push(SyncArtifact.Passwords, VAULT, "${user.hashCode()}", device, SyncPorts.DATA)
+
+            override suspend fun pullPasswordDatabase(device: TrustedDevice): Outcome<Unit> =
+                when (val pulled = client.pull(SyncArtifact.Passwords, device, SyncPorts.DATA)) {
+                    is Outcome.Success -> Outcome.Success(Unit)
+                    is Outcome.Error -> Outcome.Error(pulled.message, pulled.cause)
+                }
+        }
 
         private suspend fun sessionScope() = KoinPlatform.getKoin()
             .getOrCreateScope("session-${preferences.getSessionId()}", named("sessionScope"))
@@ -357,10 +385,16 @@ class RepairedPeerSyncTest {
 
     // ------------------------------------------------------------------ fakes
 
-    /** The probe dials the fixed data port; two devices in one JVM cannot both own it. */
-    private class OnPort(private val peerPort: Int) : SyncNetwork {
+    /**
+     * Everything that dials the fixed data port dials [peer]'s bound port instead; two devices in one
+     * JVM cannot both own the real one. While [peer]'s server is down the dial is refused, exactly as
+     * a closed port on a real device would be.
+     */
+    private class OnPort(private val peer: Device) : SyncNetwork {
+        private fun peerPort(): Int = peer.port ?: throw ConnectException("${peer.user} is not listening")
+
         override suspend fun downloadFile(name: String, host: String, port: Int, tls: K2kClientTls): ByteArray? =
-            SyncNetwork.K2k.downloadFile(name, host, peerPort, tls)
+            SyncNetwork.K2k.downloadFile(name, host, peerPort(), tls)
 
         override suspend fun uploadFile(
             bytes: ByteArray,
@@ -369,7 +403,7 @@ class RepairedPeerSyncTest {
             port: Int,
             path: String?,
             tls: K2kClientTls,
-        ) = SyncNetwork.K2k.uploadFile(bytes, fileName, host, peerPort, path, tls)
+        ) = SyncNetwork.K2k.uploadFile(bytes, fileName, host, peerPort(), path, tls)
 
         override suspend fun requestSyncPull(
             kind: String,
@@ -377,7 +411,7 @@ class RepairedPeerSyncTest {
             host: String,
             port: Int,
             tls: K2kClientTls,
-        ): ByteArray? = SyncNetwork.K2k.requestSyncPull(kind, clientKey, host, peerPort, tls)
+        ): ByteArray? = SyncNetwork.K2k.requestSyncPull(kind, clientKey, host, peerPort(), tls)
     }
 
     private class InMemorySyncLog : SyncLogRepository {
