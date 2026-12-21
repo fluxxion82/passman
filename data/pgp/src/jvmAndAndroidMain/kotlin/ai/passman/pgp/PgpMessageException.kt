@@ -55,5 +55,6 @@ class UnsupportedMessageException(val reason: Reason) : PgpMessageException(reas
     enum class Reason(val description: String) {
         MULTIPLE_SIGNATURES("This message carries more than one signature, which this version cannot verify."),
         UNSUPPORTED_FORMAT("This message is not in a form this version can read."),
+        UNSIGNED_CONTENT("This text has content outside the signed message, which the signature does not cover."),
     }
 }

@@ -10,6 +10,7 @@ import ai.passman.pgp.SignerKeyInvalidException.Reason
 import ai.passman.pgp.SignerKeyNotFoundException
 import ai.passman.pgp.UnsupportedMessageException
 import ai.passman.pgp.UnsupportedMessageException.Reason.MULTIPLE_SIGNATURES
+import ai.passman.pgp.UnsupportedMessageException.Reason.UNSIGNED_CONTENT
 import ai.passman.pgp.UnsupportedMessageException.Reason.UNSUPPORTED_FORMAT
 import ai.passman.pgp.utils.TextUtils.processLine
 import ai.passman.pgp.utils.TextUtils.readInputLine
@@ -140,6 +141,13 @@ object PgpHelper {
         val aIn = ArmoredInputStream(ByteArrayInputStream(message))
         // ArmoredInputStream parses the BEGIN PGP SIGNED MESSAGE header in its constructor.
         if (!aIn.isClearText) throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
+        // One status is reported for the whole input, and the armor reader skips whatever precedes
+        // the header and never looks past the footer. Nothing but the one signed block may be there.
+        val block = message.toString(Charsets.ISO_8859_1).trim { it in " \t\r\n" }
+        val footer = "\n$CLEAR_SIGNATURE_FOOTER"
+        if (!block.startsWith(CLEAR_SIGNED_HEADER) || block.indexOf(footer) != block.length - footer.length) {
+            throw UnsupportedMessageException(UNSIGNED_CONTENT)
+        }
         val bout = ByteArrayOutputStream()
 
         // write out signed section.
@@ -691,6 +699,8 @@ object PgpHelper {
         }
 
     private const val MAX_USER_ID_LENGTH = 256
+    private const val CLEAR_SIGNED_HEADER = "-----BEGIN PGP SIGNED MESSAGE-----"
+    private const val CLEAR_SIGNATURE_FOOTER = "-----END PGP SIGNATURE-----"
 
     private fun String.safeLabel(): String {
         // A key's own label must not introduce extra lines or directional overrides in the notice.
