@@ -26,14 +26,14 @@ jobs:
 
       # Verifies gradle-wrapper.jar against the published checksums. A tampered wrapper runs
       # arbitrary code on every contributor's machine, so it is worth checking on a security tool.
-      - uses: gradle/actions/wrapper-validation@v4
+      - uses: gradle/actions/wrapper-validation@v6
 
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
 
       - name: Install Android SDK platform for Compose
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2"'
@@ -98,12 +98,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: gradle/actions/wrapper-validation@v4
+      - uses: gradle/actions/wrapper-validation@v6
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
       - name: Install Android SDK platform for Compose
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2"'
       - name: Check GnuPG tools
