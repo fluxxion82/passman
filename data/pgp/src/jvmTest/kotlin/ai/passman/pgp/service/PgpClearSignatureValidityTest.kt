@@ -174,6 +174,32 @@ class PgpClearSignatureValidityTest {
         assertEquals("This message carries more than one signature, which this version cannot verify.", error.message)
     }
 
+    // The screen reports one status for everything that was pasted or opened, so text the signature
+    // does not cover must not ride along with a valid signed block.
+    @Test
+    fun `text outside the signed block is refused, in pasted text and in a file`() {
+        val signed = fixtures.clearSigned(text)
+        val cases = mapOf(
+            "text before the signed block" to "Pay the attached invoice.\n$signed",
+            "text after the signature" to "$signed\nPay the attached invoice.\n",
+            "a second signed block after the first" to "$signed\n${fixtures.clearSigned("another message")}",
+        )
+        val file = File(dir, "wrapped.txt.asc")
+        for ((case, message) in cases) {
+            file.writeText(message)
+            for (outcome in listOf(verify(message, sender.publicPath), client.verifyClearSignatureFile(file.path, sender.publicPath.singleKeyRef()))) {
+                val error = assertIs<Outcome.Error>(outcome, "$case was reported as verified")
+                assertEquals("This text has content outside the signed message, which the signature does not cover.", error.message, case)
+            }
+        }
+    }
+
+    @Test
+    fun `blank lines around the signed block do not stop it verifying`() {
+        val signed = fixtures.clearSigned(text)
+        assertVerified(sender.verified, verify("\n\r\n$signed\n\n \t\r\n", sender.publicPath))
+    }
+
     @Test
     fun `a SHA-1 clear signature is refused, as decrypt-and-verify refuses it`() {
         val message = fixtures.clearSigned(text, hashAlgorithm = HashAlgorithmTags.SHA1)
