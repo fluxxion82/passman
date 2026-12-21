@@ -8,21 +8,14 @@ interface PgpRepository {
     suspend fun getKeys(): List<PgpKeyPair>
     suspend fun getKey(keyId: Long): PgpKeyPair?
 
-    /**
-     * The current account's preferred signer on this device. The preference is never synced
-     * and the returned ID is not checked against the keys still present.
-     */
-    suspend fun getPreferredSigningKeyId(): Long?
+    /** Device-local preference for the current account. The certificate may no longer be present. */
+    suspend fun getPreferredSigningKeyFingerprint(): String?
 
-    /** Remembers [keyId] for the current account on this device only. This preference is never synced. */
-    suspend fun setPreferredSigningKeyId(keyId: Long)
+    /** Remembers the primary [fingerprint] so a replacement with the same key ID cannot inherit the choice. */
+    suspend fun setPreferredSigningKeyFingerprint(fingerprint: String)
 
-    /**
-     * Path of a file that actually contains the PUBLIC key ring for [keyId]. Unlike the path on
-     * the listed [PgpKeyPair.publicKey] — which can point at the secret-ring file when no public
-     * ring exists — this never resolves to a secret ring, so it is the only path safe to share.
-     */
-    suspend fun getPublicKeyPath(keyId: Long): Outcome<String>
+    /** Returns the path of a freshly written file holding only the public ring for [keyId]. */
+    suspend fun exportPublicKey(keyId: Long): Outcome<String>
 
     /**
      * Path of the standalone file holding [keyId]'s SECRET key ring, released only after

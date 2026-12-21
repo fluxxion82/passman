@@ -37,13 +37,17 @@ class LocalPgpPreferences(
         settings.putString(PGP_LIST, format.encodeToString(current))
     }
 
-    override suspend fun getPreferredSigningKeyId(userName: String): Long? =
+    override suspend fun getPreferredSigningKeyFingerprint(userName: String): String? =
         catchingCancellable {
-            settings.getStringOrNull("$PREFERRED_SIGNING_KEY_PREFIX$userName")?.toLongOrNull()
+            // The same slot used to hold a decimal Long. It cannot identify a certificate safely.
+            settings.getStringOrNull("$PREFERRED_SIGNING_KEY_PREFIX$userName")
+                ?.takeIf { it.length == 32 || it.length == 40 || it.length == 64 }
+                ?.takeIf { value -> value.all { it in '0'..'9' || it in 'A'..'F' || it in 'a'..'f' } }
+                ?.uppercase()
         }.getOrNull()
 
-    override suspend fun setPreferredSigningKeyId(userName: String, keyId: Long) {
-        settings.putString("$PREFERRED_SIGNING_KEY_PREFIX$userName", keyId.toString())
+    override suspend fun setPreferredSigningKeyFingerprint(userName: String, fingerprint: String) {
+        settings.putString("$PREFERRED_SIGNING_KEY_PREFIX$userName", fingerprint)
     }
 
     // Keyed per account: the store is shared by every account on the device, and one user's
