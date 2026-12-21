@@ -307,7 +307,8 @@ class RepairedPeerSyncTest {
                 PairingOwner.current(preferences),
             )
             val confirm = ConfirmDevicePairing(devices, fingerprints, pending, preferences)
-            assertIs<Outcome.Success<TrustedDevice>>(confirm(ConfirmDevicePairing.Parameters(name)))
+            val confirmed = confirm(ConfirmDevicePairing.Parameters(name))
+            assertIs<Outcome.Success<TrustedDevice>>(confirmed, "$user pairing '$name': $confirmed")
         }
 
         /** A real pairing initialises the store before we write the list an older build could leave. */
