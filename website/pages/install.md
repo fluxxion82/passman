@@ -2,7 +2,9 @@
 
 ## Downloads
 
-Passman 1.0.5 for desktop. The Android app is coming to Google Play; until it is listed, build it from source.
+Download Passman 1.0.5 for desktop below. For Android, follow the build-from-source instructions on this page.
+
+This site describes the current source, which will ship as 1.0.6. Some screens and messages in 1.0.5 differ from what these pages describe.
 
 | Platform | File | Size |
 | --- | --- | --- |
@@ -10,7 +12,7 @@ Passman 1.0.5 for desktop. The Android app is coming to Google Play; until it is
 | Windows | [PassMan-1.0.5.msi](https://pub-91e36a392a674d6796d6674016be2cf5.r2.dev/PassMan-1.0.5.msi) | 133 MB |
 | Linux, Debian/Ubuntu on ARM64 | [passman_1.0.5_arm64.deb](https://pub-91e36a392a674d6796d6674016be2cf5.r2.dev/passman_1.0.5_arm64.deb) | 118 MB |
 
-The installers bundle their own Java runtime, so nothing else needs to be installed. Android requires Android 12 or newer. Other Linux distributions and architectures can build from source.
+The desktop installers bundle their own Java runtime. Passman also requires a working OS credential store. On Linux, make sure your session has a keyring service available through libsecret. Android requires Android 12 or newer. The published Linux package is an ARM64 `.deb`. To build for another architecture, build from source on that architecture or use the Linux packaging helper with the corresponding build platform.
 
 ### Verify the download
 
@@ -42,7 +44,7 @@ Compare the SHA-256 of the file you downloaded with the value here. They must ma
 
 ## Build from source
 
-JDK 17 is required. The `k2k` LAN transfer library is a git submodule, so clone with submodules or the build will not configure.
+Use JDK 17 for a local build. For Android, install SDK platform `platforms;android-37.2`. The `k2k` LAN transfer library is a git submodule, so clone with submodules.
 
 ```bash
 git clone --recurse-submodules https://github.com/fluxxion82/passman.git
@@ -51,52 +53,61 @@ cd passman
 ./gradlew :apps:desk:run              # desktop app, debug variant
 ```
 
-A desktop build run this way is the **debug** variant. It keeps its data in a separate directory (`~/passman_debug`) with its own preferences and credential-store key, so a development build can never open your real vault. Packaging tasks refuse to build anything but the production variant.
+A desktop build run this way uses the debug variant. It puts its data in `passman_debug` under the same parent directory as the production `passman` directory, with a separate preferences node and credential-store entry. Installer tasks and `createReleaseDistributable` require `-Ppassman.variant=prod`. The Linux helper `scripts/package-deb-docker.sh` builds a `.deb` for the architecture it runs on and accepts `PASSMAN_DEB_PLATFORM=linux/amd64` for an x86-64 build.
 
 ## First run
 
-**Create a profile.** Pick a username and a login password. The username becomes a folder name on disk (`keystore/<user>/`, `pgp/<user>/`), so stick to letters and digits. Passman refuses names that would not make a safe path.
+**Create a profile.** Pick a username and a login password, then tap **Sign Up**. Passman trims the username and uses it for the `keystore/<user>/` and `pgp/<user>/` folder names. Use 3–64 ASCII characters, starting and ending with a letter or digit. Inside the name you can also use `.`, `_`, and `-`. The stems `con`, `prn`, `aux`, `nul`, `com1`–`com9`, and `lpt1`–`lpt9` are reserved even with an extension, as are the endings `.conflicts`, `.unbundle-staging`, and `.lock`. These checks ignore case. Use at least 12 characters for the password, leave out your username in any capitalisation, and use more than one distinct character.
 
-**The login password is not recoverable.** It is the one secret you have to remember. There is no reset, no email, and no server that could help. What the password unlocks is a small per-device keyring; everything else on the device is sealed under that keyring. Lose the password and the keyring stays sealed. The separate [24-word recovery phrase](backup.md#the-recovery-phrase) can still recover the *vault*, but not the sync identity or the PGP keys.
+**The login password is not recoverable.** Passman has no account reset. If you already set up biometric unlock and the enrolment is still valid, you can still unlock on that device. Your login password opens your device keyring, which protects the sync keys and the record of your recovery secret. For offline recovery of the vault, you need the vault file, its matching recovery P12, and that P12's [recovery phrase or legacy password](backup.md#the-recovery-phrase). PGP secret keys and keystores you create have their own passphrases or passwords.
 
-**Biometric unlock** is available on Android (fingerprint or face, through the platform prompt) and on macOS with Touch ID. Turn it on from Settings → Biometric unlock. You will be asked for the login password once so a copy can be sealed to the biometric key. Windows and Linux have no equivalent yet.
+**Biometric unlock** is available on Android with an enrolled strong biometric and on macOS with Touch ID in builds that can use the Secure Enclave key. On a supported device, open **Settings** → **Biometric unlock**, enter your **Master password**, and tap **Turn on**. Passman seals a copy of your login password to the biometric key.
 
 **Auto-lock.** The vault locks after 3 minutes without input and asks for the login password (or biometrics) again.
 
-**Clipboard.** Copied passwords are cleared from the clipboard after 30 seconds by default. Settings → Clear Copied Passwords changes the delay or turns it off. Clipboard managers and other apps that read the clipboard are outside Passman's control.
+**Clipboard.** **Settings** → **Clear Copied Passwords** switches automatic clearing on or off. It is on by default and clears a copied password after 30 seconds if it is still on the clipboard. With the setting on, desktop Passman also clears a pending password when you close the window or quit the app. Clipboard managers and other apps that read the clipboard are outside Passman's control.
 
 ## Where your data lives
 
 | Platform | Data directory |
 | --- | --- |
-| macOS, Linux | `~/passman` |
-| Windows | `%APPDATA%\passman` |
-| Android | App-private storage (`/data/data/ai.passman.android/files`). Not readable by other apps, and not reachable without a rooted device. |
+| macOS, Linux | `~/passman` by default. If `APPDATA` is set, Passman uses the `passman` directory under it. |
+| Windows | `%APPDATA%\passman` when `APPDATA` is set, otherwise `passman` in your home directory. |
+| Android | The app-private files directory. Android resolves its path. |
 
 Inside it:
 
 ```text
 <data dir>/
   database/
-    <hash>_encrypted_passman.database     the vault, a CMS envelope (see Security model)
-    <hash>_encrypted_passman.database.bak previous version, kept by the durable write
+    <hash>_encrypted_passman.database     the vault, normally a CMS envelope (see Security model)
+    <hash>_encrypted_passman.database.bak previous version, kept when the backup write succeeds
     <hash>_encrypted_passman.database.premigration.v2
-                                          the pre-1.0 vault, kept once after migration
+                                          legacy ciphertext, saved once before format migration
+    vault.lock                            coordinates writes to the vault
     tmp/                                  where an inbound sync is staged before merging
   keystore/<user>/
     keyring.pmk                device keyring: the wrapped Device Master Key
+    keyring.pmk.next           staged keyring during a login password change
     <user>.pfx                 sync identity, RSA-2048 TLS key pair
+    <user>.pfx.bak             previous identity store, saved during replacement
+    <user>.pfx.lock            coordinates writes to the identity store
     hybrid.key                 X25519 + ML-KEM-768 private keys
     mldsa.key                  ML-DSA-65 private key
     portable-recovery.pmk      recovery password, sealed under the keyring
-    <user>.recovery.p12        recovery private key; its password is the 24-word phrase
+    <user>.recovery.p12        recovery private key, protected by the phrase or legacy password
     <user>.recovery.crt        recovery certificate, the vault's recipient and signer
-    *.pfx, *.p12               keystores you create with the keystore tools
-  keystore/<user>.conflicts/   keystores a sync displaced (Settings → Replaced Versions)
+    portable-recovery.previous  previous recovery P12, kept during a phrase upgrade and left behind if an upgrade fails partway
+    *.pfx, *.p12               your own keystores (new stores are written as .pfx)
+  keystore/<user>.conflicts/   displaced keystore versions
   pgp/<user>/                  OpenPGP keyrings
-  pgp/<user>.conflicts/        keyrings a sync displaced
+    <name>_public_ring.asc     public ring created by Passman
+    <name>_secret_ring.asc     secret ring created alongside it
+  pgp/<user>.conflicts/        displaced keyring versions
 ```
 
-`<hash>` is derived from the username. Everything under the data directory is encrypted, but it is your account: see [Backup & restore](backup.md) for what to copy, and [Security model](security.md#where-keys-live) for what protects each file.
+`<hash>` is derived from the username. Passman saves the vault as an encrypted CMS envelope. The sync keys and the recovery secret record are protected through the device keyring. The recovery P12, your own keystores, and generated secret PGP rings have their own password protection. Public certificates, public PGP rings, and lock files are unencrypted. You can see displaced copies in **Settings** → **Replaced Versions**.
 
-The login credential, the list of paired devices, and app settings are **not** in this directory. They are in the platform's protected preference store: the Android Keystore on Android, and on desktop an AES key in the operating system credential store (macOS Keychain, Windows Credential Manager, Linux Secret Service) over Java Preferences.
+Back up the vault file and the whole `keystore/<user>/` directory, with the recovery secret kept separately. Include `pgp/<user>/` for your PGP keys and the `.conflicts` siblings if you want those displaced versions. See [Backup & restore](backup.md) for instructions and the [Security model](security.md#where-keys-live) for what protects each file.
+
+Passman keeps the login verifier, paired-device list, and app settings in encrypted preferences outside this data directory. Android stores the values in private SharedPreferences and the protecting key in Android Keystore. Desktop stores the values in Java Preferences and the AES key in the OS credential store. Android disables app backup and excludes app data from both cloud backup and device transfer.

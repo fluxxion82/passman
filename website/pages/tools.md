@@ -1,35 +1,55 @@
 # PGP & keystore tools
 
-Alongside the vault, Passman keeps the other security material that tends to get scattered around, and the tools to use it. These features share the same profile, the same sync, and the same per-device permissions, but they are separate from the vault: a PGP key is never involved in encrypting your passwords.
+Alongside the vault, Passman keeps your OpenPGP keys, keystores, and the tools to use them. They belong to the same profile as your password entries, with a separate sync session and per-device permission for each kind of data. Your vault is encrypted to your profile's recovery certificate.
 
 ## OpenPGP keys
 
 Passman manages OpenPGP keyrings with BouncyCastle. They live in `pgp/<user>/` in the [data directory](install.md#where-your-data-lives).
 
-**Create a key** with one of:
+Choose **Create key** and pick an algorithm from the list.
 
 | Choice | Notes |
 | --- | --- |
-| RSA | Interoperates with everything |
-| DSA / ElGamal | Legacy; for compatibility with old correspondents |
-| Ed25519 + Curve25519 | Small, fast, widely supported; the best default alongside RSA |
-| NIST ECDSA + ECDH | For environments that require NIST curves |
-| Ed25519 + X25519, Ed448 + X448 | The RFC 9580 codepoints; newer than many implementations support |
+| **DSA (sign only)** | DSA primary key without an encryption subkey. |
+| **DSA and Elgamal (encrypt only)** | A DSA primary key with an ElGamal encryption subkey. |
+| **RSA and RSA** | The default. An RSA primary key with RSA signing and encryption subkeys. |
+| **Ed25519 and Curve25519 (legacy codepoints)** | Ed25519 signing and Curve25519 encryption using the older OpenPGP codepoints. |
+| **ECDSA and ECDH** | Signing and encryption with NIST curves. |
+| **Ed25519 and X25519** | Ed25519 signing and X25519 encryption using RFC 9580 codepoints. |
+| **Ed448 and X448** | Ed448 signing and X448 encryption using RFC 9580 codepoints. |
 
-Keys are generated as version 4 keys so older OpenPGP software can read them. If you sync keys between devices, create them with an algorithm both builds know; a build that predates an algorithm refuses a key that uses it rather than importing something broken.
+Passman generates version 4 key packets. If you exchange keys with other OpenPGP software, check that it supports the primary key and subkey algorithms. Sync copies keyring files even when the receiving build cannot read an algorithm. That build may fail to list the key or refuse to use it. Run the same Passman version on both devices.
 
-**Manage a key:** add and remove user IDs, add and modify subkeys, change the passphrase, and delete the key. **Import** public or secret keys from files; imports are validated before they land, so a junk or unsupported ring is refused rather than silently stored. **Export** a public key freely; exporting a secret key asks for its passphrase first.
+**Manage a key.** With the secret key present, use **Add user ID**, **Remove user ID**, and **Revoke user ID** for identities, and **Add subkey**, **Remove**, and **Revoke** for subkeys. Open **Password** to **Change password**, or use **Delete** to delete the key. You can import public or secret rings from files. The import checks the file and rejects invalid rings and unsupported algorithms.
 
-**Use a key** on text or a file: encrypt, decrypt, sign, verify, encrypt and sign, decrypt and verify. Messages use AES-256 with the integrity-protected packet; signatures use SHA-256 or SHA-512. Secret keys are protected with AES-256 under an iterated-and-salted S2K at the maximum count.
+**Share public key** re-encodes the selected public certificate for sharing without asking for a passphrase. It reads from a public ring file and strips local trust packets from the copy. **Export private key…** asks for the key's passphrase and exports the encrypted secret material.
+
+**Use a key.** Open a key under **PGP Tools** and tap **Tools**. Choose **Encrypt**, **Decrypt**, **Sign**, or **Verify** with **Text** or **File** selected. Decrypting requires the secret key, and signing requires a secret key capable of signing.
+
+To encrypt for someone else and sign the message yourself, open the recipient's public key, choose **Encrypt**, and tick **Also sign**. Choose your own signing key under **Sign with**, enter its passphrase, and tap **Encrypt & sign**. The key you opened sets the recipient. **Sign with** sets the signer. After a successful **Encrypt & sign**, Passman remembers the signer for your account on this device only.
+
+**Sign** produces a clear-signed message. To check it, open the signer's key and choose **Verify**, then paste the message or select the signed file. A successful check shows only the signed text as output, with the signer's primary fingerprint and signing key ID in the status. A name, if present, appears as “Name on key (not verified): `<name>`.” If you chose a different key, you'll see “This message was not signed by the selected key.” Non-blank text outside the signed block gives “This text has content outside the signed message, which the signature does not cover.”
+
+**Decrypt** can read a signed, encrypted message with the signature unchecked. It shows “Signature present, not verified.” and adds “Claimed signer key ID: `<key ID>`.” when available. Tick **Also verify signature** and tap **Decrypt & verify** to check against the imported public keys before Passman returns the decrypted output. If the key is missing, the message shows its 16-digit uppercase hexadecimal ID in place of `<key ID>` in “No imported key matches the signature's key ID `<key ID>`. Import the sender's public key to verify, or use Decrypt to read it unverified.”
+
+- Revoked signing key → “The key that signed this message has been revoked.”
+- Signing key already expired when the message was signed → “The key that signed this message had expired when it was signed.”
+- Expired signature → “This signature has expired.”
+
+OpenPGP encryption uses AES-256 with an integrity-protected packet. **Sign** and **Encrypt & sign** use SHA-512 for the message signature. Passman protects the secret keys it generates with AES-256 and salted, iterated SHA-256 S2K at the maximum encoded count. Imported secret rings retain their original protection.
 
 ## Keystores
 
-Passman creates and manages PKCS#12 keystores, the `.p12` / `.pfx` files Java and many other tools use. They live in `keystore/<user>/`, alongside the profile's own identity files, which the app never lists and never syncs.
+Passman creates and manages PKCS#12 keystores, the `.p12` / `.pfx` files Java and many other tools use. Your keystores live in `keystore/<user>/`. The app keeps its identity and recovery files there too, outside the keystore list and sync bundles.
 
-**Create a keystore** with a password of your choosing, **add key pairs** to it, inspect its contents, and use a key to encrypt, decrypt, sign, or verify text and files. Keystores you create are written with a proper work factor for a typed password; only the app's own identity store, whose password is random, uses a reduced one.
+Open **Keystore** and tap **Create keystore**. Give the store a password and choose an RSA key pair or an AES secret key as its first entry. Open the store with its password to see its aliases. Use **Add** and then **Add key** to add RSA or AES entries. Select an alias and open **Tools** to encrypt or decrypt text and files with either kind of key, or to sign and verify with an RSA key. **Delete** removes the alias when one is selected. With no alias selected, **Share keystore file** shares the store and **Delete** deletes it.
+
+Keystores you create with a typed password are written by the standard PKCS#12 keystore implementation, not by Passman's reduced-cost writer. That writer, PBES2 with PBKDF2-HMAC-SHA256 and AES-256-CBC at 2,048 iterations, is used only for the app's own sync identity store and for new or upgraded recovery P12s, whose passwords are generated: derived from the Device Master Key, or a randomly generated recovery phrase. A low iteration count is safe there only because those passwords cannot be guessed.
 
 ## Syncing keys and keystores
 
-Both are synced as files, matched by filename, only to devices you allowed on the pairing. A file with the same name on both sides is replaced by the received copy, and the displaced copy is preserved under Settings → **Replaced Versions**. Deletions do not propagate. The details are on the [Syncing](sync.md#how-pgp-keys-and-keystores-merge) page.
+Both are synced as files. You can change **PGP** and **Keystore** under **Allowed sync** on the peer's card in **Settings** → **Manage Paired Devices**. The receiving device enforces its permissions when the peer requests the artifact. Sync compares paths relative to the artifact directory and skips identical files. When the received file differs, it replaces the local version and the displaced version moves into the sibling `.conflicts` directory. Deletions do not propagate. Incoming bundles are limited to 1,024 entries and 50 MiB of uncompressed data. The details are on the [Syncing](sync.md#how-pgp-keys-and-keystores-merge) page.
+
+In **Settings** → **Replaced Versions**, use **Restore** when the app recorded the full original path. Passman preserves the version that the restore replaces. If the original path could not be recorded in full, use **Export** and replace the file yourself. **Export** asks for your master password in **Confirm it's you**. To discard a preserved copy, tap **Delete** and confirm with **Delete permanently**.
 
 Give the files you create names you would not pick twice. Two devices that each create `work.pfx` are creating different files under one name.
