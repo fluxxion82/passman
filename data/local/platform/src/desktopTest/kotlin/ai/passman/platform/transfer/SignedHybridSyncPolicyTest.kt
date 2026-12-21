@@ -620,7 +620,7 @@ class SignedHybridSyncPolicyTest {
 
         val outcome = service.transferDatabaseBytes("sender vault".encodeToByteArray(), STAGED, HOST, net.port)
 
-        assertIs<Outcome.Success<Unit>>(outcome)
+        assertIs<Outcome.Success<Unit>>(outcome, "outcome: $outcome")
         assertTrue(
             net.requests.none { it == "download/hybridPublicKey" || it == "download/mldsaPublicKey" },
             "an upgraded pairing must not fetch key material over the wire; saw ${net.requests}",
@@ -647,7 +647,7 @@ class SignedHybridSyncPolicyTest {
 
         val outcome = service.transferDatabaseBytes("legacy vault".encodeToByteArray(), STAGED, HOST, net.port)
 
-        assertIs<Outcome.Success<Unit>>(outcome)
+        assertIs<Outcome.Success<Unit>>(outcome, "outcome: $outcome")
         assertTrue("download/hybridPublicKey" in net.requests, "legacy sync keeps fetching the peer key")
         val upload = net.uploads.single()
         assertContentEquals(
@@ -688,7 +688,7 @@ class SignedHybridSyncPolicyTest {
 
         val outcome = service.pullDatabase(device, net.port)
 
-        assertContentEquals(payload, assertIs<Outcome.Success<ByteArray>>(outcome).value)
+        assertContentEquals(payload, assertIs<Outcome.Success<ByteArray>>(outcome, "outcome: $outcome").value)
         assertTrue(
             net.requests.none { it == "download/mldsaPublicKey" },
             "the verification key must come from the pairing record, not the wire; saw ${net.requests}",
@@ -740,8 +740,8 @@ class SignedHybridSyncPolicyTest {
         val keystore = JvmKeystoreTransferService(syncClient(syncTls, hybrid, mldsa))
             .transferKeystoreBundle("keystore bundle".encodeToByteArray(), "ks", device, net.port)
 
-        assertIs<Outcome.Success<Unit>>(pgp)
-        assertIs<Outcome.Success<Unit>>(keystore)
+        assertIs<Outcome.Success<Unit>>(pgp, "pgp: $pgp")
+        assertIs<Outcome.Success<Unit>>(keystore, "keystore: $keystore")
         assertTrue(net.requests.none { it.startsWith("download/") }, "no key fetches; saw ${net.requests}")
         assertEquals(listOf("pgp-keys", "keystore"), net.uploads.map { it.kind })
         net.uploads.forEach { upload ->

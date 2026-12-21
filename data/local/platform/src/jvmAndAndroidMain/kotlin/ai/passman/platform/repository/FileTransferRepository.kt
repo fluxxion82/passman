@@ -45,6 +45,8 @@ import com.k2k.test.server.HandlerBusyException
 import com.k2k.test.server.startServer
 import com.k2k.test.server.PairingBundleExchange
 import com.k2k.test.tls.K2kServerTls
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.ApplicationStarting
 import io.ktor.server.engine.*
 import io.ktor.server.netty.*
 import kotlinx.coroutines.CancellationException
@@ -55,10 +57,13 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.koin.core.qualifier.named
@@ -581,8 +586,9 @@ class FileTransferRepository internal constructor(
                 KLogger.e(it) { "providePasswordSyncPull failed" }
             }.getOrThrow()
         }
-        // Record the completed handshake only after the response is built, so the resulting
-        // server teardown (Phase B releasing) cannot race the response we still need to send.
+        // Record the completed handshake only after the response is built. Phase B releases on it
+        // while this call is still in flight; KtorDataServerHandle.stop waits for the call to
+        // finish sending before the server goes down.
         recordInbound(SyncOps.PASSWORDS, callerPin, isPush = false)
         return result
     }
@@ -706,10 +712,45 @@ internal interface DataServerHandle {
     suspend fun stop()
 }
 
+/**
+ * The data server as [FileTransferRepository] starts and stops it.
+ *
+ * [stop] waits for the calls already in flight before it stops the engine. Ktor stops Netty's
+ * acceptor with no quiet period and then shuts the worker loops down, and a worker loop closes
+ * every connection it holds the moment its shutdown begins: the grace period only keeps its thread
+ * alive for queued tasks. So a stop closes any response that has left its handler but not yet
+ * reached the socket. The sync session releases its lease as soon as the peer's final pull is
+ * recorded, which is inside that pull's own handler, so without the drain the stop raced exactly
+ * that response and the peer failed with "unexpected end of stream" whenever the response was the
+ * slower of the two.
+ */
 internal class KtorDataServerHandle(private val engine: NettyServer) : DataServerHandle {
+    private val inFlight = MutableStateFlow(0)
+
     override suspend fun start() {
+        // Counted from the first call: the application is built inside start(), before the
+        // engine accepts anything, and ApplicationStarting is raised as it is.
+        engine.monitor.subscribe(ApplicationStarting) { application ->
+            application.intercept(ApplicationCallPipeline.Setup) {
+                inFlight.update { it + 1 }
+                try {
+                    proceed()
+                } finally {
+                    inFlight.update { it - 1 }
+                }
+            }
+        }
         engine.start()
     }
 
-    override suspend fun stop() = engine.stopSuspend(gracePeriodMillis = 1_500, timeoutMillis = 4_000)
+    override suspend fun stop() {
+        // Bounded, so a peer that stalls mid-upload cannot hold the port: past the bound the
+        // stop goes ahead and cuts it, as it always did.
+        withTimeoutOrNull(DRAIN_TIMEOUT_MS) { inFlight.first { it == 0 } }
+        engine.stopSuspend(gracePeriodMillis = 1_500, timeoutMillis = 4_000)
+    }
+
+    private companion object {
+        const val DRAIN_TIMEOUT_MS = 4_000L
+    }
 }

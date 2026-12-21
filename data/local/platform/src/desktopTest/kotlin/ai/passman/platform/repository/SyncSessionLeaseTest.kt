@@ -42,6 +42,7 @@ import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY
 import ai.passman.repo.di.VAULT_SESSION_HANDLE
 import ai.passman.repo.tls.SyncTlsProvider
+import io.ktor.server.response.ApplicationSendPipeline
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -63,10 +64,13 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import org.koin.core.context.startKoin
@@ -139,6 +143,33 @@ class SyncSessionLeaseTest {
 
         pgp.release()
         assertTrue(awaitPortFree(bob.port), "the last release must free the port")
+    }
+
+    /**
+     * The last pull of a bilateral session is the request that completes the peer's handshake, so the
+     * receiving device stops its server while that pull's response is still on its way out. A stop
+     * that drops it fails the slower device's sync with "unexpected end of stream" after its own push
+     * already landed - the CI failure of RepairedPeerSyncTest. Here the response leaves Bob's handler
+     * 200ms before it reaches the socket, as on a busy device, and Bob releases the moment Alice's
+     * handshake completes, as runSyncSession's Phase B does.
+     */
+    @Test
+    fun releasingOnTheCompletingPullStillDeliversThatPull() = runBlocking {
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+        bob.responseDelayMs = 200
+        val phaseB = CoroutineScope(Dispatchers.Default).launch {
+            lease.peerHandshakeComplete.first { it }
+            lease.release()
+        }
+
+        val pushed = alice.push(SyncArtifact.Passwords, VAULT_A, bob)
+        assertIs<Outcome.Success<Unit>>(pushed, "push: $pushed")
+        val pulled = alice.pull(SyncArtifact.Passwords, bob)
+        phaseB.join()
+
+        assertIs<Outcome.Success<ByteArray>>(pulled, "the pull that completed the handshake: $pulled")
+        assertContentEquals(VAULT_B, pulled.value, "the pull must carry Bob's real vault")
+        assertTrue(awaitPortFree(bob.port), "the release must still stop the server")
     }
 
     /** The other half of a bilateral session: both devices hold a lease and both complete. */
@@ -529,6 +560,10 @@ class SyncSessionLeaseTest {
         var port: Int = 0
             private set
 
+        /** How long each response waits after its handler returns, as on a device too busy to flush it. */
+        @Volatile
+        var responseDelayMs: Long = 0
+
         private val platform = object : Platform() {
             override fun getLocalPath(): String = root.absolutePath
         }
@@ -572,6 +607,11 @@ class SyncSessionLeaseTest {
                     override suspend fun start() {
                         delegate.start()
                         port = engine.boundPort()
+                        // Holds every response between the handler and the socket; see responseDelayMs.
+                        engine.application.sendPipeline.intercept(ApplicationSendPipeline.Before) {
+                            responseDelayMs.takeIf { it > 0 }?.let { delay(it) }
+                            proceed()
+                        }
                     }
 
                     override suspend fun stop() = delegate.stop()
