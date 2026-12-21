@@ -43,6 +43,10 @@ import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY
 import ai.passman.repo.di.VAULT_SESSION_HANDLE
 import ai.passman.repo.tls.SyncTlsProvider
 import io.ktor.server.response.ApplicationSendPipeline
+import io.netty.channel.ChannelHandler
+import io.netty.channel.ChannelHandlerContext
+import io.netty.channel.ChannelOutboundHandlerAdapter
+import io.netty.channel.ChannelPromise
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -52,6 +56,7 @@ import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -72,6 +77,7 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import org.koin.core.context.startKoin
 import org.koin.core.context.stopKoin
@@ -170,6 +176,56 @@ class SyncSessionLeaseTest {
         assertIs<Outcome.Success<ByteArray>>(pulled, "the pull that completed the handshake: $pulled")
         assertContentEquals(VAULT_B, pulled.value, "the pull must carry Bob's real vault")
         assertTrue(awaitPortFree(bob.port), "the release must still stop the server")
+    }
+
+    /**
+     * The same race one step later. Here Ktor has already handed the response to Netty, and its bytes
+     * sit 200ms in front of the socket, as on a device whose network is slow to drain. Counting calls
+     * until their handler returns does not cover that stretch: the stop must wait for the write itself.
+     */
+    @Test
+    fun releasingOnTheCompletingPullWaitsForItsBytesToReachTheSocket() = runBlocking {
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+        val phaseB = CoroutineScope(Dispatchers.Default).launch {
+            lease.peerHandshakeComplete.first { it }
+            lease.release()
+        }
+
+        val pushed = alice.push(SyncArtifact.Passwords, VAULT_A, bob)
+        assertIs<Outcome.Success<Unit>>(pushed, "push: $pushed")
+        // Only the response that completed the handshake: the TLS handshake of the pull and
+        // everything before it go out at once.
+        bob.flushDelayMs = { if (lease.peerHandshakeComplete.value) 200 else 0 }
+        val pulled = alice.pull(SyncArtifact.Passwords, bob)
+        phaseB.join()
+
+        assertIs<Outcome.Success<ByteArray>>(pulled, "the pull that completed the handshake: $pulled")
+        assertContentEquals(VAULT_B, pulled.value, "the pull must carry Bob's real vault")
+        assertTrue(awaitPortFree(bob.port), "the release must still stop the server")
+    }
+
+    /**
+     * The wait for unwritten bytes is bounded like the wait for calls: a peer that stops reading
+     * must not hold the port. Bob's final response never reaches the socket here, and the release
+     * still frees the port, after the bound rather than never.
+     */
+    @Test
+    fun aResponseThatNeverReachesTheSocketCannotHoldThePort() = runBlocking {
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+        assertIs<Outcome.Success<Unit>>(alice.push(SyncArtifact.Passwords, VAULT_A, bob))
+        bob.flushDelayMs = { if (lease.peerHandshakeComplete.value) 60_000 else 0 }
+        val stalledPull = CoroutineScope(Dispatchers.Default).launch {
+            alice.pull(SyncArtifact.Passwords, bob)
+        }
+        withTimeout(10_000) { lease.peerHandshakeComplete.first { it } }
+
+        val started = System.nanoTime()
+        lease.release()
+        val port = bob.port
+        assertTrue(awaitPortFree(port, timeoutMs = 10_000), "a stalled write must not hold the port")
+        val tookMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue(tookMs < 10_000, "release took ${tookMs}ms")
+        withTimeout(10_000) { stalledPull.join() }
     }
 
     /** The other half of a bilateral session: both devices hold a lease and both complete. */
@@ -560,9 +616,16 @@ class SyncSessionLeaseTest {
         var port: Int = 0
             private set
 
-        /** How long each response waits after its handler returns, as on a device too busy to flush it. */
+        /** How long each response waits after its handler returns, before Ktor hands it to Netty. */
         @Volatile
         var responseDelayMs: Long = 0
+
+        /**
+         * How long each write Netty would put on the socket is held first, asked per write: after Ktor
+         * has handed the response over, as on a device whose network is slow to drain.
+         */
+        @Volatile
+        var flushDelayMs: () -> Long = { 0 }
 
         private val platform = object : Platform() {
             override fun getLocalPath(): String = root.absolutePath
@@ -605,6 +668,12 @@ class SyncSessionLeaseTest {
                 object : DataServerHandle {
                     private val delegate = KtorDataServerHandle(engine)
                     override suspend fun start() {
+                        // Head-most, so it holds the bytes the TLS layer has already encrypted.
+                        val configure = engine.engineConfig.channelPipelineConfig
+                        engine.engineConfig.channelPipelineConfig = {
+                            configure()
+                            addFirst("test-flush-delay", FlushDelay { flushDelayMs() })
+                        }
                         delegate.start()
                         port = engine.boundPort()
                         // Holds every response between the handler and the socket; see responseDelayMs.
@@ -694,6 +763,19 @@ class SyncSessionLeaseTest {
                 it()
             }
             return delegate.read(username)
+        }
+    }
+
+    /** Holds every outbound write [delayMs] before passing it on, flushed, in order. */
+    @ChannelHandler.Sharable
+    private class FlushDelay(private val delayMs: () -> Long) : ChannelOutboundHandlerAdapter() {
+        override fun write(ctx: ChannelHandlerContext, msg: Any, promise: ChannelPromise) {
+            val delay = delayMs()
+            if (delay <= 0) {
+                ctx.write(msg, promise)
+                return
+            }
+            ctx.executor().schedule({ ctx.writeAndFlush(msg, promise) }, delay, TimeUnit.MILLISECONDS)
         }
     }
 
