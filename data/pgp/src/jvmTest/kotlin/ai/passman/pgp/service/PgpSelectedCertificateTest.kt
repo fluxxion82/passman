@@ -154,7 +154,9 @@ class PgpSelectedCertificateTest {
     private fun sizedRing(size: Int, ring: (String) -> ByteArray): ByteArray {
         val base = "Blocks <blocks@example.com>"
         var id = base
-        repeat(4) {
+        // Every attempt signs again, and a signature's encoding can come out a byte shorter,
+        // so one correction is not always enough. Keep correcting until the size lands.
+        repeat(64) {
             val bytes = ring(id)
             if (size == 0 || bytes.size == size) return bytes
             id = base + "x".repeat((id.length - base.length + size - bytes.size).coerceAtLeast(0))

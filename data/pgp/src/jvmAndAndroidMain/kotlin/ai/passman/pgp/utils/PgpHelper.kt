@@ -576,8 +576,9 @@ object PgpHelper {
         // A new user ID cannot cancel expiry on a different ID or on the key itself.
         // A newer certification of the same object can explicitly replace its old lifetime.
         val histories = primaries.certificationHistories().values
+        // A user ID added after signing cannot cover a known gap in the primary's certification history.
+        val reference = if (verifiedAt == null) at else histories.flatten().referenceTime(at, verifiedAt)
         val certifications = histories.flatMap { history ->
-            val reference = history.referenceTime(at, verifiedAt)
             history.filter { it.liveAt(reference, verifiedAt) }.newest()
         }
         if (histories.isNotEmpty() && certifications.isEmpty()) {
