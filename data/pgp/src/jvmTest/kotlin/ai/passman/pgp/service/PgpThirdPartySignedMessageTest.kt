@@ -15,6 +15,7 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import org.bouncycastle.bcpg.sig.KeyFlags
 import org.bouncycastle.openpgp.PGPSignature
 import org.bouncycastle.openpgp.operator.jcajce.JcaPGPContentVerifierBuilderProvider
 import org.junit.After
@@ -314,6 +315,50 @@ class PgpThirdPartySignedMessageTest {
             assertEquals(0, with(PgpHelper) { broken.certificate.publicKey.selfCertifications().count() })
             assertInvalid(verify(message, listOf(broken.publicPath)), invalidBinding)
         }
+    }
+
+    @Test
+    fun `an older secret ring cannot restore a revoked user id's expiry for encryption or verification`() {
+        val flags = KeyFlags.CERTIFY_OTHER or KeyFlags.SIGN_DATA or KeyFlags.ENCRYPT_COMMS
+        val original = fixtures.historicalSigner(rsa = true, primaryFlags = flags, lifetimeSeconds = 2 * DAY)
+        val refreshed = fixtures.withSecondUserId(original, revokeFirst = true) {
+            setKeyFlags(true, flags)
+            setKeyExpirationTime(false, 30 * DAY)
+        }
+        val signedAt = Date(original.certificate.publicKey.creationTime.time + 6 * DAY * 1000)
+        val message = fixtures.message(text, signers = listOf(original), created = signedAt)
+        val olderCopy = PgpKeys.readCertificates(File(original.secretPath))
+        val encrypted = client.encryptPgpMessage(text, refreshed.publicPath.singleKeyRef(), olderCopy)
+        val verified = verify(message, listOf(original.secretPath, refreshed.publicPath))
+
+        // Report both failures even when the old expiry blocks encryption.
+        val failures = listOfNotNull(
+            (encrypted as? Outcome.Error)?.let { "Encryption: ${it.message}" },
+            (verified as? Outcome.Error)?.let { "Verification: ${it.message}" },
+        )
+        assertEquals(emptyList(), failures)
+        assertDecryption(decrypt(assertIs<Outcome.Success<String>>(encrypted).value, original), text, PgpSignatureStatus.Unsigned)
+        assertDecryption(verified, text, original.verified)
+    }
+
+    @Test
+    fun `verify accepts a primary with one lapsed and one live user id certification`() {
+        val original = fixtures.historicalSigner(certificationLifetimeSeconds = 5 * DAY)
+        val signer = fixtures.withSecondUserId(original)
+        val signedAt = Date(signer.certificate.publicKey.creationTime.time + 6 * DAY * 1000)
+        val message = fixtures.message(text, signers = listOf(signer), created = signedAt)
+
+        assertDecryption(verify(message, listOf(signer.publicPath)), text, signer.verified)
+    }
+
+    @Test
+    fun `verify refuses a primary when all user id certifications lapsed before signing`() {
+        val original = fixtures.historicalSigner(certificationLifetimeSeconds = 5 * DAY)
+        val signer = fixtures.withSecondUserId(original) { setSignatureExpirationTime(false, DAY) }
+        val signedAt = Date(signer.certificate.publicKey.creationTime.time + 6 * DAY * 1000)
+        val message = fixtures.message(text, signers = listOf(signer), created = signedAt)
+
+        assertInvalid(verify(message, listOf(signer.publicPath)), "This signature has expired.")
     }
 
     @Test

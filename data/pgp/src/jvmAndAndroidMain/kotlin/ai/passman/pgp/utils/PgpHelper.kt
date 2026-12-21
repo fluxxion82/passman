@@ -575,15 +575,10 @@ object PgpHelper {
         }
         // A new user ID cannot cancel expiry on a different ID or on the key itself.
         // A newer certification of the same object can explicitly replace its old lifetime.
-        val histories = primaries.flatMap { it.selfCertifications() }
-            .groupBy({ it.subject }, { it.signature }).values
+        val histories = primaries.certificationHistories().values
         val certifications = histories.flatMap { history ->
             val reference = history.referenceTime(at, verifiedAt)
-            val live = history.filter { it.liveAt(reference, verifiedAt) }.newest()
-            if (verifiedAt != null && live.isEmpty() && history.any { it.creationTime.time <= at }) {
-                throw SignerKeyInvalidException(Reason.SIGNATURE_EXPIRED)
-            }
-            live
+            history.filter { it.liveAt(reference, verifiedAt) }.newest()
         }
         if (histories.isNotEmpty() && certifications.isEmpty()) {
             throw SignerKeyInvalidException(Reason.SIGNATURE_EXPIRED)
@@ -620,25 +615,32 @@ object PgpHelper {
     // Group by exact raw user ID, user attribute, or null for a direct-key signature.
     internal class SelfCertification(val subject: Any?, val signature: PGPSignature)
 
-    internal fun PGPPublicKey.selfCertifications(): Sequence<SelfCertification> = sequence {
-        val primary = this@selfCertifications
-        // An ID whose newest verified self-signature revokes it contributes nothing, so its old
-        // certification cannot keep setting expiry or usage (GnuPG leaves that one in place).
-        fun Iterator<PGPSignature>.current(verifies: PGPSignature.() -> Boolean): List<PGPSignature> {
-            val verified = asSequence().filter {
-                (it.isCertification() || it.signatureType == PGPSignature.CERTIFICATION_REVOCATION) && verifyWith(primary, it, verifies)
-            }.toList()
-            if (verified.newest().any { it.signatureType == PGPSignature.CERTIFICATION_REVOCATION }) return emptyList()
-            return verified.filter { it.isCertification() }
+    internal fun PGPPublicKey.selfCertifications(): Sequence<SelfCertification> =
+        listOf(this).certificationHistories().asSequence().flatMap { (subject, history) ->
+            history.map { SelfCertification(subject, it) }
         }
+
+    // Resolve revocation across all copies so a stale copy cannot restore an ID's flags or expiry.
+    private fun List<PGPPublicKey>.certificationHistories(): Map<Any?, List<PGPSignature>> =
+        asSequence().flatMap { it.verifiedSelfSignatures() }
+            .groupBy({ it.subject }, { it.signature })
+            .filterValues { history -> history.newest().none { it.signatureType == PGPSignature.CERTIFICATION_REVOCATION } }
+            .mapValues { (_, history) -> history.filterNot { it.signatureType == PGPSignature.CERTIFICATION_REVOCATION } }
+
+    private fun PGPPublicKey.verifiedSelfSignatures(): Sequence<SelfCertification> = sequence {
+        val primary = this@verifiedSelfSignatures
+        fun Iterator<PGPSignature>.verified(verifies: PGPSignature.() -> Boolean) =
+            asSequence().filter {
+                (it.isCertification() || it.signatureType == PGPSignature.CERTIFICATION_REVOCATION) && verifyWith(primary, it, verifies)
+            }
         // Raw ids preserve the exact bytes covered by the certification.
         for (id in primary.rawUserIDs) {
-            for (cert in primary.getSignaturesForID(id).current { verifyCertification(id, primary) }) {
+            for (cert in primary.getSignaturesForID(id).verified { verifyCertification(id, primary) }) {
                 yield(SelfCertification(id.toHexString(), cert))
             }
         }
         for (attribute in primary.userAttributes) {
-            for (cert in primary.getSignaturesForUserAttribute(attribute).current { verifyCertification(attribute, primary) }) {
+            for (cert in primary.getSignaturesForUserAttribute(attribute).verified { verifyCertification(attribute, primary) }) {
                 yield(SelfCertification(attribute, cert))
             }
         }
@@ -649,7 +651,7 @@ object PgpHelper {
 
     /** Seconds from creation to the primary's expiry under its live self-certifications, or 0. */
     internal fun PGPPublicKey.keyLifetimeSeconds(now: Long): Long =
-        selfCertifications().groupBy({ it.subject }, { it.signature }).values
+        listOf(this).certificationHistories().values
             .flatMap { history -> history.filter { it.liveAt(now, null) }.newest() }
             .mapNotNull { it.hashedSubPackets?.keyExpirationTime?.takeIf { seconds -> seconds > 0 } }
             .minOrNull() ?: 0L
