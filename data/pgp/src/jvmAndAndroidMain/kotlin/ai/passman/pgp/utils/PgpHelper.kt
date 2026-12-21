@@ -138,16 +138,11 @@ object PgpHelper {
     fun verifyClearSign(message: ByteArray, certificate: List<PGPPublicKeyRing>): PgpSignatureStatus.Verified {
         val chosen = certificate.first().publicKey.fingerprint
         require(certificate.all { it.publicKey.hasFingerprint(chosen) })
-        val aIn = ArmoredInputStream(ByteArrayInputStream(message))
+        val input = ByteArrayInputStream(message)
+        val aIn = ArmoredInputStream(input)
         // ArmoredInputStream parses the BEGIN PGP SIGNED MESSAGE header in its constructor.
         if (!aIn.isClearText) throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
-        // One status is reported for the whole input, and the armor reader skips whatever precedes
-        // the header and never looks past the footer. Nothing but the one signed block may be there.
-        val block = message.toString(Charsets.ISO_8859_1).trim { it in " \t\r\n" }
-        val footer = "\n$CLEAR_SIGNATURE_FOOTER"
-        if (!block.startsWith(CLEAR_SIGNED_HEADER) || block.indexOf(footer) != block.length - footer.length) {
-            throw UnsupportedMessageException(UNSIGNED_CONTENT)
-        }
+        requireOneSignedBlock(message)
         val bout = ByteArrayOutputStream()
 
         // write out signed section.
@@ -169,6 +164,8 @@ object PgpHelper {
         if (signatures.isEmpty) throw MessageNotSignedException()
         if (signatures.size() > 1) throw UnsupportedMessageException(MULTIPLE_SIGNATURES)
         if (factory.nextObject() != null) throw UnsupportedMessageException(UNSUPPORTED_FORMAT)
+        // The reader's own account of where the block ended: nothing but blank space may follow.
+        if (input.readBytes().any { it.toInt().toChar() !in " \t\r\n" }) throw UnsupportedMessageException(UNSIGNED_CONTENT)
         val signature = signatures[0].requireSupported()
         val keyId = signature.hashedSubPackets?.issuerFingerprint?.keyID
             ?: signature.keyID.takeUnless { it == 0L }
@@ -188,6 +185,48 @@ object PgpHelper {
                 processLine(it, line.toByteArray())
             }
         }
+    }
+
+    /**
+     * Refuse anything but one cleartext-signed block, blank space around it aside.
+     *
+     * One status is reported for the whole input, and the armor reader is lenient in ways that let
+     * text ride along unsigned: it skips whatever precedes the header, takes any line among the
+     * block's headers, ends the signature at any line that starts with a dash, and never looks past
+     * that line. So the shape is checked here, line by line and more strictly than the reader:
+     * only `Hash` headers on the signed block, dash-led text lines escaped, a signature block of
+     * armor headers and base64, then the footer as the last line. Line breaks are the reader's.
+     *
+     * Armor headers of the signature block (`Comment`, `Version`) stay allowed and stay unsigned,
+     * as they are for every OpenPGP reader.
+     */
+    private fun requireOneSignedBlock(message: ByteArray) {
+        fun refuse(): Nothing = throw UnsupportedMessageException(UNSIGNED_CONTENT)
+        fun String.bare() = trimEnd(' ', '\t')
+
+        val lines = message.toString(Charsets.ISO_8859_1).trim { it in " \t\r\n" }.split("\r\n", "\n", "\r")
+        var at = 0
+        fun line(): String = lines.getOrNull(at) ?: refuse()
+
+        if (line().bare() != CLEAR_SIGNED_HEADER) refuse()
+        at++
+        while (line() != "") {
+            if (!CLEAR_SIGNED_ARMOR_HEADER.matches(line().bare())) refuse()
+            at++
+        }
+        at++
+        while (line().bare() != CLEAR_SIGNATURE_HEADER) {
+            if (line().startsWith('-') && !line().startsWith("- ")) refuse()
+            at++
+        }
+        at++
+        while (line() != "") {
+            if (!SIGNATURE_ARMOR_HEADER.matches(line())) refuse()
+            at++
+        }
+        at++
+        while (BASE64_LINE.matches(line().bare())) at++
+        if (at != lines.lastIndex || line().bare() != CLEAR_SIGNATURE_FOOTER) refuse()
     }
 
     private fun ByteArray.toHex(): String = joinToString("") { ((it.toInt() and 0xff)).toString(16).padStart(2, '0') }
@@ -701,6 +740,10 @@ object PgpHelper {
     private const val MAX_USER_ID_LENGTH = 256
     private const val CLEAR_SIGNED_HEADER = "-----BEGIN PGP SIGNED MESSAGE-----"
     private const val CLEAR_SIGNATURE_FOOTER = "-----END PGP SIGNATURE-----"
+    private const val CLEAR_SIGNATURE_HEADER = "-----BEGIN PGP SIGNATURE-----"
+    private val CLEAR_SIGNED_ARMOR_HEADER = Regex("Hash: [A-Za-z0-9, -]+")
+    private val SIGNATURE_ARMOR_HEADER = Regex("[A-Za-z][A-Za-z0-9-]*: .*")
+    private val BASE64_LINE = Regex("[A-Za-z0-9+/=]+")
 
     private fun String.safeLabel(): String {
         // A key's own label must not introduce extra lines or directional overrides in the notice.

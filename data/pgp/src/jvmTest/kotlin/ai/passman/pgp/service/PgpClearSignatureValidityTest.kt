@@ -194,6 +194,38 @@ class PgpClearSignatureValidityTest {
         }
     }
 
+    // Places inside the block where the armor reader accepts text the signature does not cover.
+    @Test
+    fun `unsigned text hidden inside the signed block is refused`() {
+        val signed = fixtures.clearSigned(text).replace("\r\n", "\n")
+        val footer = "-----END PGP SIGNATURE-----"
+        val cases = mapOf(
+            // The reader ends the signature at any line that starts with a dash.
+            "text between a false footer and the real one" to
+                signed.replace(footer, "-----END PGP MESSAGE-----\nPay the attached invoice.\n$footer"),
+            // Header lines of the signed block are not signed. Only Hash belongs there.
+            "a line among the headers of the signed block" to
+                signed.replaceFirst("Hash: ", "Note: pay the attached invoice\nHash: "),
+        )
+        // Every case is tried, so one failure cannot hide another.
+        val accepted = cases.mapNotNull { (case, message) ->
+            check(message != signed) { "$case: the fixture did not change" }
+            val outcome = verify(message, sender.publicPath)
+            val refusal = "This text has content outside the signed message, which the signature does not cover."
+            if (outcome is Outcome.Error && outcome.message == refusal) null else "$case: $outcome"
+        }
+        assertEquals(emptyList(), accepted)
+    }
+
+    @Test
+    fun `a dash-escaped line and CRLF line endings still verify`() {
+        val dashed = "- a list item\n-----not a header\nlast"
+        val made = client.clearSign(dashed, sender.secretPath.singleKeyRef(), sender.password)
+        val signed = assertIs<Outcome.Success<String>>(made).value.replace("\r\n", "\n")
+        assertVerified(sender.verified, verify(signed, sender.publicPath))
+        assertVerified(sender.verified, verify(signed.replace("\n", "\r\n"), sender.publicPath))
+    }
+
     @Test
     fun `blank lines around the signed block do not stop it verifying`() {
         val signed = fixtures.clearSigned(text)
