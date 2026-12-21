@@ -197,8 +197,9 @@ object PgpHelper {
      * only `Hash` headers on the signed block, dash-led text lines escaped, a signature block of
      * armor headers and base64, then the footer as the last line. Line breaks are the reader's.
      *
-     * Armor headers of the signature block (`Comment`, `Version`) stay allowed and stay unsigned,
-     * as they are for every OpenPGP reader.
+     * Armor headers of the signature block stay unsigned, as they are for every OpenPGP reader:
+     * this app's own signatures carry a `Version` line, so they cannot be refused outright. They
+     * are held to the format's keys and a short value. The cure is to show only the signed text.
      */
     private fun requireOneSignedBlock(message: ByteArray) {
         fun refuse(): Nothing = throw UnsupportedMessageException(UNSIGNED_CONTENT)
@@ -741,8 +742,11 @@ object PgpHelper {
     private const val CLEAR_SIGNED_HEADER = "-----BEGIN PGP SIGNED MESSAGE-----"
     private const val CLEAR_SIGNATURE_FOOTER = "-----END PGP SIGNATURE-----"
     private const val CLEAR_SIGNATURE_HEADER = "-----BEGIN PGP SIGNATURE-----"
-    private val CLEAR_SIGNED_ARMOR_HEADER = Regex("Hash: [A-Za-z0-9, -]+")
-    private val SIGNATURE_ARMOR_HEADER = Regex("[A-Za-z][A-Za-z0-9-]*: .*")
+    private const val HASH_NAME = "(?:MD5|SHA1|RIPEMD160|SHA224|SHA256|SHA384|SHA512|SHA3-256|SHA3-512)"
+    private val CLEAR_SIGNED_ARMOR_HEADER = Regex("Hash: $HASH_NAME(?: ?, ?$HASH_NAME)*")
+
+    // The keys the format defines, with a value too short to carry a message of its own.
+    private val SIGNATURE_ARMOR_HEADER = Regex("(?:Version|Comment|Charset|MessageID): [\\x20-\\x7E]{1,80}")
     private val BASE64_LINE = Regex("[A-Za-z0-9+/=]+")
 
     private fun String.safeLabel(): String {
