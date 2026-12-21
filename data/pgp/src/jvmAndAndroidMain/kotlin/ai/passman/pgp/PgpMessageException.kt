@@ -28,6 +28,11 @@ class SignerKeyNotFoundException(val keyId: Long) : PgpMessageException(
         "Import the sender's public key to verify, or use Decrypt to read it unverified.",
 )
 
+/** Clear-sign verification checks only the certificate the user chose. */
+class NotSignedBySelectedKeyException(val keyId: Long) : PgpMessageException(
+    "This message was not signed by the selected key.",
+)
+
 class SignerKeyInvalidException(val reason: Reason) : PgpMessageException(reason.description) {
     enum class Reason(val description: String) {
         REVOKED("The key that signed this message has been revoked."),

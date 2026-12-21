@@ -22,7 +22,7 @@ import ai.passman.pgp.utils.inspectKeyRingSupport
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.platform.transfer.PgpTransferService
 import ai.passman.repo.Platform
-import ai.passman.repo.withOutputFile
+import ai.passman.repo.withStagedOutputFile
 import ai.passman.repo.datamapper.toPgpKey
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY_HANDLE
@@ -54,6 +54,8 @@ import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import kotlin.io.path.ExperimentalPathApi
 import kotlin.io.path.deleteRecursively
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.bouncycastle.bcpg.ArmoredOutputStream
 import org.bouncycastle.bcpg.BCPGInputStream
@@ -88,8 +90,33 @@ internal class LocalPgpRepository(
 ) : PgpRepository {
     private val pgpDir = "${platform.getLocalPath()}${File.separator}pgp${File.separator}"
 
-    private fun <T : Any> outputFor(sourcePath: String, appendName: String, block: (File) -> Outcome<T>): Outcome<T> =
-        withOutputFile(sourcePath, File(platform.cryptOutputPath(sourcePath)), appendName, block)
+    /**
+     * Run [block] against a staging file and publish its output only if this coroutine is still
+     * active once the synchronous PGP work has finished. A run the screen cancelled or replaced
+     * meanwhile leaves nothing behind. [published] names the published file in the result.
+     */
+    private suspend fun <T : Any> outputFor(
+        sourcePath: String,
+        appendName: String,
+        published: (T, File) -> T,
+        block: (File) -> Outcome<T>,
+    ): Outcome<T> {
+        val run = currentCoroutineContext()
+        return withStagedOutputFile(
+            sourcePath,
+            File(platform.cryptOutputPath(sourcePath)),
+            appendName,
+            isCurrent = { run.isActive },
+            published = published,
+            block = block,
+        )
+    }
+
+    private val publishedPath: (String, File) -> String = { _, file -> file.absolutePath }
+
+    private val publishedDecryption: (PgpDecryption, File) -> PgpDecryption = { result, file ->
+        result.copy(output = file.absolutePath)
+    }
 
     /**
      * Run [block] holding `pgp/<userName>/`'s artifact-directory lock.
@@ -510,7 +537,7 @@ internal class LocalPgpRepository(
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
                 val certificates = accountCertificates()
-                outputFor(filePath, "encrypted") { newFile ->
+                outputFor(filePath, "encrypted", publishedPath) { newFile ->
                     pgpClient.encryptPgpFile(filePath, newFile.absolutePath, recipient, certificates)
                 }
             }.onFailure {
@@ -535,7 +562,7 @@ internal class LocalPgpRepository(
     ): Outcome<PgpDecryption> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
-                outputFor(encryptedFilePath, "decrypted") { newFile ->
+                outputFor(encryptedFilePath, "decrypted", publishedDecryption) { newFile ->
                     pgpClient.decryptPgpFile(encryptedFilePath, newFile.absolutePath, recipient, keyPassword)
                 }
             }.getOrElse {
@@ -562,7 +589,7 @@ internal class LocalPgpRepository(
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
                 val certificates = accountCertificates()
-                outputFor(plainFilePath, "signed") { newFile ->
+                outputFor(plainFilePath, "signed", publishedPath) { newFile ->
                     pgpClient.clearSignFile(plainFilePath, newFile.absolutePath, signer, keyPassword, certificates)
                 }
             }.getOrElse {
@@ -581,19 +608,19 @@ internal class LocalPgpRepository(
         pgpClient.sign(plainText, signer, passPhrase, armor, digestName, accountCertificates())
     }
 
-    override suspend fun verifyClearSignature(encryptedText: String, publicKeyPath: String): Outcome<Unit> =
+    override suspend fun verifyClearSignature(signedText: String, signer: PgpKeyRef): Outcome<PgpSignatureStatus.Verified> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
-                pgpClient.verifyClearSignature(encryptedText, publicKeyPath)
+                pgpClient.verifyClearSignature(signedText, signer, accountCertificates())
             }.onFailure {
                 KLogger.e(it) { "failed to verify signature, ${it.message}" }
             }.getOrNull() ?: Outcome.Error("failed to verify signature", PgpFailure.SignVerifyFailure)
         }
 
-    override suspend fun verifyClearSignatureFile(encryptedFilePath: String, publicKeyPath: String): Outcome<Unit> =
+    override suspend fun verifyClearSignatureFile(signedFilePath: String, signer: PgpKeyRef): Outcome<PgpSignatureStatus.Verified> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
-                pgpClient.verifyClearSignatureFile(encryptedFilePath, publicKeyPath)
+                pgpClient.verifyClearSignatureFile(signedFilePath, signer, accountCertificates())
             }.onFailure {
                 KLogger.e(it) { "failed to verify signature, ${it.message}" }
             }.getOrNull() ?: Outcome.Error("failed to verify signature", PgpFailure.SignVerifyFailure)
@@ -630,7 +657,7 @@ internal class LocalPgpRepository(
     ): Outcome<String> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
             val certificates = accountCertificates()
-            outputFor(plainFilePath, "encrypted_signed") { newFile ->
+            outputFor(plainFilePath, "encrypted_signed", publishedPath) { newFile ->
                 pgpClient.signAndEncryptFile(
                     plainFilePath = plainFilePath,
                     newFilePath = newFile.absolutePath,
@@ -679,7 +706,7 @@ internal class LocalPgpRepository(
     ): Outcome<PgpDecryption> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
             val paths = signerKeyPaths()
-            outputFor(encryptedFilePath, "decrypted_verified") { newFile ->
+            outputFor(encryptedFilePath, "decrypted_verified", publishedDecryption) { newFile ->
                 pgpClient.verifyAndDecryptFile(encryptedFilePath, newFile, recipient, keyPassword, paths)
             }
         }.getOrElse {

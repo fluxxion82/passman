@@ -6,6 +6,7 @@ import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.domain.pgp.model.PgpKeyAlgorithm
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.PgpKeyRef
+import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.domain.pgp.model.SubKeyAction
 import ai.passman.domain.pgp.model.UserId
 import ai.passman.domain.pgp.model.UserIdAction
@@ -118,10 +119,10 @@ class FakePgpRepository(
         digestName: String,
     ): Outcome<String> = unsupported("sign")
 
-    override suspend fun verifyClearSignature(encryptedText: String, publicKeyPath: String): Outcome<Unit> =
+    override suspend fun verifyClearSignature(signedText: String, signer: PgpKeyRef): Outcome<PgpSignatureStatus.Verified> =
         unsupported("verifyClearSignature")
 
-    override suspend fun verifyClearSignatureFile(encryptedFilePath: String, publicKeyPath: String): Outcome<Unit> =
+    override suspend fun verifyClearSignatureFile(signedFilePath: String, signer: PgpKeyRef): Outcome<PgpSignatureStatus.Verified> =
         unsupported("verifyClearSignatureFile")
 
     override suspend fun verifySignature(signatureText: String, publicKeyPath: String): Outcome<Unit> =

@@ -1608,6 +1608,32 @@ class LocalPgpRepositoryTest {
         return developerKeyFile.readText()
     }
 
+    @Test
+    fun verifyClearSignature_checksTheChosenCertificateAgainstTheAccountsCopies() = runBlocking<Unit> {
+        val chosen = publicRingFile.ref(publicRing.publicKey)
+        val signed = assertIs<Outcome.Success<String>>(
+            repository.clearSign("account text", secretRingFile.ref(secretRing.publicKey), "test-password"),
+        ).value
+
+        val verified = assertIs<Outcome.Success<PgpSignatureStatus.Verified>>(repository.verifyClearSignature(signed, chosen)).value
+        assertEquals(chosen.primaryFingerprint, verified.primaryFingerprint)
+
+        // A revoked copy of the same certificate, in another file of the account.
+        val primary = publicRing.publicKey
+        val privateKey = secretRing.secretKey.extractPrivateKey(
+            BcPBESecretKeyDecryptorBuilder(BcPGPDigestCalculatorProvider()).build("test-password".toCharArray()),
+        )
+        val revocation = PGPSignatureGenerator(BcPGPContentSignerBuilder(primary.algorithm, HashAlgorithmTags.SHA512), primary)
+            .apply { init(PGPSignature.KEY_REVOCATION, privateKey) }
+            .generateCertification(primary)
+        val revoked = PGPPublicKeyRing.insertPublicKey(publicRing, PGPPublicKey.addCertification(primary, revocation))
+        PgpKeys.savePublicKeyRingToFile(revoked, File(pgpUserDir, "revoked_copy.asc").absolutePath)
+
+        val error = assertIs<Outcome.Error>(repository.verifyClearSignature(signed, chosen))
+        assertEquals(PgpFailure.SignerKeyInvalid, error.cause)
+        assertEquals("The key that signed this message has been revoked.", error.message)
+    }
+
     private fun writeMultiKeySecretFile(name: String) {
         val otherGenerator = PgpKeys.createPgpKeyRingGenerator(
             userId = "Other User <other@example.com>",

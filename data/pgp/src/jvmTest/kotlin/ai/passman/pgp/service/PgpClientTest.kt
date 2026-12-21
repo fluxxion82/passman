@@ -22,7 +22,9 @@ import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.PgpKeyType
 import ai.passman.domain.pgp.model.UserIdAction
+import com.sun.management.UnixOperatingSystemMXBean
 import java.io.File
+import java.lang.management.ManagementFactory
 import java.nio.file.Files
 import java.security.NoSuchAlgorithmException
 import kotlin.test.assertContentEquals
@@ -43,6 +45,7 @@ import org.bouncycastle.openpgp.PGPUtil
 import org.bouncycastle.openpgp.jcajce.JcaPGPObjectFactory
 import org.bouncycastle.openpgp.operator.bc.BcPBESecretKeyDecryptorBuilder
 import org.bouncycastle.openpgp.operator.bc.BcPGPDigestCalculatorProvider
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class PgpClientTest : BaseTest() {
@@ -160,11 +163,11 @@ class PgpClientTest : BaseTest() {
         assertContentEquals(plainBefore, plain.readBytes(), "signing must not rewrite the document it signed")
 
         val signedBefore = signed.readBytes()
-        assertTrue(pgpService.verifyClearSignatureFile(signed.absolutePath, keys.publicPath) is Outcome.Success)
+        assertTrue(pgpService.verifyClearSignatureFile(signed.absolutePath, keys.publicPath.singleKeyRef()) is Outcome.Success)
         assertContentEquals(signedBefore, signed.readBytes(), "verifying must not rewrite the signature it read")
 
         // Twice, because the old code's damage was cumulative: each verification appended a byte.
-        assertTrue(pgpService.verifyClearSignatureFile(signed.absolutePath, keys.publicPath) is Outcome.Success)
+        assertTrue(pgpService.verifyClearSignatureFile(signed.absolutePath, keys.publicPath.singleKeyRef()) is Outcome.Success)
         assertContentEquals(signedBefore, signed.readBytes())
 
         val encrypted = File(directory, "message.txt.gpg")
@@ -195,7 +198,7 @@ class PgpClientTest : BaseTest() {
 
                 val pubFilepath = keys.publicPath
 
-                val verified = pgpService.verifyClearSignature(signed, pubFilepath)
+                val verified = pgpService.verifyClearSignature(signed, pubFilepath.singleKeyRef())
                 println("verified: $verified")
                 assertTrue(verified is Outcome.Success)
             }
@@ -270,6 +273,31 @@ class PgpClientTest : BaseTest() {
         assertEquals(decrypted.absolutePath, outcome.value.output)
         assertEquals(source.readText(), decrypted.readText())
         directory.deleteRecursively()
+    }
+
+    @Test
+    fun `encryptPgpFile closes its output on every call`() {
+        assumeTrue(File.separatorChar == '/')
+        val os = ManagementFactory.getOperatingSystemMXBean()
+        assumeTrue(os is UnixOperatingSystemMXBean)
+        val unix = os as UnixOperatingSystemMXBean
+        val dir = Files.createTempDirectory("pgp-encrypt-descriptors").toFile()
+        try {
+            val recipient = PgpMessageFixtures(dir).recipient.publicPath.singleKeyRef()
+            val source = File(dir, "notes.txt").apply { writeText("small file\n") }
+            val encrypted = File(dir, "notes.asc")
+
+            // GC can close leaked streams and make this pass, never fail. Run it alone for a reliable count.
+            val before = unix.openFileDescriptorCount
+            repeat(64) {
+                assertIs<Outcome.Success<String>>(pgpService.encryptPgpFile(source.path, encrypted.path, recipient))
+            }
+            val growth = unix.openFileDescriptorCount - before
+
+            assertTrue(growth < 32, "64 encryptions grew the open descriptor count by $growth")
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test

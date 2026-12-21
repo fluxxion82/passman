@@ -1209,6 +1209,40 @@ class PgpCryptViewModelTest {
     }
 
     @Test
+    fun `clear-sign verification checks the opened certificate by fingerprint and shows its signer`() = runTest {
+        val opened = keyPair(withSecretKey = false)
+        stubKeys(opened)
+        coEvery { verifyClearSignature.invoke(any()) } returns Outcome.Success(verified)
+        val vm = newVm(CryptAction.VERIFY)
+        vm.onInputTextChanged("signed text")
+
+        vm.onActionClick()
+
+        val chosen = PgpKeyRef(opened.publicKey.path, opened.publicKey.fingerprint)
+        coVerify { verifyClearSignature.invoke(VerifyClearSignature.VerifyClearSignPgpText("signed text", chosen)) }
+        assertEquals("Signature is valid.", vm.outputText.value)
+        assertEquals(verified, vm.signatureStatus.value)
+    }
+
+    @Test
+    fun `a failed clear-sign verification clears an earlier valid result and shows the reason`() = runTest {
+        stubKeys(keyPair(withSecretKey = false))
+        coEvery { verifyClearSignature.invoke(any()) } returns Outcome.Success(verified)
+        val vm = newVm(CryptAction.VERIFY)
+        vm.onActionClick()
+        assertEquals(verified, vm.signatureStatus.value)
+
+        val message = "This message was not signed by the selected key."
+        coEvery { verifyClearSignature.invoke(any()) } returns Outcome.Error(message, PgpFailure.SignerKeyNotFound(7L))
+        vm.onActionClick()
+
+        assertEquals(true, vm.isError.value)
+        assertEquals(message, vm.errorMessage.value)
+        assertEquals("", vm.outputText.value)
+        assertEquals(null, vm.signatureStatus.value)
+    }
+
+    @Test
     fun `unsigned output clears a previous signature status`() = runTest {
         coEvery { getPgpKey.invoke(any()) } returns keyPair(withSecretKey = true)
         coEvery { decryptPgp.invoke(any()) } returns Outcome.Success(PgpDecryption("result", PgpSignatureStatus.Unsigned))

@@ -241,3 +241,34 @@ internal fun secretPacketBodyMatches(original: ByteArray, range: IntRange, encod
     val after = PacketReader(encoded).next() as? PacketRead.Packet ?: return false
     return before.tag == after.tag && before.body.contentEquals(after.body)
 }
+
+/**
+ * Each key ring's whole bytes: from a primary key packet up to the next primary or the end. Fails
+ * on a packet before the first primary, and on anything the packet walker cannot step over.
+ */
+internal fun keyRingRanges(packets: ByteArray): List<IntRange> {
+    val starts = mutableListOf<Int>()
+    val reader = PacketReader(packets)
+    while (reader.position < packets.size) {
+        val start = reader.position
+        val packet = reader.next() as? PacketRead.Packet ?: throw EOFException()
+        if (packet.tag == TAG_SECRET_KEY || packet.tag == TAG_PUBLIC_KEY) {
+            starts += start
+        } else if (starts.isEmpty()) {
+            throw EOFException("packet before the first key")
+        }
+    }
+    return starts.mapIndexed { index, start -> start until (starts.getOrNull(index + 1) ?: packets.size) }
+}
+
+/** The same packets, tag and body, in the same order. Header encodings may differ. */
+internal fun samePackets(first: ByteArray, second: ByteArray): Boolean {
+    val a = packetList(first)
+    val b = packetList(second)
+    return a.size == b.size && a.zip(b).all { (x, y) -> x.tag == y.tag && x.body.contentEquals(y.body) }
+}
+
+private fun packetList(bytes: ByteArray): List<PacketRead.Packet> = buildList {
+    val reader = PacketReader(bytes)
+    while (reader.position < bytes.size) add(reader.next() as? PacketRead.Packet ?: throw EOFException())
+}

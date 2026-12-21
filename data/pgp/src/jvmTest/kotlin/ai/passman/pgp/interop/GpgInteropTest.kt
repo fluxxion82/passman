@@ -84,8 +84,9 @@ class GpgInteropTest {
         val clear = client.clearSign(announcement, fromAlice, "").success()
         bob.run("--verify", input = clear.encodeToByteArray()).assertSigner(sender)
         val signed = alice.run("--clear-sign", input = announcement.encodeToByteArray()).bytes.decodeToString()
-        client.verifyClearSignature(signed, sender.public.path).success()
-        assertIs<Outcome.Error>(client.verifyClearSignature(signed.replace(announcement, "Changed"), sender.public.path))
+        val chosen = PgpKeyRef(sender.public.path, sender.primary)
+        client.verifyClearSignature(signed, chosen).success()
+        assertIs<Outcome.Error>(client.verifyClearSignature(signed.replace(announcement, "Changed"), chosen))
     }
 
     private fun <T : Any> Outcome<T>.success(): T = assertIs<Outcome.Success<T>>(this).value

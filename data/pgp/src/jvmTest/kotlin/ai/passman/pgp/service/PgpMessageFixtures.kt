@@ -3,6 +3,7 @@ package ai.passman.pgp.service
 import ai.passman.pgp.singleKeyRef
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.model.PgpSignatureStatus
+import ai.passman.keys.model.ECDH
 import ai.passman.keys.model.EDDSA
 import ai.passman.keys.model.RSA
 import ai.passman.pgp.utils.PgpHelper
@@ -79,6 +80,7 @@ internal class PgpMessageFixtures(private val directory: File) {
         backSignature: Boolean = true,
         subkeyLifetimeSeconds: Long = 0,
         password: String = "$name-password",
+        extraEncryptionSubkey: Boolean = false,
     ): Ring {
         val generator = PgpKeys.createPgpKeyRingGenerator(
             userId = "$name <$name@example.com>",
@@ -100,6 +102,9 @@ internal class PgpMessageFixtures(private val directory: File) {
             } else {
                 generator.addSubKey(subkey, flags.generate(), null)
             }
+        }
+        if (extraEncryptionSubkey) {
+            generator.addSubKey(PgpKeys.createKeyPair(256, ECDH), keyFlags(KeyFlags.ENCRYPT_COMMS), null)
         }
         return saveRing(name, password, generator, subkey?.keyID)
     }
@@ -452,6 +457,46 @@ internal class PgpMessageFixtures(private val directory: File) {
                 } else {
                     packets(encrypted)
                 }
+            }
+        }
+        return result.toByteArray().decodeToString()
+    }
+
+    /**
+     * A cleartext-signed message, as GnuPG's --clear-sign lays it out. [signedText] is what the
+     * signatures cover (canonical form: trailing blanks dropped, CRLF line ends, no final newline).
+     * The text must not start a line with a dash: this builder does not dash-escape.
+     */
+    fun clearSigned(
+        text: String,
+        signers: List<Ring> = listOf(sender),
+        signedText: String = text,
+        created: Date? = null,
+        lifetimeSeconds: Long = 0,
+        hashAlgorithm: Int = HashAlgorithmTags.SHA512,
+    ): String {
+        require(text.lines().none { it.startsWith("-") })
+        val canonical = signedText.lines().joinToString("\r\n") { it.trimEnd(' ', '\t') }.encodeToByteArray()
+        val result = ByteArrayOutputStream()
+        ArmoredOutputStream(result).use { armor ->
+            armor.beginClearText(hashAlgorithm)
+            armor.write("$text\n".encodeToByteArray())
+            armor.endClearText()
+            val out = BCPGOutputStream(armor)
+            for (ring in signers) {
+                val key = ring.signingKey
+                val builder = JcaPGPContentSignerBuilder(key.publicKey.algorithm, hashAlgorithm)
+                    .setProvider(PgpHelper.BOUNCY_PROVIDER)
+                PGPSignatureGenerator(builder, key.publicKey).apply {
+                    init(PGPSignature.CANONICAL_TEXT_DOCUMENT, PgpKeys.getPrivateKey(key, ring.password))
+                    if (created != null || lifetimeSeconds > 0) {
+                        setHashedSubpackets(PGPSignatureSubpacketGenerator().apply {
+                            if (created != null) setSignatureCreationTime(false, created)
+                            if (lifetimeSeconds > 0) setSignatureExpirationTime(false, lifetimeSeconds)
+                        }.generate())
+                    }
+                    update(canonical)
+                }.generate().encode(out)
             }
         }
         return result.toByteArray().decodeToString()
