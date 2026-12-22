@@ -14,6 +14,8 @@ I was never completely happy with the password managers I tried. They either wou
 
 Passman is that. You create a local profile on each device, with no hosted Passman account, advertising, analytics, or developer-operated sync service. You choose when the devices exchange data and which artifacts they can receive. The files you need for a backup are in your own data directory.
 
+The longer story of how Passman came about is in [my write-up](https://sterlingalbury.com/#projects/passman).
+
 ## What it does
 
 - **Password vault.** Store usernames, passwords, websites, notes, TOTP seeds for generating codes, and custom fields. Passman encrypts the vault on disk and opens it when you log in with your password or enrolled biometrics.
