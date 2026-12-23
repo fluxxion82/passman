@@ -451,15 +451,13 @@ class LocalPasswordRepository(
                     // under RSA, which would drag a migrated vault back onto the wrapping this
                     // change exists to remove.
                     val peerBytes = pullOutcome.value
-                    if (peerBytes.isEmpty()) {
-                        return@passmanSessionScope Outcome.Success(Unit)
-                    }
                     val mergeResult = runCatching {
-                        val peerJson = peerBytes.decodeToString()
-                        if (peerJson.isNotEmpty()) {
-                            // VaultJson, not the strict default: an upgraded peer's extra field is
-                            // the one thing a strict decode rejects that a lenient one should not.
-                            val peerEntries = VaultJson.decodeFromString<List<PasswordEntry>>(peerJson)
+                        val peerEntries = decodeEntries(peerBytes)
+                        // A peer with no rows, in either form an empty vault takes, has nothing to
+                        // merge and must not reach the merge: it would still collapse local rows that
+                        // share a derived identity, and would rewrite a signup vault's zero bytes as
+                        // `[]`, which a 1.0.6 peer merges where it skips zero bytes.
+                        if (peerEntries.isNotEmpty()) {
                             // The merge is a function of whatever the vault currently holds, so it
                             // replays cleanly onto a vault that changed mid-pull. A pull that could
                             // not publish is reported as an error rather than as a quiet success:
@@ -469,6 +467,12 @@ class LocalPasswordRepository(
                                 mergePasswordEntries(existing = existing, incoming = peerEntries)
                             }
                             check(published) { "the local vault could not be merged with the sync pull" }
+                        } else if (peerBytes.isNotEmpty()) {
+                            // The peer answered with a vault, so a local one that does not open is
+                            // still a failed pull. The vault file is read here, never written.
+                            val readable = openVault(scope, user.userName, "pullPasswordDatabase")
+                                ?.let { parseEntries(it, "pullPasswordDatabase") } != null
+                            check(readable) { "the local vault could not be read for the sync pull" }
                         }
                     }.onFailure {
                         if (it is CancellationException) throw it
@@ -500,9 +504,9 @@ class LocalPasswordRepository(
      * and so survive a rename, and two pre-existing entries that shared a name but not a username now
      * both survive instead of one silently replacing the other.
      *
-     * [incoming] is stabilised here rather than at the call sites because it can arrive from a peer
-     * that has not upgraded, in which case its rows have no uuid at all; deriving it on this side
-     * reaches the same values the peer would have, which is the property the whole scheme rests on.
+     * A peer that has not upgraded sends rows with no uuid at all. [decodeEntries] derives one on this
+     * side, reaching the same values the peer would have, which is the property the whole scheme rests
+     * on; stabilising again here changes nothing and only keeps this method safe on its own.
      * The conflict rule itself is untouched: newer [PasswordEntry.dateCreated] wins.
      *
      * ## Everything that has to apply "whichever copy wins" lives in [mergeEntry]
@@ -586,9 +590,27 @@ class LocalPasswordRepository(
     /**
      * The entries in [vault], or null when the plaintext is not a vault.
      *
-     * An empty plaintext is a genuinely empty vault. A NON-empty plaintext that fails to parse means
-     * the data is corrupt or tampered — report it as unreadable so callers abort instead of silently
-     * treating it as empty and overwriting the real vault with the result.
+     * A plaintext that fails to parse means the data is corrupt or tampered — report it as unreadable
+     * so callers abort instead of silently treating it as empty and overwriting the real vault with
+     * the result.
+     */
+    private fun parseEntries(vault: OpenVault, caller: String): List<PasswordEntry>? =
+        runCatching { decodeEntries(vault.plaintext) }
+            .getOrElse {
+                KLogger.e(it) { "$caller: password DB failed to parse - preserving ciphertext" }
+                null
+            }
+
+    /**
+     * The entries in an authenticated vault [plaintext], this device's own or a peer's.
+     *
+     * An empty vault has two forms: the zero bytes signup seals, and `[]`. Anything else that is not
+     * an entry list throws. A pull also yields zero bytes when the peer had no vault to send. A local
+     * vault file that is empty or does not open never gets here: [openVault] reports it as unreadable,
+     * which is not the same as empty.
+     *
+     * VaultJson, not the strict default: an upgraded peer's extra field is the one thing a strict
+     * decode rejects that a lenient one should not.
      *
      * This is also the single point at which a vault written before uuids existed acquires them. It
      * is a *derivation*, not a conversion: it is deterministic, it costs one SHA-256 per row, and it
@@ -602,14 +624,9 @@ class LocalPasswordRepository(
      * every deleted row silently gone — and a peer that still held one would hand it back on the
      * following sync. Hiding is the two read methods' job, on the way out.
      */
-    private fun parseEntries(vault: OpenVault, caller: String): List<PasswordEntry>? {
-        val jsonString = vault.plaintext.decodeToString()
-        if (jsonString.isEmpty()) return emptyList()
-        return runCatching { entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(jsonString)) }
-            .getOrElse {
-                KLogger.e(it) { "$caller: password DB failed to parse - preserving ciphertext" }
-                null
-            }
+    private fun decodeEntries(plaintext: ByteArray): List<PasswordEntry> {
+        if (plaintext.isEmpty()) return emptyList()
+        return entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(plaintext.decodeToString()))
     }
 
     /**

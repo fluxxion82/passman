@@ -416,19 +416,20 @@ class EntryIdentityTest {
         )
         legacyVault(duplicated)
 
-        val outcome = repository(transferService = FakeTransfer("[]".encodeToByteArray()))
+        val peer = listOf(entry("zoom", username = "carol"))
+        val outcome = repository(transferService = FakeTransfer(Json.encodeToString(peer).encodeToByteArray()))
             .pullPasswordDatabase(peerDevice("peer-host"))
-        assertIs<Outcome.Success<Unit>>(outcome)
+        assertIs<Outcome.Success<Unit>>(outcome, "the unrelated peer entry must merge successfully")
 
         assertEquals(
-            listOf("alice", "bob"),
+            listOf("alice", "bob", "carol"),
             repository().getPasswordEntries().map { it.username },
-            "two logins for one site are two entries, and a merge must not eat one of them",
+            "both local logins must survive alongside the peer entry",
         )
         assertEquals(
-            listOf("bob"),
-            legacyNameKeyedMerge(duplicated, emptyList()).map { it.username },
-            "reference precondition: this is exactly what the old merge destroyed",
+            listOf("bob", "carol"),
+            legacyNameKeyedMerge(duplicated, peer).map { it.username },
+            "the old name-keyed merge loses alice even when the peer entry is unrelated",
         )
     }
 
