@@ -81,17 +81,16 @@ actual fun getRequestFileHandler(onFilePicked: (requestId: String, path: String)
     val scope = rememberCoroutineScope()
     val latest = rememberUpdatedState(onFilePicked)
     val pendingId = rememberSaveable { mutableStateOf<String?>(null) }
+    val pending = remember { PendingPick(pendingId) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         // Another picker can open while this document is still staging.
-        val requestId = pendingId.value
-        pendingId.value = null
+        val requestId = pending.take()
         if (requestId == null || uri == null) return@rememberLauncherForActivityResult
         scope.stagePick(context, uri) { path -> latest.value.invoke(requestId, path) }
     }
     return remember {
-        RequestFileHandler { requestId ->
-            pendingId.value = requestId
-            launcher.launch("*/*")
+        RequestFileHandler { newRequestId ->
+            pending.open(newRequestId) { launcher.launch("*/*") }
         }
     }
 }

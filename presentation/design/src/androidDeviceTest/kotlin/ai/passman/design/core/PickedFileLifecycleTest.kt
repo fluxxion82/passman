@@ -75,9 +75,9 @@ class PickedFileLifecycleTest {
             scenario.onActivity { activity ->
                 val handler = checkNotNull(activity.requestFileHandler)
                 PickerHostActivity.pickedUri = named("slow.png", StubDocumentProvider.SLOW)
-                handler.openFilePicker("first")
+                handler.openFilePicker { "first" }
                 PickerHostActivity.pickedUri = named("fast.png")
-                handler.openFilePicker("second")
+                handler.openFilePicker { "second" }
             }
 
             assertEquals(
@@ -92,13 +92,47 @@ class PickedFileLifecycleTest {
         ActivityScenario.launch(PickerHostActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 activity.deferResult = true
-                checkNotNull(activity.requestFileHandler).openFilePicker("before rotation")
+                checkNotNull(activity.requestFileHandler).openFilePicker { "before rotation" }
             }
 
             scenario.recreate()
             scenario.onActivity { it.deliverDeferredResult(named("qr.png")) }
 
             assertEquals("before rotation" to "qr.png", nextRequest())
+        }
+    }
+
+    @Test
+    fun aSecondTapWhileThePickerIsOpenKeepsTheFirstRequest() {
+        checkDeferredPick(recreate = false)
+    }
+
+    @Test
+    fun aSecondTapAfterRecreationWhileThePickerIsOpenKeepsTheFirstRequest() {
+        checkDeferredPick(recreate = true)
+    }
+
+    private fun checkDeferredPick(recreate: Boolean) {
+        var allocated = 0
+        fun nextId(): String = if (++allocated == 1) "first" else "second"
+
+        ActivityScenario.launch(PickerHostActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.deferResult = true
+                checkNotNull(activity.requestFileHandler).openFilePicker(::nextId)
+            }
+
+            if (recreate) scenario.recreate()
+
+            scenario.onActivity { activity ->
+                activity.deferResult = true
+                checkNotNull(activity.requestFileHandler).openFilePicker(::nextId)
+                activity.deliverDeferredResult(named("first.png"))
+            }
+
+            assertEquals("first" to "first.png", nextRequest(), "the first image got the second request's id")
+            assertEquals(1, allocated)
+            assertEquals(1, PickerHostActivity.launchCount)
         }
     }
 

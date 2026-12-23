@@ -34,6 +34,7 @@ class PickerHostActivity : ComponentActivity() {
                 input: I,
                 options: ActivityOptionsCompat?,
             ) {
+                launchCount++
                 if (deferResult) {
                     deferredRequestCode = requestCode
                     return
@@ -78,6 +79,10 @@ class PickerHostActivity : ComponentActivity() {
         val stagedRequests = LinkedBlockingQueue<Pair<String, String>>()
 
         @Volatile
+        var launchCount = 0
+            private set
+
+        @Volatile
         var pickedUri: Uri? = null
 
         /** Static because the point of the rotation test is that it outlives one activity. */
@@ -86,6 +91,7 @@ class PickerHostActivity : ComponentActivity() {
 
         fun reset() {
             deferredRequestCode = null
+            launchCount = 0
             stagedRequests.clear()
             pickedUri = null
             stagedPath = null

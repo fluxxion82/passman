@@ -104,7 +104,7 @@ fun PassDetailsScreen(
         activity = activity,
         isSaving = isSaving,
         onTotpSeedChanged = presenter::onTotpSeedChanged,
-        onScanQrFromImage = { qrImagePicker.openFilePicker(presenter.onQrImageRequested()) },
+        onScanQrFromImage = { qrImagePicker.openFilePicker(presenter::onQrImageRequested) },
         onScanQrWithCamera = if (cameraQrScanningSupported) {
             { showScanner = true }
         } else {

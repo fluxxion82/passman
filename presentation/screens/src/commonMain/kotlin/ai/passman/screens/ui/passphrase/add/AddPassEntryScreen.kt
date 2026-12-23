@@ -84,7 +84,7 @@ fun AddPassEntryScreen(
         onFieldFourChanged = presenter::onWebsiteChanged,
         onFieldFiveChanged = presenter::onNotesChanged,
         onTotpSeedChanged = presenter::onTotpSeedChanged,
-        onScanQrFromImage = { qrImagePicker.openFilePicker(presenter.onQrImageRequested()) },
+        onScanQrFromImage = { qrImagePicker.openFilePicker(presenter::onQrImageRequested) },
         onScanQrWithCamera = if (cameraQrScanningSupported) {
             { showScanner = true }
         } else {

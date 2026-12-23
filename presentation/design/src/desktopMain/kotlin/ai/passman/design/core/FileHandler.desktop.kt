@@ -44,7 +44,8 @@ actual fun getFileHandler(onFilePathSelected: (String) -> Unit): FileHandler {
 actual fun getRequestFileHandler(onFilePicked: (requestId: String, path: String) -> Unit): RequestFileHandler {
     val latest = rememberUpdatedState(onFilePicked)
     return remember {
-        RequestFileHandler { requestId ->
+        RequestFileHandler { newRequestId ->
+            val requestId = newRequestId()
             DesktopFileHandler { path -> latest.value.invoke(requestId, path) }.openFilePicker()
         }
     }

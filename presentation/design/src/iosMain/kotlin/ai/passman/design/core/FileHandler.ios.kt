@@ -12,4 +12,4 @@ actual fun getFileHandler(onFilePathSelected: (String) -> Unit): FileHandler =
 
 @Composable
 actual fun getRequestFileHandler(onFilePicked: (requestId: String, path: String) -> Unit): RequestFileHandler =
-    RequestFileHandler { }
+    RequestFileHandler { _ -> }
