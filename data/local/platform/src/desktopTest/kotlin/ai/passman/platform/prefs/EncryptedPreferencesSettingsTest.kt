@@ -1,9 +1,7 @@
 package ai.passman.platform.prefs
 
 import com.russhwolf.settings.PreferencesSettings
-import java.util.prefs.Preferences
 import javax.crypto.KeyGenerator
-import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -25,7 +23,7 @@ import kotlin.test.assertTrue
  */
 class EncryptedPreferencesSettingsTest {
 
-    private val node: Preferences = Preferences.userRoot().node("ai.passman.test.settings")
+    private val node = InMemoryPreferences()
     private val masterKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
     private val prefs = EncryptedPreferences(secretKey = masterKey, delegate = node)
     private val settings = encryptedSettings(masterKey, node)
@@ -34,11 +32,6 @@ class EncryptedPreferencesSettingsTest {
     /** The real key, at the real length. */
     private val digestedKey = "state.passman.biometric-unlock.fluxxion@gmail.com"
     private val shortKey = "wrapped_fluxxion"
-
-    @AfterTest
-    fun tearDown() {
-        runCatching { node.removeNode() }
-    }
 
     @Test
     fun `a digested key reads back what was written`() {

@@ -1,15 +1,19 @@
 package ai.passman.platform.prefs.impl
 
-import ai.passman.platform.prefs.DesktopEncryptionSettingsFactory
-import com.microsoft.credentialstorage.StorageProvider
-import ai.passman.repo.DesktopProfile
-import ai.passman.platform.prefs.EncryptionSettingsFactory
 import ai.passman.domain.base.CoroutinesContextFacade
 import ai.passman.domain.settings.model.ThemeMode
+import ai.passman.platform.prefs.DesktopEncryptionSettingsFactory
+import ai.passman.platform.prefs.EncryptionSettingsFactory
+import ai.passman.platform.prefs.InMemoryPreferences
+import ai.passman.repo.DesktopProfile
+import com.microsoft.credentialstorage.SecretStore
+import com.microsoft.credentialstorage.model.StoredCredential
 import com.russhwolf.settings.MapSettings
+import java.nio.file.Files
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 
@@ -40,22 +44,52 @@ class LocalThemePreferencesTest {
 
     @Test
     fun `theme preference is readable without a user session`() = runBlocking {
-        // This one goes through the real platform credential store and the real java.util.prefs
-        // node, so it needs a machine that has a secure store. CI runners and headless Linux have
-        // none — the factory now refuses with a clear message there rather than throwing NPE — so
-        // skip instead of reporting a failure that says nothing about the code under test.
-        org.junit.Assume.assumeTrue(
-            "requires a platform secure credential store",
-            StorageProvider.getCredentialStorage(true, StorageProvider.SecureOption.REQUIRED) != null,
-        )
-        val factory = DesktopEncryptionSettingsFactory(DesktopProfile.Debug)
-        factory.createEncrypted("theme_prefs").remove("theme_mode")
-        val preferences = LocalThemePreferences(
-            encryptedFactory = factory,
-            coroutinesContextFacade = UnconfinedFacade,
-        )
+        // Reopen the encrypted theme before login with only the test profile and its in-memory key.
+        val root = InMemoryPreferences()
+        val credentials = FakeCredentialStore()
+        val directory = Files.createTempDirectory("passman-theme-").toFile()
+        try {
+            fun openPreferences() = LocalThemePreferences(
+                encryptedFactory = DesktopEncryptionSettingsFactory(
+                    profile = DesktopProfile.Debug,
+                    credentialStorage = { credentials },
+                    rootNode = { root },
+                    profileDirectory = { directory },
+                ),
+                coroutinesContextFacade = UnconfinedFacade,
+            )
 
-        assertEquals(ThemeMode.System, preferences.getMode())
+            val preferences = openPreferences()
+            assertEquals(ThemeMode.System, preferences.getMode())
+            preferences.setMode(ThemeMode.Dark)
+
+            assertEquals(ThemeMode.Dark, openPreferences().getMode())
+            assertEquals(setOf(DesktopProfile.Debug.masterKeyName), credentials.names)
+            assertTrue(root.nodeExists("theme_prefs"))
+            assertTrue(root.node("theme_prefs").keys().isNotEmpty())
+            assertTrue(directory.resolve("prefs.lock").isFile)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    private class FakeCredentialStore : SecretStore<StoredCredential> {
+        private val entries = mutableMapOf<String, StoredCredential>()
+        val names: Set<String> get() = entries.keys
+
+        // A caller can clear a credential's password after handing it to the store or reading it.
+        private fun StoredCredential.copy() = StoredCredential(username, password.copyOf())
+
+        override fun get(key: String): StoredCredential? = entries[key]?.copy()
+
+        override fun add(key: String, credential: StoredCredential): Boolean {
+            entries[key] = credential.copy()
+            return true
+        }
+
+        override fun delete(key: String): Boolean = entries.remove(key) != null
+
+        override fun isSecure(): Boolean = true
     }
 
     private fun preferences(settings: MapSettings = MapSettings()) = LocalThemePreferences(

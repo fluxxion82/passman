@@ -54,6 +54,10 @@ class DesktopEncryptionSettingsFactory(
     private val credentialStorage: () -> SecretStore<StoredCredential>? = {
         StorageProvider.getCredentialStorage(true, StorageProvider.SecureOption.REQUIRED)
     },
+    /** The profile's legacy node and parent of the per-store nodes. */
+    private val rootNode: () -> Preferences = { Preferences.userRoot().node(profile.encryptedNodeName) },
+    /** The profile directory that contains the migration lock. */
+    private val profileDirectory: () -> File = { File(DesktopPlatform(profile).getLocalPath()) },
 ) : EncryptionSettingsFactory {
     override fun createEncrypted(name: String): Settings {
         val masterKey = loadOrCreateMasterKey()
@@ -62,12 +66,12 @@ class DesktopEncryptionSettingsFactory(
         // so `clear()` on any store (e.g. the vault's clearKeys() at logout) wiped the login
         // credentials and trusted-device list too, locking the user out of their own vault.
         val safeName = name.replace(Regex("[^A-Za-z0-9_.-]"), "_")
-        val legacy = Preferences.userRoot().node(profile.encryptedNodeName)
+        val legacy = rootNode()
         migrateLegacyFlatNode(legacy, migrationLockDirectory())
         return encryptedSettings(masterKey, legacy.node(safeName))
     }
 
-    private fun migrationLockDirectory() = File(DesktopPlatform(profile).getLocalPath(), "prefs")
+    private fun migrationLockDirectory() = File(profileDirectory(), "prefs")
 
     @OptIn(ExperimentalEncodingApi::class)
     private fun loadOrCreateMasterKey(): Key {

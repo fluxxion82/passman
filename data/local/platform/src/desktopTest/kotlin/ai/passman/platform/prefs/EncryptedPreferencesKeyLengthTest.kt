@@ -2,7 +2,6 @@ package ai.passman.platform.prefs
 
 import java.util.prefs.Preferences
 import javax.crypto.KeyGenerator
-import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -19,21 +18,16 @@ import kotlin.test.assertTrue
  * came to fail for every username of two characters or more, reported to the user as "biometric
  * unlock isn't available on this device".
  *
- * The delegate is a real `Preferences` node rather than a fake, because the cap being tested is the
- * delegate's and a fake would simply not have it.
+ * The real encrypted store writes to an in-memory node. The JDK's `AbstractPreferences.put`
+ * enforces the same key length limit here as it does in production.
  */
 class EncryptedPreferencesKeyLengthTest {
 
-    private val node: Preferences = Preferences.userRoot().node("ai.passman.test.keylength")
+    private val node = InMemoryPreferences()
     private val prefs = EncryptedPreferences(
         secretKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey(),
         delegate = node,
     )
-
-    @AfterTest
-    fun tearDown() {
-        runCatching { node.removeNode() }
-    }
 
     /** The exact key that broke, at the length that broke it. */
     @Test

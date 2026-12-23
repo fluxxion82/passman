@@ -1,8 +1,7 @@
 package ai.passman.platform.prefs
 
-import java.io.File
+import java.nio.file.Files
 import java.security.Key
-import java.util.prefs.Preferences
 import javax.crypto.spec.SecretKeySpec
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -14,16 +13,14 @@ import kotlin.test.assertTrue
 class DesktopEncryptionSettingsMigrationTest {
 
     private val key: Key = SecretKeySpec(ByteArray(32) { it.toByte() }, "AES")
-    private val legacy: Preferences = Preferences.userRoot().node("ai.passman.test.migration")
-    private val lockDirectory = File(
-        System.getProperty("java.io.tmpdir"),
-        "passman-prefs-migration-${System.nanoTime()}",
-    )
+    private val legacy = InMemoryPreferences()
+    // The lock file lives beside the directory it protects.
+    private val profileDirectory = Files.createTempDirectory("passman-prefs-migration-").toFile()
+    private val lockDirectory = profileDirectory.resolve("prefs")
 
     @AfterTest
     fun tearDown() {
-        runCatching { legacy.removeNode() }
-        runCatching { File(lockDirectory.parentFile, "${lockDirectory.name}.lock").delete() }
+        profileDirectory.deleteRecursively()
     }
 
     private fun migrate() = migrateLegacyFlatNode(legacy, lockDirectory)

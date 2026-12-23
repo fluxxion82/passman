@@ -2,13 +2,12 @@ package ai.passman.platform.service.mac
 
 import ai.passman.platform.prefs.encryptedSettings
 import ai.passman.platform.prefs.EncryptionSettingsFactory
+import ai.passman.platform.prefs.InMemoryPreferences
 import ai.passman.platform.service.BioAuthFailure
 import ai.passman.platform.service.BioAuthService
 import com.russhwolf.settings.Settings
-import java.util.prefs.Preferences
 import javax.crypto.KeyGenerator
 import kotlinx.coroutines.runBlocking
-import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -16,7 +15,8 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 
 /**
- * The service against the real state store, rather than an in-memory stand-in for it.
+ * The service uses the real encrypted state store over an in-memory preferences node.
+ * The JDK's `AbstractPreferences` enforces the same key length limit as in production.
  *
  * `MacosBioAuthServiceTest` uses a map-backed store, which is right for testing the service's
  * lifecycle decisions and blind to the thing that actually broke: the alias arrives here as
@@ -25,12 +25,10 @@ import kotlin.test.assertNotNull
  * read back, so the next unlock found no recorded state, concluded the enrolment could no longer
  * report itself invalidated, and retired it — the user saw "biometric unlock was turned off because
  * this device's biometrics changed" immediately after turning it on, forever.
- *
- * A fake store cannot show that, so this one is real. Only the Enclave is faked.
  */
 class MacosBioAuthServiceStateStoreTest {
 
-    private val node: Preferences = Preferences.userRoot().node("ai.passman.test.biometrystate")
+    private val node = InMemoryPreferences()
     /** One key for the life of the test, the way one machine has one master key. */
     private val masterKey = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
     private val factory = object : EncryptionSettingsFactory {
@@ -44,11 +42,6 @@ class MacosBioAuthServiceStateStoreTest {
     private val alias = "passman.biometric-unlock.fluxxion@gmail.com"
     private val secret = "correct horse battery staple".encodeToByteArray()
 
-    @AfterTest
-    fun tearDown() {
-        runCatching { node.removeNode() }
-    }
-
     @Test
     fun `an enrolment survives to the next unlock`() = runBlocking {
         val enrolled = assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
@@ -59,7 +52,7 @@ class MacosBioAuthServiceStateStoreTest {
         assertContentEquals(secret, unlocked.secret)
     }
 
-    /** The snapshot has to be on disk, not merely accepted by a write that went nowhere. */
+    /** A fresh state store must be able to read the snapshot from the same in-memory node. */
     @Test
     fun `enrolment records a biometric snapshot the store can read back`() = runBlocking {
         assertIs<BioAuthService.EnrollOutcome.Enrolled>(service.enroll(alias, secret.copyOf()))
