@@ -458,6 +458,7 @@ class PassManIdleLockCredentialTest {
                 keystoreName = params[1],
                 getKeystore = getKeystore,
                 getKeystoreAliases = mockk { coEvery { this@mockk.invoke(any()) } returns Outcome.Success(emptyList()) },
+                endLostSession = mockk(),
                 deleteKeystore = mockk(),
                 deleteKeystoreKey = mockk(),
                 shareFile = mockk(),

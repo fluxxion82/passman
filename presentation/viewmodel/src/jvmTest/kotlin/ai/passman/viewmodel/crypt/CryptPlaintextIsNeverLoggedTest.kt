@@ -174,6 +174,8 @@ class CryptPlaintextIsNeverLoggedTest {
         initialAction = action,
         initialFileTarget = false,
         getKeystoreKey = getKeystoreKey,
+        getKeystore = mockk(),
+        endLostSession = mockk(),
         encrypt = encrypt,
         decrypt = decrypt,
         sign = sign,

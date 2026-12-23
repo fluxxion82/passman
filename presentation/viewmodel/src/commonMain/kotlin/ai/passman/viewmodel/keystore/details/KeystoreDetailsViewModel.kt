@@ -1,17 +1,20 @@
 package ai.passman.viewmodel.keystore.details
 
 import ai.passman.logging.KLogger
+import ai.passman.domain.base.catchingCancellable
 import ai.passman.domain.base.model.isSuccessful
 import ai.passman.domain.keystore.DeleteKeystore
 import ai.passman.domain.keystore.DeleteKeystoreKey
 import ai.passman.domain.keystore.GetKeystore
 import ai.passman.domain.keystore.GetKeystoreAliases
+import ai.passman.domain.keystore.exception.KeystoreFailure
 import ai.passman.domain.keystore.model.KeyStoreInfo
 import ai.passman.domain.keystore.model.KeystoreKey
 import ai.passman.domain.keystore.model.KeystoreLookup
 import ai.passman.domain.settings.ShareFile
 import ai.passman.domain.settings.model.ShareFileKind
 import ai.passman.domain.settings.model.ShareFileRequest
+import ai.passman.domain.user.lock.EndLostSession
 import ai.passman.viewmodel.base.BaseViewModel
 import ai.passman.viewvo.navigation.*
 import androidx.lifecycle.viewModelScope
@@ -24,6 +27,7 @@ open class KeystoreDetailsViewModel(
     val keystoreName: String,
     private val getKeystore: GetKeystore,
     private val getKeystoreAliases: GetKeystoreAliases,
+    private val endLostSession: EndLostSession,
     private val deleteKeystore: DeleteKeystore,
     private val deleteKeystoreKey: DeleteKeystoreKey,
     private val shareFile: ShareFile,
@@ -130,21 +134,7 @@ open class KeystoreDetailsViewModel(
                     return@collect
                 }
 
-                val aliasesOutcome = getKeystoreAliases(
-                    GetKeystoreAliases.AliasListRequest(
-                        path = keystorePath,
-                        name = keyStoreName.value,
-                        password = keyStorePassword.value,
-                    )
-                )
-
-                if (aliasesOutcome.isSuccessful()) {
-                    if (aliasesOutcome.value.isNotEmpty()) {
-                        keyAliasList.emit(aliasesOutcome.value)
-                    }
-                } else {
-                    isError.emit(true)
-                }
+                loadAliases(afterDeletion = false)
             }
         }
     }
@@ -162,20 +152,25 @@ open class KeystoreDetailsViewModel(
             )
 
             if (success) {
-                val aliasesOutcome = getKeystoreAliases(
-                    GetKeystoreAliases.AliasListRequest(
-                        path = keystorePath,
-                        name = keyStoreName.value,
-                        password = keyStorePassword.value
-                    )
-                )
-
-                if (aliasesOutcome.isSuccessful()) {
-                    keyAliasList.emit(aliasesOutcome.value)
-                }
+                loadAliases(afterDeletion = true)
             } else {
                 navigation.send(UpdateKeystoreError)
             }
+        }
+    }
+
+    private suspend fun loadAliases(afterDeletion: Boolean) {
+        val result = getKeystoreAliases(
+            GetKeystoreAliases.AliasListRequest(keystorePath, keyStoreName.value, keyStorePassword.value),
+        )
+        if (result.isSuccessful()) {
+            if (afterDeletion || result.value.isNotEmpty()) keyAliasList.emit(result.value)
+        } else if (result.cause == KeystoreFailure.NoSession) {
+            keyStorePassword.value = ""
+            catchingCancellable { endLostSession(Unit) }
+                .onFailure { KLogger.e(it) { "Failed to end the lost session" } }
+        } else if (!afterDeletion) {
+            isError.emit(true)
         }
     }
 

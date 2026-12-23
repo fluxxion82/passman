@@ -393,6 +393,11 @@ class LocalKeystoreRepository(
         return scope.getOrNull<VaultSession>(named(VAULT_SESSION_HANDLE))?.current != null
     }
 
+    private suspend fun missingSessionError(): Outcome.Error? {
+        if (isSessionLive(userPreferences.getSessionId())) return null
+        return Outcome.Error("Sign in again to use this keystore.", KeystoreFailure.NoSession)
+    }
+
     override suspend fun loadKeystore(path: String, name: String): KeystoreLookup {
         val clearsBefore = synchronized(sessionLock) { clears }
         val sessionId = userPreferences.getSessionId().takeIf(::isSessionLive)
@@ -403,9 +408,10 @@ class LocalKeystoreRepository(
             synchronized(sessionLock) {
                 if (sessionId != null && clears == clearsBefore && isSessionLive(sessionId)) {
                     unlockSessionId = sessionId
+                    return@withContext KeystoreLookup.Found(found)
                 }
             }
-            KeystoreLookup.Found(found)
+            KeystoreLookup.Found(found, unlockFailure = missingSessionError()?.cause)
         }
     }
 
@@ -451,11 +457,9 @@ class LocalKeystoreRepository(
     override suspend fun getAliases(path: String, keystoreName: String, password: String): Outcome<List<KeystoreKey>> {
         val (sessionId, ticket) = synchronized(sessionLock) {
             val id = unlockSessionId
-            if (id == null || !isSessionLive(id)) {
-                return Outcome.Error("no longer in keystore session", KeystoreFailure.GetAliasesFailure)
-            }
-            id to ++lastIssued
-        }
+            if (id == null || !isSessionLive(id)) null else id to ++lastIssued
+        } ?: return missingSessionError()
+            ?: Outcome.Error("no longer in keystore session", KeystoreFailure.GetAliasesFailure)
         return withContext(coroutinesContextFacade.io) {
             val file = File(path, keystoreName)
             val before = stamp(file).getOrNull()
@@ -484,6 +488,9 @@ class LocalKeystoreRepository(
                         else -> replaceSession(KeystoreSession(path, keystoreName, before, keyStore, entries))
                     }
                 }
+            }
+            if (!isSessionLive(sessionId)) {
+                missingSessionError()?.let { return@withContext it }
             }
             if (keyStore == null) {
                 return@withContext Outcome.Error("Could not read the keystore aliases.", KeystoreFailure.GetAliasesFailure)
@@ -614,10 +621,11 @@ class LocalKeystoreRepository(
         name: String,
         operation: suspend (KeystoreSession) -> Outcome<T>,
     ): Outcome<T> {
-        val session = closeIfFileChanged(File(path, name)) ?: return Outcome.Error(
-            "Could not read this key. Go back to the keystore list and open this keystore again.",
-            KeystoreFailure.NotFound,
-        )
+        val session = closeIfFileChanged(File(path, name))
+            ?: return missingSessionError() ?: Outcome.Error(
+                "Could not read this key. Go back to the keystore list and open this keystore again.",
+                KeystoreFailure.NotFound,
+            )
         return operation(session)
     }
 

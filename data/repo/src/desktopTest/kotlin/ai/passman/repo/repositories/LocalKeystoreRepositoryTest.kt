@@ -591,7 +591,7 @@ class LocalKeystoreRepositoryTest {
 
         repository.loadKeystore(keystoreDir.absolutePath, keystoreName)
 
-        assertUnlockRefused()
+        assertUnlockRefused(noSession = true)
     }
 
     @Test
@@ -628,10 +628,11 @@ class LocalKeystoreRepositoryTest {
         afterStoreRead { sessionScope.close() }
         assertIs<KeystoreLookup.Found>(repository.loadKeystore(keystoreDir.absolutePath, keystoreName))
 
-        repository.getAliases(keystoreDir.absolutePath, keystoreName, keystorePassword)
+        val result = repository.getAliases(keystoreDir.absolutePath, keystoreName, keystorePassword)
 
         assertNull(session.current)
-        assertStoreUnloaded()
+        assertEquals(noSessionError, result)
+        assertStoreUnloaded(noSession = true)
     }
 
     @Test
@@ -642,15 +643,57 @@ class LocalKeystoreRepositoryTest {
 
         repository.loadKeystore(keystoreDir.absolutePath, keystoreName)
 
-        assertUnlockRefused()
+        assertUnlockRefused(noSession = true)
     }
 
-    private suspend fun assertUnlockRefused() {
-        assertEquals(
-            Outcome.Error("no longer in keystore session", KeystoreFailure.GetAliasesFailure),
-            repository.getAliases(keystoreDir.absolutePath, keystoreName, keystorePassword),
-        )
-        assertStoreUnloaded()
+    private val noSessionError = Outcome.Error("Sign in again to use this keystore.", KeystoreFailure.NoSession)
+
+    private suspend fun assertUnlockRefused(noSession: Boolean = false) {
+        val expected = if (noSession) {
+            noSessionError
+        } else {
+            Outcome.Error("no longer in keystore session", KeystoreFailure.GetAliasesFailure)
+        }
+        assertEquals(expected, repository.getAliases(keystoreDir.absolutePath, keystoreName, keystorePassword))
+        assertStoreUnloaded(noSession = noSession)
+    }
+
+    @Test
+    fun restoredProcessReportsNoSessionUntilLogin() = runBlocking {
+        assertMissingSession(unboundScope = false)
+    }
+
+    @Test
+    fun unboundVaultReportsNoSessionUntilLogin() = runBlocking {
+        assertMissingSession(unboundScope = true)
+    }
+
+    private suspend fun assertMissingSession(unboundScope: Boolean) {
+        // Build valid inputs while signed in. The restored process starts with a fresh repository.
+        val operations = mutableListOf<RsaOperation>()
+        forEachRsaOperation { operations.add(it) }
+        sessionScope.close()
+        preferences.clear()
+        repository = repositoryWith(JvmKeyStoreClient())
+        if (unboundScope) {
+            sessionScope = openSessionScope()
+            assertNull(sessionScope.get<VaultSession>(named(VAULT_SESSION_HANDLE)).current)
+        }
+
+        val path = keystoreDir.absolutePath
+        val lookup = assertIs<KeystoreLookup.Found>(repository.loadKeystore(path, keystoreName))
+        assertEquals(KeystoreFailure.NoSession, lookup.unlockFailure)
+        assertEquals(noSessionError, repository.getAliases(path, keystoreName, keystorePassword))
+        assertNull(repository.getKeystoreKey(path, keystoreName, rsaAlias))
+        val before = outputNames().toSet()
+        for (operation in operations) {
+            assertEquals(noSessionError, operation.run(keystoreName), operation.name)
+            assertEquals(before, outputNames().toSet(), operation.name)
+        }
+
+        startSession()
+        loadAliases()
+        assertRsaTextRoundTrip()
     }
 
     @Test
@@ -2308,11 +2351,12 @@ class LocalKeystoreRepositoryTest {
     private suspend fun loadedKey(alias: String) =
         assertNotNull(repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, alias))
 
-    private suspend fun assertStoreUnloaded(message: String? = null) {
+    private suspend fun assertStoreUnloaded(message: String? = null, noSession: Boolean = false) {
         // Inspect the caches first because both operations and lookups can close a changed store.
         keyCaches.forEach { assertNull(it.keyStore, message) }
         val result = repository.signText(keystoreDir.absolutePath, keystoreName, rsaAlias, "plain text", rsaPassword)
-        assertEquals(KeystoreFailure.NotFound, assertIs<Outcome.Error>(result, message).cause, message)
+        val expected = if (noSession) KeystoreFailure.NoSession else KeystoreFailure.NotFound
+        assertEquals(expected, assertIs<Outcome.Error>(result, message).cause, message)
         assertNull(repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, rsaAlias), message)
     }
 

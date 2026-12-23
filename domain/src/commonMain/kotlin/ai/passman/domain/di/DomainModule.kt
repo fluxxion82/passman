@@ -134,6 +134,7 @@ import ai.passman.domain.user.SignUpUser
 import ai.passman.domain.user.UpdateExistingUser
 import ai.passman.domain.user.ValidateSignUpCredentials
 import ai.passman.domain.user.UserInfoInitializer
+import ai.passman.domain.user.lock.EndLostSession
 import ai.passman.domain.user.lock.IdleSessionLock
 import ai.passman.domain.user.lock.InMemorySessionLockPersistence
 import ai.passman.domain.user.lock.ObserveSessionLock
@@ -367,6 +368,14 @@ val domainModule = module {
     single<SessionLockPersistence> { InMemorySessionLockPersistence() }
     single { RecordUserActivity(activityClock = get()) }
     single { ObserveSessionLock(sessionLockPersistence = get()) }
+    single {
+        EndLostSession(
+            userEvents = get(),
+            userPreferences = get(),
+            logoutUser = get(),
+            sessionLockPersistence = get(),
+        )
+    }
     single {
         IdleSessionLock(
             getAppUser = get(),

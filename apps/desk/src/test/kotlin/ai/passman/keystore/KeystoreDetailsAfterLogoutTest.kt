@@ -2,7 +2,6 @@ package ai.passman.keystore
 
 import ai.passman.domain.base.DefaultScopeFacade
 import ai.passman.domain.base.model.Outcome
-import ai.passman.domain.keystore.ClearCryptoKeys
 import ai.passman.domain.keystore.exception.KeystoreFailure
 import ai.passman.domain.keystore.model.KeystoreEvent
 import ai.passman.domain.keystore.model.KeystoreKey
@@ -10,12 +9,9 @@ import ai.passman.domain.keystore.repository.KeystoreRepository
 import ai.passman.domain.user.GetAppUser
 import ai.passman.domain.user.LogoutUser
 import ai.passman.domain.user.lock.IdleSessionLock
-import ai.passman.domain.user.lock.InMemorySessionLockPersistence
 import ai.passman.domain.user.lock.UserActivityClock
-import ai.passman.domain.user.persistences.InMemoryUserEventsPersistence
-import ai.passman.domain.user.repository.UserRepository
-import io.mockk.coEvery
-import io.mockk.mockk
+import androidx.lifecycle.viewModelScope
+import io.mockk.coVerify
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -26,22 +22,22 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 class KeystoreDetailsAfterLogoutTest : KeystoreDetailsTestFixture() {
-    private val userEvents = InMemoryUserEventsPersistence(contexts)
-
     @Test
     fun updateAfterLogoutDoesNotReopenKeystore() = runBlocking {
         assertUpdateLeavesStoreLocked { logoutUser -> logoutUser(true) }
+        assertEquals(0, lockCount.value)
     }
 
     @Test
     fun updateAfterIdleLockDoesNotReopenKeystore() = runBlocking {
         assertUpdateLeavesStoreLocked { logoutUser ->
             val scopes = DefaultScopeFacade(contexts)
-            val locks = InMemorySessionLockPersistence()
             try {
                 IdleSessionLock(
                     getAppUser = GetAppUser(preferences, userEvents),
@@ -57,6 +53,7 @@ class KeystoreDetailsAfterLogoutTest : KeystoreDetailsTestFixture() {
                 scopes.job.cancelAndJoin()
             }
         }
+        assertEquals(1, lockCount.value)
     }
 
     private suspend fun assertUpdateLeavesStoreLocked(endSession: suspend (LogoutUser) -> Unit) {
@@ -77,19 +74,21 @@ class KeystoreDetailsAfterLogoutTest : KeystoreDetailsTestFixture() {
         unlockDetails(observed)
         assertNotNull(repository.getKeystoreKey(store.path, store.name, rsaAlias))
 
-        val users = mockk<UserRepository> {
-            coEvery { logout() } answers { sessionScope.close() }
-        }
-        val clearKeys = ClearCryptoKeys(repository, mockk(relaxed = true), mockk(relaxed = true))
-        endSession(LogoutUser(preferences, clearKeys, users, userEvents))
+        endSession(logoutUser)
         assertNull(repository.getKeystoreKey(store.path, store.name, rsaAlias))
 
         // The alias list can stay identical after a refresh, so wait for the repository call itself.
         events.update(KeystoreEvent.Updated)
-        withTimeout(60_000) { refreshed.await() }
+        withTimeout(60_000) {
+            refreshed.await()
+            lastDetails.keyStorePassword.first { it.isEmpty() }
+            // Let Main finish handling the refusal, then join any logout that outlives the screen.
+            withContext(contexts.main) { lastDetails.viewModelScope.coroutineContext.job.cancelAndJoin() }
+        }
+        coVerify(exactly = 1) { users.logout() }
 
         val signature = repository.signText(store.path, store.name, rsaAlias, "plain text", password)
-        assertEquals(KeystoreFailure.NotFound, assertIs<Outcome.Error>(signature).cause)
+        assertEquals(KeystoreFailure.NoSession, assertIs<Outcome.Error>(signature).cause)
         assertNull(repository.getKeystoreKey(store.path, store.name, rsaAlias))
     }
 }

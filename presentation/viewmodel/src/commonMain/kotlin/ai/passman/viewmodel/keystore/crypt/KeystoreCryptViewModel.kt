@@ -4,11 +4,15 @@ import ai.passman.domain.base.catchingCancellable
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.crypto.model.CryptAction
 import ai.passman.domain.keystore.*
+import ai.passman.domain.keystore.exception.KeystoreFailure
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
+import ai.passman.domain.keystore.model.KeystoreLookup
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.ShareFile
 import ai.passman.domain.settings.model.ShareFileKind
 import ai.passman.domain.settings.model.ShareFileRequest
+import ai.passman.domain.user.lock.EndLostSession
+import ai.passman.logging.KLogger
 import ai.passman.viewmodel.base.BaseViewModel
 import androidx.lifecycle.viewModelScope
 import kotlin.coroutines.cancellation.CancellationException
@@ -18,6 +22,7 @@ import kotlin.random.Random
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 
@@ -29,6 +34,8 @@ open class KeystoreCryptViewModel(
     initialAction: CryptAction,
     initialFileTarget: Boolean,
     private val getKeystoreKey: GetKeystoreKey,
+    private val getKeystore: GetKeystore,
+    private val endLostSession: EndLostSession,
     private val encrypt: Encrypt,
     private val decrypt: Decrypt,
     private val sign: SignWithKey,
@@ -63,7 +70,7 @@ open class KeystoreCryptViewModel(
 
     init {
         viewModelScope.launch {
-            val key = catchingCancellable {
+            val keyResult = catchingCancellable {
                 getKeystoreKey(
                     GetKeystoreKey.KeystoreKeyRequest(
                         keystorePath = keystorePath,
@@ -71,8 +78,13 @@ open class KeystoreCryptViewModel(
                         keyAlias = keyAlias,
                     ),
                 )
-            }.getOrNull()
+            }
+            val key = keyResult.getOrNull()
             if (key == null) {
+                if (keyResult.isSuccess && sessionMissing()) {
+                    handleLostSession()
+                    return@launch
+                }
                 val message = "Could not read this key. Go back to the keystore list and open this keystore again."
                 keyReadError = message
                 reportError(message)
@@ -227,12 +239,29 @@ open class KeystoreCryptViewModel(
         super.onCleared()
     }
 
-    private fun <T : Any> CryptRun.result(outcome: Outcome<T>, step: CryptAction = operation): T? {
+    private suspend fun sessionMissing(): Boolean {
+        val lookup = catchingCancellable {
+            getKeystore(GetKeystore.GetKeystoreRequest(keystorePath, keystoreName)).first()
+        }.getOrNull()
+        return lookup is KeystoreLookup.Found && lookup.unlockFailure == KeystoreFailure.NoSession
+    }
+
+    private suspend fun handleLostSession() {
+        aliasPassword.value = ""
+        catchingCancellable { endLostSession(Unit) }
+            .onFailure { KLogger.e(it) { "Failed to end the lost session" } }
+    }
+
+    private suspend fun <T : Any> CryptRun.result(outcome: Outcome<T>, step: CryptAction = operation): T? {
         if (id != generation) return null
         return when (outcome) {
             is Outcome.Success -> outcome.value
             is Outcome.Error -> {
-                reportError(outcome.message.ifBlank { step.failureMessage() })
+                if (outcome.cause == KeystoreFailure.NoSession) {
+                    handleLostSession()
+                } else {
+                    reportError(outcome.message.ifBlank { step.failureMessage() })
+                }
                 null
             }
         }

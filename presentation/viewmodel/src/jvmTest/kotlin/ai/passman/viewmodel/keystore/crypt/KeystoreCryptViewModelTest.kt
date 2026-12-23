@@ -8,15 +8,20 @@ import ai.passman.domain.keystore.Decrypt
 import ai.passman.domain.keystore.DecryptAndVerifyFile
 import ai.passman.domain.keystore.Encrypt
 import ai.passman.domain.keystore.EncryptAndSignFile
+import ai.passman.domain.keystore.GetKeystore
 import ai.passman.domain.keystore.GetKeystoreKey
 import ai.passman.domain.keystore.SignWithKey
 import ai.passman.domain.keystore.VerifySignatureKeystore
 import ai.passman.domain.keystore.exception.KeystoreFailure
+import ai.passman.domain.keystore.model.KeyStoreInfo
+import ai.passman.domain.keystore.model.KeyStoreType
 import ai.passman.domain.keystore.model.KeystoreKey
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
+import ai.passman.domain.keystore.model.KeystoreLookup
 import ai.passman.domain.keystore.model.SignedEncryptedFile
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.ShareFile
+import ai.passman.domain.user.lock.EndLostSession
 import ai.passman.viewmodel.password.SecretPickerResult
 import ai.passman.viewmodel.password.applyTo
 import androidx.lifecycle.ViewModelStore
@@ -35,6 +40,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -50,6 +56,8 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalCoroutinesApi::class)
 class KeystoreCryptViewModelTest {
     private val getKeystoreKey: GetKeystoreKey = mockk(relaxed = true)
+    private val getKeystore: GetKeystore = mockk()
+    private val endLostSession: EndLostSession = mockk(relaxed = true)
     private val encrypt: Encrypt = mockk(relaxed = true)
     private val decrypt: Decrypt = mockk(relaxed = true)
     private val sign: SignWithKey = mockk(relaxed = true)
@@ -62,6 +70,7 @@ class KeystoreCryptViewModelTest {
     @BeforeTest
     fun setup() {
         Dispatchers.setMain(UnconfinedTestDispatcher())
+        coEvery { getKeystore.invoke(any()) } returns flowOf(KeystoreLookup.Absent)
         coEvery { getKeystoreKey.invoke(any()) } returns key(KeystoreKeyAlgorithm.RSA, CryptAction.entries.toSet())
     }
 
@@ -84,6 +93,8 @@ class KeystoreCryptViewModelTest {
         initialAction = action,
         initialFileTarget = false,
         getKeystoreKey = getKeystoreKey,
+        getKeystore = getKeystore,
+        endLostSession = endLostSession,
         encrypt = encrypt,
         decrypt = decrypt,
         sign = sign,
@@ -93,6 +104,70 @@ class KeystoreCryptViewModelTest {
         copyToClipboard = copyToClipboard,
         shareFile = shareFile,
     )
+
+    @Test
+    fun restoredToolsCheckMissingKeyForLostSession() = runTest {
+        val lookup = CompletableDeferred<KeystoreKey?>()
+        coEvery { getKeystoreKey.invoke(any()) } coAnswers { lookup.await() }
+        val info = KeyStoreInfo("/keys", "ster.p12", "", emptyList(), KeyStoreType.PKCS12)
+        coEvery { getKeystore.invoke(GetKeystore.GetKeystoreRequest(info.path, info.name)) } returns
+            flowOf(KeystoreLookup.Found(info, KeystoreFailure.NoSession))
+        val vm = newVm()
+        vm.onPasswordChanged("password")
+
+        lookup.complete(null)
+        runCurrent()
+
+        coVerify(exactly = 1) { endLostSession.invoke(Unit) }
+        assertEquals("", vm.aliasPassword.value)
+        assertTrue(vm.availableActions.value.isEmpty())
+        vm.assertNoResult("missing vault session")
+    }
+
+    @Test
+    fun failedStoreLookupKeepsReopenGuidance() = runTest {
+        coEvery { getKeystoreKey.invoke(any()) } returns null
+        coEvery { getKeystore.invoke(any()) } throws IllegalStateException("unavailable")
+        val vm = newVm()
+
+        assertTrue(vm.isError.value)
+        assertEquals(
+            "Could not read this key. Go back to the keystore list and open this keystore again.",
+            vm.errorMessage.value,
+        )
+        coVerify(exactly = 0) { endLostSession.invoke(Unit) }
+    }
+
+    @Test
+    fun missingSessionDuringOperationClearsPassword() = runTest {
+        coEvery { decrypt.invoke(any()) } returns Outcome.Error("Sign in again.", KeystoreFailure.NoSession)
+        val vm = newVm()
+        vm.onPasswordChanged("password")
+
+        vm.onActionClick()
+
+        coVerify(exactly = 1) { endLostSession.invoke(Unit) }
+        assertEquals("", vm.aliasPassword.value)
+        assertFalse(vm.isLoading.value)
+        vm.assertNoResult("missing vault session")
+    }
+
+    @Test
+    fun editDiscardsLateMissingSession() = runTest {
+        val result = CompletableDeferred<Outcome<String>>()
+        coEvery { decrypt.invoke(any()) } coAnswers { result.awaitProviderResult() }
+        val vm = newVm()
+        vm.onActionClick()
+        assertTrue(vm.isLoading.value)
+
+        vm.onPasswordChanged("replacement")
+        result.complete(Outcome.Error("Sign in again.", KeystoreFailure.NoSession))
+        runCurrent()
+
+        assertEquals("replacement", vm.aliasPassword.value)
+        coVerify(exactly = 0) { endLostSession.invoke(Unit) }
+        vm.assertNoResult("operation overtaken by an edit")
+    }
 
     @Test
     fun `available actions follow the open entry even when algorithms match`() = runTest {

@@ -6,13 +6,17 @@ import ai.passman.domain.keystore.DeleteKeystore
 import ai.passman.domain.keystore.DeleteKeystoreKey
 import ai.passman.domain.keystore.GetKeystore
 import ai.passman.domain.keystore.GetKeystoreAliases
+import ai.passman.domain.keystore.exception.KeystoreFailure
 import ai.passman.domain.keystore.model.KeyStoreInfo
 import ai.passman.domain.keystore.model.KeyStoreType
+import ai.passman.domain.keystore.model.KeystoreKey
+import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
 import ai.passman.domain.keystore.model.KeystoreLookup
 import ai.passman.domain.keystore.persistence.InMemoryKeystoreEventPersistence
 import ai.passman.domain.keystore.repository.KeystoreRepository
 import ai.passman.domain.settings.ShareFile
 import ai.passman.domain.settings.model.ShareFileKind
+import ai.passman.domain.user.lock.EndLostSession
 import ai.passman.viewvo.navigation.Back
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -22,6 +26,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -41,6 +46,7 @@ class KeystoreDetailsViewModelTest {
     private val deleteKeystore: DeleteKeystore = mockk(relaxed = true)
     private val deleteKeystoreKey: DeleteKeystoreKey = mockk(relaxed = true)
     private val shareFile: ShareFile = mockk(relaxed = true)
+    private val endLostSession: EndLostSession = mockk(relaxed = true)
 
     @BeforeTest
     fun setup() {
@@ -57,10 +63,56 @@ class KeystoreDetailsViewModelTest {
         keystoreName = "default.pfx",
         getKeystore = getKeystore,
         getKeystoreAliases = getKeystoreAliases,
+        endLostSession = endLostSession,
         deleteKeystore = deleteKeystore,
         deleteKeystoreKey = deleteKeystoreKey,
         shareFile = shareFile,
     )
+
+    @Test
+    fun missingSessionOnUnlockClearsPassword() = runTest {
+        coEvery { getKeystore.invoke(any()) } returns flowOf(KeystoreLookup.Found(info, KeystoreFailure.NoSession))
+        coEvery { getKeystoreAliases.invoke(any()) } returns Outcome.Error("Sign in again.", KeystoreFailure.NoSession)
+        val vm = newVm()
+        vm.onPasswordChanged("correct")
+
+        vm.onPasswordEntered()
+
+        coVerify(exactly = 1) {
+            getKeystoreAliases.invoke(GetKeystoreAliases.AliasListRequest(info.path, info.name, "correct"))
+        }
+        coVerify(exactly = 1) { endLostSession.invoke(Unit) }
+        assertEquals("", vm.keyStorePassword.value)
+        assertFalse(vm.isError.value)
+    }
+
+    @Test
+    fun missingSessionAfterKeyDeletionClearsPassword() = runTest {
+        coEvery { deleteKeystoreKey.invoke(any()) } returns true
+        coEvery { getKeystoreAliases.invoke(any()) } returns Outcome.Error("Sign in again.", KeystoreFailure.NoSession)
+        val vm = newVm()
+        vm.onPasswordChanged("correct")
+
+        vm.onDeleteKeyClick(KeystoreKey("signing", "", KeystoreKeyAlgorithm.RSA))
+
+        coVerify(exactly = 1) { endLostSession.invoke(Unit) }
+        assertEquals("", vm.keyStorePassword.value)
+        assertFalse(vm.isError.value)
+    }
+
+    @Test
+    fun wrongPasswordShowsLoadErrorWithoutLocking() = runTest {
+        coEvery { getKeystore.invoke(any()) } returns flowOf(KeystoreLookup.Found(info))
+        coEvery { getKeystoreAliases.invoke(any()) } returns
+            Outcome.Error("Wrong password.", KeystoreFailure.GetAliasesFailure)
+        val vm = newVm()
+        vm.onPasswordChanged("wrong")
+
+        vm.onPasswordEntered()
+
+        assertTrue(vm.isError.value)
+        coVerify(exactly = 0) { endLostSession.invoke(Unit) }
+    }
 
     @Test
     fun `share click stages the keystore file and only a confirmation releases it`() = runTest {
@@ -135,6 +187,7 @@ class KeystoreDetailsViewModelTest {
             keystoreName = "default.pfx",
             getKeystore = GetKeystore(repository, events),
             getKeystoreAliases = getKeystoreAliases,
+            endLostSession = endLostSession,
             deleteKeystore = DeleteKeystore(repository, events),
             deleteKeystoreKey = deleteKeystoreKey,
             shareFile = shareFile,
