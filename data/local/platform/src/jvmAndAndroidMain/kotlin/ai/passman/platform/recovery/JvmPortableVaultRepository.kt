@@ -2,6 +2,7 @@ package ai.passman.platform.recovery
 
 import ai.passman.cache.di.passmanSessionScope
 import ai.passman.crypto.vault.VaultSession
+import ai.passman.domain.base.catchingCancellable
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.settings.model.PortableVaultAccess
 import ai.passman.domain.settings.repository.PortableVaultRepository
@@ -15,7 +16,7 @@ class JvmPortableVaultRepository(
     private val userPreferences: UserPreferences,
     private val recovery: JvmPortableVaultRecovery,
 ) : PortableVaultRepository {
-    override suspend fun getAccess(): Outcome<PortableVaultAccess> = runCatching {
+    override suspend fun getAccess(): Outcome<PortableVaultAccess> = catchingCancellable {
         passmanSessionScope(userPreferences.getSessionId()) { scope ->
             val user = userPreferences.getUser() as? AppUser.LoggedIn
                 ?: return@passmanSessionScope Outcome.Error("sign in before viewing portable vault access", PortableVaultFailure())
@@ -24,7 +25,7 @@ class JvmPortableVaultRepository(
         } ?: Outcome.Error("no active password session", PortableVaultFailure())
     }.getOrElse { Outcome.Error("portable vault access failed", PortableVaultFailure()) }
 
-    override suspend fun upgradeToBip39Phrase(): Outcome<PortableVaultAccess> = runCatching {
+    override suspend fun upgradeToBip39Phrase(): Outcome<PortableVaultAccess> = catchingCancellable {
         passmanSessionScope(userPreferences.getSessionId()) { scope ->
             val user = userPreferences.getUser() as? AppUser.LoggedIn
                 ?: return@passmanSessionScope Outcome.Error("sign in before upgrading portable vault access", PortableVaultFailure())
