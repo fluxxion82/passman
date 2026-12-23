@@ -402,23 +402,21 @@ internal class LocalPgpRepository(
     }
 
     /**
-     * The account's key files, in name order, temp staging files excluded. Writers stage
+     * The account's top-level key files, in name order, temp staging files excluded. Writers stage
      * `<name>.<random>.tmp` beside their target before the atomic replace (this repository's
      * developer-key import included), and a crashed writer leaves that debris behind; listing
      * it would be worse than noise — the first-in-name-order dedup could hand out a path that
-     * is about to vanish. Same suffix contract as DirectoryBundler's sync exclusion, so what
-     * the listing ignores is exactly what sync never ships.
+     * is about to vanish.
      */
-    private fun keyFiles(userName: String, strict: Boolean = false): List<File> =
+    private fun keyFiles(userName: String): List<File> =
         File("$pgpDir$userName")
             .listFiles { file ->
                 file.isFile && !file.name.endsWith(DirectoryBundler.TEMP_FILE_SUFFIX)
             }
-            ?.sortedBy { it.name }
-            ?: if (strict) throw IOException("Could not list the key directory.") else emptyList()
+            ?.sortedBy { it.name }.orEmpty()
 
     /**
-     * Every key entry in the user's key directory, in file-name order so callers that dedup by
+     * Top-level key entries in the user's key directory, in file-name order so callers that dedup by
      * keyId are deterministic — File.listFiles() order is unspecified. The sort is load-bearing:
      * LocalPgpRepositoryTest's dedup tests rely on it, and without it they degrade to
      * order-dependent flakes. A file that fails to parse is logged and skipped instead of
@@ -1092,57 +1090,102 @@ internal class LocalPgpRepository(
 
     private fun deleteFailure(message: String) = Outcome.Error(message, PgpFailure.DeleteKeyPairFailure)
 
-    private fun deletionInventory(userName: String, keyId: Long): Outcome<List<File>> {
-        val files = catchingCancellable { keyFiles(userName, strict = true) }.getOrElse {
+    private fun File.deletionName(directory: File) = relativeTo(directory).invariantSeparatorsPath
+
+    private fun deletionRefusal(directory: File, targets: List<File>, secrets: List<File>): Outcome.Error? {
+        if (targets.none { it.parentFile == directory }) return deleteFailure("key not found")
+        if (secrets.isNotEmpty() && secrets.none { it.parentFile == directory }) {
+            return deleteFailure("${secrets.first().deletionName(directory)} contains a secret key the app did not list.")
+        }
+        for (file in targets) {
+            var parent = file.parentFile
+            while (parent != null && parent != directory) {
+                if (Files.isSymbolicLink(parent.toPath())) {
+                    return deleteFailure("${file.deletionName(directory)} is inside a linked directory.")
+                }
+                // a.conflicts can be the account itself or the conflict store for a.
+                val name = parent.name
+                val owner = name.removeSuffix(".conflicts")
+                if (parent.resolveSibling("$name.lock").isFile ||
+                    (owner != name && parent.resolveSibling("$owner.lock").isFile)
+                ) {
+                    return deleteFailure("${file.deletionName(directory)} belongs to another account.")
+                }
+                parent = parent.parentFile
+            }
+        }
+        return null
+    }
+
+    private fun deletionInventory(directory: File, keyId: Long, beforeDelete: Boolean): Outcome<List<File>> {
+        val files = catchingCancellable {
+            val entries = checkNotNull(directory.listFiles())
+            buildList<File> {
+                // As in the key list, an unresolved top-level link is skipped.
+                for (entry in entries) {
+                    when {
+                        entry.isFile -> add(entry)
+                        entry.isDirectory -> DirectoryBundler.walkFiles(entry) { add(it) }
+                    }
+                }
+            }.filterNot { it.name.endsWith(DirectoryBundler.TEMP_FILE_SUFFIX) }.sortedBy { it.path }
+        }.getOrElse {
             return deleteFailure("Could not list the key directory.")
         }
         val secrets = mutableListOf<File>()
         val certificates = mutableListOf<File>()
         var fingerprint: String? = null
         for (file in files) {
+            val name = file.deletionName(directory)
             val inventory = catchingCancellable { inspectKeyFileForDeletion(file.readBytes()) }.getOrElse {
-                return deleteFailure("Could not read key file ${file.name}.")
+                return deleteFailure("Could not read key file $name.")
             }
             val primaries = inventory.primaries
             if (primaries.none { it.keyId == keyId }) continue
             if (primaries.any { it.keyId != keyId }) {
-                return deleteFailure("${file.name} is shared with other keys.")
+                return deleteFailure("$name is shared with other keys.")
             }
             if (inventory.extraContent) {
-                return deleteFailure("${file.name} contains extra data after the first key block.")
+                return deleteFailure("$name contains extra data after the first key block.")
             }
-            if (!inventory.complete) return deleteFailure("Could not read all of key file ${file.name}.")
+            if (!inventory.complete) return deleteFailure("Could not read all of key file $name.")
             if (fingerprint == null) fingerprint = primaries.first().fingerprint
             if (primaries.any { it.fingerprint != fingerprint }) {
-                return deleteFailure("Multiple keys share this ID, including a key in ${file.name}.")
+                return deleteFailure("Multiple keys share this ID, including a key in $name.")
             }
             if (primaries.any { it.secret }) secrets += file else certificates += file
         }
-        return Outcome.Success(secrets + certificates)
+        val targets = secrets + certificates
+        if (beforeDelete) deletionRefusal(directory, targets, secrets)?.let { return it }
+        // Keep the listed pair available for retry until every nested copy is gone.
+        val (visible, nested) = targets.partition { it.parentFile == directory }
+        return Outcome.Success(nested + visible)
     }
 
     override suspend fun deletePgpKey(keyId: Long): Outcome<Unit> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
             val user = userPreferences.getUser() as AppUser.LoggedIn
             inKeyDirectory(user.userName) {
-                val inventory = deletionInventory(user.userName, keyId)
+                val directory = File("$pgpDir${user.userName}")
+                val inventory = deletionInventory(directory, keyId, beforeDelete = true)
                 if (!inventory.isSuccessful()) return@inKeyDirectory inventory
                 val targets = inventory.value
-                if (targets.isEmpty()) return@inKeyDirectory deleteFailure("key not found")
 
                 var deleted = 0
                 for (file in targets) {
                     val failure = catchingCancellable { deleteFile(file) }.exceptionOrNull()
                     if (failure != null) {
-                        KLogger.e(failure) { "failed to delete ${file.name}" }
+                        KLogger.e(failure) { "failed to delete ${file.deletionName(directory)}" }
                         break
                     }
                     deleted++
                 }
 
-                val rescan = deletionInventory(user.userName, keyId)
+                val rescan = deletionInventory(directory, keyId, beforeDelete = false)
                 if (rescan.isSuccessful() && rescan.value.isEmpty()) return@inKeyDirectory Outcome.Success(Unit)
-                if (deleted == 0) return@inKeyDirectory deleteFailure("Could not delete ${targets.first().name}.")
+                if (deleted == 0) {
+                    return@inKeyDirectory deleteFailure("Could not delete ${targets.first().deletionName(directory)}.")
+                }
                 if (rescan is Outcome.Error && deleted == targets.size) {
                     return@inKeyDirectory Outcome.Error(
                         "The key files were deleted, but the app could not check that none are left. ${rescan.message}",
@@ -1152,7 +1195,7 @@ internal class LocalPgpRepository(
                 val remaining = if (rescan.isSuccessful()) rescan.value else targets.drop(deleted)
                 val message = buildString {
                     append("Part of the key remains on this device")
-                    if (remaining.isNotEmpty()) append(" in " + remaining.joinToString { it.name })
+                    if (remaining.isNotEmpty()) append(" in " + remaining.joinToString { it.deletionName(directory) })
                     append(".")
                     if (rescan is Outcome.Error) append(" ${rescan.message}")
                 }

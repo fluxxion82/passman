@@ -233,7 +233,7 @@ object DirectoryBundler {
         return out.toByteArray()
     }
 
-    private fun walkFiles(directory: File, visit: (File) -> Unit) {
+    internal fun walkFiles(directory: File, visit: (File) -> Unit) {
         try {
             Files.walk(directory.toPath(), FOLLOW_LINKS).use { paths ->
                 for (path in paths.iterator()) {
