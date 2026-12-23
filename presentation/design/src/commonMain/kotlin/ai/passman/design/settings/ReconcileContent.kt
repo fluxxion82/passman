@@ -1,6 +1,7 @@
 package ai.passman.design.settings
 
 import ai.passman.design.core.button.PassmanPrimaryButton
+import ai.passman.design.dialog.ConfirmDeleteDialog
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -8,11 +9,37 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+
+private enum class Confirmation(
+    val title: String,
+    val message: String,
+    val confirmLabel: String,
+) {
+    OVERWRITE(
+        title = "Overwrite this device's vault?",
+        message = "The received side is kept and the vault on this device is replaced. Entries that exist only " +
+            "on this device are removed, and changes you make here before the overwrite finishes are replaced " +
+            "too. If more than one received vault is waiting, they are not combined: each one that is applied " +
+            "replaces the one before it.",
+        confirmLabel = "Overwrite",
+    ),
+    DISCARD(
+        title = "Discard received vaults?",
+        message = "This tries to delete every received vault this screen can act on, including copies left by " +
+            "an interrupted transfer or reconcile. Some may have arrived while another account was signed in. " +
+            "The vault you are using on this device is not changed.",
+        confirmLabel = "Discard",
+    ),
+}
 
 @Composable
 fun ReconcileContent(
@@ -23,6 +50,25 @@ fun ReconcileContent(
     modifier: Modifier = Modifier,
     errorMessage: String = "",
 ) {
+    var confirmation by remember { mutableStateOf<Confirmation?>(null) }
+    val pending = confirmation
+    if (pending != null) {
+        ConfirmDeleteDialog(
+            title = pending.title,
+            message = pending.message,
+            confirmLabel = pending.confirmLabel,
+            onConfirm = {
+                confirmation = null
+                when (pending) {
+                    Confirmation.OVERWRITE -> onOverwrite()
+                    Confirmation.DISCARD -> onDelete()
+                }
+            },
+            onDismiss = { confirmation = null },
+        )
+        return
+    }
+
     Dialog(
         onDismissRequest = { onDismiss() }
     ) {
@@ -59,15 +105,13 @@ fun ReconcileContent(
 
             PassmanPrimaryButton(
                 text = "Overwrite",
-                onClick = onOverwrite,
+                onClick = { confirmation = Confirmation.OVERWRITE },
                 modifier = Modifier.fillMaxWidth(),
             )
 
             PassmanPrimaryButton(
-                // not sure if we need more info if set as Delete (which file are we deleting)
-                // Skip makes things easier i guess...can still delete received file
-                text = "Skip",
-                onClick = onDelete,
+                text = "Discard received vaults",
+                onClick = { confirmation = Confirmation.DISCARD },
                 modifier = Modifier.fillMaxWidth(),
             )
         }
