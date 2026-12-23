@@ -154,12 +154,13 @@ class PgpSelectedCertificateTest {
     private fun sizedRing(size: Int, ring: (String) -> ByteArray): ByteArray {
         val base = "Blocks <blocks@example.com>"
         var id = base
-        // Every attempt signs again, and a signature's encoding can come out a byte shorter,
-        // so one correction is not always enough. Keep correcting until the size lands.
-        repeat(64) {
+        // Signature MPIs can lose leading zero bytes. Certification is deterministic here,
+        // so vary the padding on each retry even if the size correction repeats a length.
+        repeat(64) { attempt ->
             val bytes = ring(id)
             if (size == 0 || bytes.size == size) return bytes
-            id = base + "x".repeat((id.length - base.length + size - bytes.size).coerceAtLeast(0))
+            val padding = (id.length - base.length + size - bytes.size).coerceAtLeast(0)
+            id = base + attempt.toString().padEnd(padding, 'x')
         }
         error("no user ID gives a $size-byte ring")
     }
