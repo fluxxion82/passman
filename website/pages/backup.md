@@ -81,7 +81,7 @@ To move to a new device:
 
 - **Merge** combines it with the local vault under the [usual rules](sync.md#how-password-entries-merge).
 - **Overwrite** replaces the local vault with the received one.
-- **Skip** discards the staged copy and keeps the local vault.
+- **Discard received vaults** discards the staged copy and keeps the local vault.
 
 The address must exactly match the saved address of one, and only one, paired device on the sender; if the receiver's address has changed, update it first with the pencil in **Sync with device**. The receiver must allow password transfers from the sender. The two devices use the same mutual TLS and pinning as sync. Use **Transfer Passwords** to send a vault without starting a two-way sync session. Reopen **Transfer Passwords** to see the prompt for a copy that's still staged.
 

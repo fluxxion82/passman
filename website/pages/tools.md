@@ -10,9 +10,7 @@ Choose **Create key** and pick an algorithm from the list.
 
 | Choice | Notes |
 | --- | --- |
-| **DSA (sign only)** | DSA primary key without an encryption subkey. |
-| **DSA and Elgamal (encrypt only)** | A DSA primary key with an ElGamal encryption subkey. |
-| **RSA and RSA** | The default. An RSA primary key with RSA signing and encryption subkeys. |
+| **RSA and RSA** | The default. An RSA primary key with RSA signing and encryption subkeys, 3072 or 4096 bits. |
 | **Ed25519 and Curve25519 (legacy codepoints)** | Ed25519 signing and Curve25519 encryption using the older OpenPGP codepoints. |
 | **ECDSA and ECDH** | Signing and encryption with NIST curves. |
 | **Ed25519 and X25519** | Ed25519 signing and X25519 encryption using RFC 9580 codepoints. |

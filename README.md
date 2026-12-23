@@ -65,7 +65,7 @@ Honest answers, because this is where sync tools usually hand-wave:
 - **Renames are safe** for entries created by current builds. An entry old enough to have no UUID gets one from its name and username when Passman first reads it. If those already differ between devices, the two copies can show up as separate entries after sync — delete the extra. Once assigned, the UUID survives a rename.
 - **PGP keys and keystores sync as whole files.** If the same filename has different contents, Passman saves the local version before installing the incoming one, regardless of timestamp. Restoring a saved version preserves the file it replaces. Files found on only one device are kept. To delete a file from both devices, delete it on each one.
 
-(The Merge / Overwrite / Skip dialog belongs to the one-way **Settings → Transfer Passwords** flow, not to sync — sync never prompts.)
+(The Merge / Overwrite / Discard received vaults dialog belongs to the one-way **Settings → Transfer Passwords** flow, not to sync — sync never prompts.)
 
 ### Troubleshooting
 
@@ -90,7 +90,7 @@ Open **Settings → Sync Activity** to see what this device tried to sync, with 
 - Incoming PGP and keystore bundles are limited to 1,024 entries and 50 MiB of uncompressed data.
 - **The password vault at rest is classical, not post-quantum.** The CMS envelope uses RSA-3072 with PKCS#1 v1.5 padding for key transport, AES-256-CBC for the contents and SHA256withRSA for the signature. The post-quantum protection described above applies to sync traffic.
 - Both devices must run the same build; cross-version sync is unsupported. A build old enough to predate entry history will drop the tombstone on a deleted entry and sync it back alive.
-- **PGP key algorithms are part of that.** Keys can be created with RSA, DSA/ElGamal, or one of the
+- **PGP key algorithms are part of that.** Keys can be created with RSA (3072 or 4096 bits) or one of the
   elliptic-curve options (Ed25519 + Curve25519, NIST ECDSA + ECDH, Ed25519 + X25519, Ed448 + X448).
   Sync copies the keyring files as files, even if the receiving build cannot read the algorithms in
   them. A build that predates an algorithm may fail to list such a key or read only part of its
