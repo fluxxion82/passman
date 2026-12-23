@@ -118,6 +118,7 @@ class FileTransferRepository internal constructor(
     private val qrPairingSession: QrPairingSession,
     private val portableVaultFormat: PortableVaultFormat? = null,
     private val dataPort: Int = SyncPorts.DATA,
+    private val pairingPort: Int = SyncPorts.PAIRING,
     private val serverFactory: (NettyServer) -> DataServerHandle = ::KtorDataServerHandle,
 ) : TransferRepository {
     private val tmpDir = "${platform.getLocalPath()}/database/tmp"
@@ -368,7 +369,7 @@ class FileTransferRepository internal constructor(
                 runCatching {
                     KLogger.i { "start pairing server (plaintext, public identity exchange only)" }
                     pairingServer = startServer(
-                        port = PAIRING_PORT,
+                        port = pairingPort,
                         tempFilePath = tmpDir,
                         getFileFromName = ::processPairingFileRequest,
                         // Three-arg on purpose: the plaintext pairing listener has no verified caller
@@ -394,6 +395,10 @@ class FileTransferRepository internal constructor(
             }
         }
     }
+
+    /** For tests to read the bound port after [startPairingServer] has returned. */
+    internal suspend fun boundPairingPort(): Int? =
+        pairingServer?.engine?.resolvedConnectors()?.first()?.port
 
     override suspend fun stopPairingServer() {
         withContext(coroutinesContextFacade.default) {
@@ -683,8 +688,6 @@ class FileTransferRepository internal constructor(
     }
 
     internal companion object {
-        const val PAIRING_PORT = SyncPorts.PAIRING
-
         private const val REBIND_RETRY_MS = 500L
     }
 }

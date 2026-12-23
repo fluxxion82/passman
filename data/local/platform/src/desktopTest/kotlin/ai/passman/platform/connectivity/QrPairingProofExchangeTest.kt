@@ -29,15 +29,14 @@ import ai.passman.platform.crypto.JvmSha256Service
 import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.platform.network.IpAddressProvider
 import ai.passman.platform.repository.FileTransferRepository
-import ai.passman.platform.repository.FileTransferRepository.Companion.PAIRING_PORT
 import ai.passman.platform.repository.PasswordEntryIdentity
+import ai.passman.platform.repository.startPairingOnEphemeralPort
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.repo.Platform
 import ai.passman.repo.crypto.HybridKeyManager
 import ai.passman.repo.crypto.MlDsaKeyManager
 import ai.passman.repo.tls.SyncTlsProvider
 import com.k2k.test.client.uploadPairingBundle
-import java.io.File
 import java.net.InetAddress
 import java.nio.file.Files
 import java.security.MessageDigest
@@ -49,9 +48,11 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -61,6 +62,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -96,32 +98,35 @@ import kotlinx.serialization.json.Json
 @OptIn(ExperimentalEncodingApi::class)
 class QrPairingProofExchangeTest {
 
-    private lateinit var root: File
-    private lateinit var repository: FileTransferRepository
-    private lateinit var preferences: FakePreferences
-    private lateinit var pendingPairingState: PendingPairingState
-    private lateinit var session: QrPairingSession
-
-    /** The real push side: what `BeginDevicePairing` calls once it has computed a proof. */
-    private lateinit var scannerPush: JvmFingerprintService
+    private lateinit var listener: Listener
 
     @BeforeTest
     fun setUp() = runBlocking {
-        root = Files.createTempDirectory("qr-pairing-proof").toFile()
-        val platform = object : Platform() {
+        listener = Listener(SHOWER_BUNDLE)
+        listener.start()
+    }
+
+    @AfterTest
+    fun tearDown() = runBlocking {
+        listener.close()
+    }
+
+    private class Listener(own: DeviceIdentityBundle) {
+        private val root = Files.createTempDirectory("qr-pairing-proof").toFile()
+        private val platform = object : Platform() {
             override fun getLocalPath(): String = root.absolutePath
         }
-        preferences = FakePreferences()
-        val devices = FakeTrustedDevices()
-        val crypto = JvmCryptoService()
-        val hybridKeyManager = HybridKeyManager(platform, crypto, preferences, devices)
-        val mlDsaKeyManager = MlDsaKeyManager(platform, crypto, preferences, devices)
-        pendingPairingState = PendingPairingState()
-        session = QrPairingSession(
-            fingerprintService = ShowerIdentity(SHOWER_BUNDLE),
+        private val preferences = FakePreferences()
+        private val devices = FakeTrustedDevices()
+        private val crypto = JvmCryptoService()
+        private val hybridKeyManager = HybridKeyManager(platform, crypto, preferences, devices)
+        private val mlDsaKeyManager = MlDsaKeyManager(platform, crypto, preferences, devices)
+        val pendingPairingState = PendingPairingState()
+        val session = QrPairingSession(
+            fingerprintService = ShowerIdentity(own),
             pendingPairingState = pendingPairingState,
         )
-        repository = FileTransferRepository(
+        private val repository = FileTransferRepository(
             platform = platform,
             coroutineScopeFacade = NeverRunsTransferScope(),
             coroutinesContextFacade = RealContexts,
@@ -138,15 +143,28 @@ class QrPairingProofExchangeTest {
             vaultCipher = PasswordVaultCipher(crypto),
             entryIdentity = PasswordEntryIdentity(JvmSha256Service()),
             qrPairingSession = session,
+            pairingPort = 0,
         )
-        scannerPush = JvmFingerprintService(preferences, hybridKeyManager, mlDsaKeyManager)
-        repository.startPairingServer()
-    }
 
-    @AfterTest
-    fun tearDown() {
-        runBlocking { repository.stopPairingServer() }
-        root.deleteRecursively()
+        /** The real push side: what `BeginDevicePairing` calls once it has computed a proof. */
+        val scannerPush = JvmFingerprintService(preferences, hybridKeyManager, mlDsaKeyManager)
+
+        var port = 0
+            private set
+
+        suspend fun owner() = PairingOwner.current(preferences)
+
+        suspend fun start() {
+            port = repository.startPairingOnEphemeralPort()
+        }
+
+        suspend fun close() {
+            try {
+                repository.stopPairingServer()
+            } finally {
+                root.deleteRecursively()
+            }
+        }
     }
 
     @Test
@@ -171,7 +189,7 @@ class QrPairingProofExchangeTest {
         )
 
         assertIs<Outcome.Success<*>>(
-            scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, PAIRING_PORT, proof(NONCE)),
+            scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, port, proof(NONCE)),
         )
 
         val verified = assertIs<QrPairingEvent.VerifiedInbound>(withTimeout(EVENT_TIMEOUT_MS) { events.receive() })
@@ -189,7 +207,7 @@ class QrPairingProofExchangeTest {
 
         // Replayed off the wire: the same bytes, the same header, and now the slot is gone.
         val replay = assertFailsWith<IllegalStateException> {
-            uploadPairingBundle(wireBundle(SCANNER_BUNDLE), LOOPBACK, PAIRING_PORT, proof(NONCE))
+            uploadPairingBundle(wireBundle(SCANNER_BUNDLE), LOOPBACK, port, proof(NONCE))
         }
         assertTrue(
             replay.message.orEmpty().contains("409"),
@@ -205,7 +223,7 @@ class QrPairingProofExchangeTest {
         // Keyed on a nonce this device never showed: what someone who only reached the plaintext
         // port can produce.
         assertIs<Outcome.Success<*>>(
-            scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, PAIRING_PORT, proof(WRONG_NONCE)),
+            scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, port, proof(WRONG_NONCE)),
         )
 
         assertIs<QrPairingEvent.ProofFailed>(withTimeout(EVENT_TIMEOUT_MS) { events.receive() })
@@ -213,7 +231,7 @@ class QrPairingProofExchangeTest {
 
         // The honest scanner retries against the same QR, which is still on screen.
         assertIs<Outcome.Success<*>>(
-            scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, PAIRING_PORT, proof(NONCE)),
+            scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, port, proof(NONCE)),
         )
 
         assertIs<QrPairingEvent.VerifiedInbound>(withTimeout(EVENT_TIMEOUT_MS) { events.receive() })
@@ -233,7 +251,7 @@ class QrPairingProofExchangeTest {
         // missing header as "nothing to check", would both leave the user staring at a QR that never
         // resolves.
         assertIs<Outcome.Success<*>>(
-            scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, PAIRING_PORT, proofBase64Url = null),
+            scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, port, proofBase64Url = null),
         )
 
         assertIs<QrPairingEvent.ProofFailed>(withTimeout(EVENT_TIMEOUT_MS) { events.receive() })
@@ -241,7 +259,7 @@ class QrPairingProofExchangeTest {
 
         // And the QR is still live: the user updates the old device, or the right one scans.
         assertIs<Outcome.Success<*>>(
-            scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, PAIRING_PORT, proof(NONCE)),
+            scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, port, proof(NONCE)),
         )
 
         assertIs<QrPairingEvent.VerifiedInbound>(withTimeout(EVENT_TIMEOUT_MS) { events.receive() })
@@ -256,7 +274,7 @@ class QrPairingProofExchangeTest {
         // No QR on screen: the pre-QR behaviour, where the push is dropped and answered identically
         // so a prober on the plaintext port learns nothing.
         assertIs<Outcome.Success<*>>(
-            scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, PAIRING_PORT),
+            scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, port),
         )
         assertNull(pendingPairingState.active(owner()))
 
@@ -265,16 +283,50 @@ class QrPairingProofExchangeTest {
         // it produces is the first thing the screen hears about — the drop above said nothing.
         session.register(NONCE, owner())
         assertIs<Outcome.Success<*>>(
-            scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, PAIRING_PORT, proof(NONCE)),
+            scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, port, proof(NONCE)),
         )
 
         assertIs<QrPairingEvent.VerifiedInbound>(withTimeout(EVENT_TIMEOUT_MS) { events.receive() })
         assertNotNull(pendingPairingState.active(owner()))
     }
 
-    // ------------------------------------------------------------------ helpers
+    @Test
+    fun simultaneousListenersAcceptOnlyTheirOwnExchange() = withEvents { events ->
+        val secondShower = identityBundle(0x33)
+        val secondScanner = identityBundle(0x44)
+        val secondNonce = ByteArray(32) { (it + 51).toByte() }
+        val second = Listener(secondShower)
+        try {
+            second.start()
+            assertNotEquals(port, second.port)
+            session.register(NONCE, owner())
+            second.session.register(secondNonce, second.owner())
 
-    private suspend fun owner() = PairingOwner.current(preferences)
+            second.collectEvents { secondEvents ->
+                assertIs<Outcome.Success<*>>(
+                    scannerPush.pushDeviceIdentityBundle(SCANNER_BUNDLE, LOOPBACK, port, proof(NONCE)),
+                )
+                assertIs<QrPairingEvent.VerifiedInbound>(withTimeout(EVENT_TIMEOUT_MS) { events.receive() })
+                val firstPending = assertNotNull(pendingPairingState.active(owner()))
+                assertContentEquals(wireBundle(SCANNER_BUNDLE), firstPending.peerBundleBytes)
+                assertNull(second.pendingPairingState.active(second.owner()))
+                assertTrue(secondEvents.tryReceive().isFailure, "the second listener saw the first push")
+
+                val secondProof = proof(secondNonce, secondScanner, secondShower)
+                assertIs<Outcome.Success<*>>(
+                    second.scannerPush.pushDeviceIdentityBundle(secondScanner, LOOPBACK, second.port, secondProof),
+                )
+                assertIs<QrPairingEvent.VerifiedInbound>(withTimeout(EVENT_TIMEOUT_MS) { secondEvents.receive() })
+                val secondPending = assertNotNull(second.pendingPairingState.active(second.owner()))
+                assertContentEquals(wireBundle(secondScanner), secondPending.peerBundleBytes)
+                assertTrue(events.tryReceive().isFailure, "the first listener saw the second push")
+            }
+        } finally {
+            second.close()
+        }
+    }
+
+    // ------------------------------------------------------------------ helpers
 
     /**
      * The proof the scanner sends: HMAC-SHA256 keyed on the QR's nonce over the scanner's canonical
@@ -284,13 +336,21 @@ class QrPairingProofExchangeTest {
      * borrowed from the production codec, so a change to either side of the protocol has to be made
      * twice before these tests agree with it.
      */
-    private fun proof(nonce: ByteArray): String {
+    private fun proof(
+        nonce: ByteArray,
+        scanner: DeviceIdentityBundle = SCANNER_BUNDLE,
+        shower: DeviceIdentityBundle = SHOWER_BUNDLE,
+    ): String {
         val mac = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(nonce, "HmacSHA256")) }
-        return PROOF_BASE64.encode(mac.doFinal(SCANNER_BUNDLE.canonicalEncoding() + SHOWER_BUNDLE.canonicalEncoding()))
+        return PROOF_BASE64.encode(mac.doFinal(scanner.canonicalEncoding() + shower.canonicalEncoding()))
     }
 
     private fun wireBundle(bundle: DeviceIdentityBundle): ByteArray =
         Json.encodeToString(bundle).encodeToByteArray()
+
+    private fun withEvents(block: suspend Listener.(ReceiveChannel<QrPairingEvent>) -> Unit) = runBlocking {
+        listener.collectEvents { listener.block(it) }
+    }
 
     /**
      * Runs [block] with a live subscriber on the session's event flow.
@@ -299,7 +359,7 @@ class QrPairingProofExchangeTest {
      * waiting for; `onSubscription` is what makes "the collector is attached" something to await
      * rather than something to sleep for.
      */
-    private fun withEvents(block: suspend CoroutineScope.(ReceiveChannel<QrPairingEvent>) -> Unit) = runBlocking {
+    private suspend fun Listener.collectEvents(block: suspend (ReceiveChannel<QrPairingEvent>) -> Unit) = coroutineScope {
         val events = Channel<QrPairingEvent>(Channel.UNLIMITED)
         val subscribed = CompletableDeferred<Unit>()
         val collector = launch(Dispatchers.Default) {

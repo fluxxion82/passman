@@ -5,7 +5,6 @@ import ai.passman.crypto.vault.PasswordVaultCipher
 import ai.passman.platform.crypto.JvmSha256Service
 import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.platform.network.IpAddressProvider
-import ai.passman.platform.repository.FileTransferRepository.Companion.PAIRING_PORT
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.repo.Platform
 import ai.passman.repo.crypto.HybridKeyManager
@@ -14,6 +13,7 @@ import ai.passman.repo.tls.SyncTlsProvider
 import ai.passman.domain.base.CoroutineScopeFacade
 import ai.passman.domain.base.CoroutinesContextFacade
 import ai.passman.domain.connectivity.PairingOwner
+import ai.passman.domain.connectivity.model.SyncPorts
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.connectivity.repository.TrustedDevicesRepository
 import ai.passman.domain.keystore.model.KeystoreEvent
@@ -29,14 +29,17 @@ import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import java.io.File
+import java.net.ConnectException
 import java.net.InetSocketAddress
-import java.net.ServerSocket
 import java.net.Socket
 import java.nio.file.Files
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -91,6 +94,7 @@ class PairingServerLifecycleTest {
             vaultCipher = PasswordVaultCipher(crypto),
             entryIdentity = PasswordEntryIdentity(JvmSha256Service()),
             qrPairingSession = unarmedQrPairingSession(),
+            pairingPort = 0,
         )
     }
 
@@ -102,36 +106,46 @@ class PairingServerLifecycleTest {
 
     @Test
     fun startIsListeningWhenItReturnsAndStopReleasesThePort() = runBlocking {
-        repository.startPairingServer()
-        Socket("127.0.0.1", PAIRING_PORT).use { socket ->
-            assertTrue(socket.isConnected, "listener must accept connections once start returns")
-        }
-
-        repository.stopPairingServer()
-        assertPortFree()
+        val port = startAndCheckListening()
+        stopAndCheckReleased(port)
     }
 
     @Test
     fun rapidRestartsNeverLeakAListener() = runBlocking {
         // The ViewModel restarts the listener at every ceremony boundary (begin/confirm/cancel).
         repeat(3) {
-            repository.startPairingServer()
-            repository.stopPairingServer()
+            val port = startAndReadPort()
+            stopAndCheckReleased(port)
         }
 
-        repository.startPairingServer()
-        Socket("127.0.0.1", PAIRING_PORT).use { socket ->
-            assertTrue(socket.isConnected)
-        }
-        repository.stopPairingServer()
-        assertPortFree()
+        val port = startAndCheckListening()
+        stopAndCheckReleased(port)
     }
 
-    /** Binding the fixed pairing port proves no forgotten listener still holds it. */
-    private fun assertPortFree() {
-        ServerSocket().use { probe ->
-            probe.reuseAddress = true
-            probe.bind(InetSocketAddress("127.0.0.1", PAIRING_PORT))
+    private suspend fun startAndReadPort(): Int {
+        val port = repository.startPairingOnEphemeralPort()
+        assertNotEquals(SyncPorts.PAIRING, port)
+        return port
+    }
+
+    private suspend fun startAndCheckListening(): Int {
+        val port = startAndReadPort()
+        Socket("127.0.0.1", port).use { socket ->
+            assertTrue(socket.isConnected, "listener must accept connections once start returns")
+        }
+        return port
+    }
+
+    private suspend fun stopAndCheckReleased(port: Int) {
+        repository.stopPairingServer()
+        assertPortFree(port)
+        assertNull(repository.boundPairingPort())
+    }
+
+    /** On macOS a loopback bind with SO_REUSEADDR can succeed while a wildcard listener still accepts connections. */
+    private fun assertPortFree(port: Int) {
+        assertFailsWith<ConnectException>("expected a refused connection on $port after stop") {
+            Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 250) }
         }
     }
 
