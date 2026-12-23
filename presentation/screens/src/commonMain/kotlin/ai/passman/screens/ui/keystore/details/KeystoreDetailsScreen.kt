@@ -130,6 +130,10 @@ fun KeystoreDetailsScreen(
 }
 
 internal fun keystoreDetailsDeleteMessage(keystoreName: String, keyAlias: String?): String {
-    val target = if (keyAlias != null) "key \"$keyAlias\"" else "keystore \"$keystoreName\""
-    return "Delete $target? This cannot be undone. Sync can restore this file from another device."
+    return if (keyAlias != null) {
+        "Delete key \"$keyAlias\" from this device? Sync copies whole keystore files, " +
+            "so it can bring this key back, or remove it from your other devices too."
+    } else {
+        "Delete keystore \"$keystoreName\" from this device? Sync can restore this file from another device."
+    }
 }

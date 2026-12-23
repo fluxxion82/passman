@@ -162,11 +162,10 @@ fun KeystoreHomeScreen(
 }
 
 internal fun keystoreHomeDeleteMessage(count: Int, selectedName: String?): String {
-    val target = if (count == 1 && selectedName != null) "\"$selectedName\"" else "$count keystores"
-    val warning = if (count == 1) {
-        "Sync can restore this file from another device."
+    return if (count == 1) {
+        val target = if (selectedName != null) "\"$selectedName\"" else "1 keystore"
+        "Delete $target from this device? Sync can restore this file from another device."
     } else {
-        "Sync can restore these files from another device."
+        "Delete $count keystores from this device? Sync can restore these files from another device."
     }
-    return "Delete $target? This cannot be undone. $warning"
 }
