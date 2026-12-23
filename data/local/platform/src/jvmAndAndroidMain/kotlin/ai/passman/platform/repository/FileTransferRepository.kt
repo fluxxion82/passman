@@ -76,7 +76,9 @@ import org.koin.mp.KoinPlatform
 import java.io.File
 import java.net.BindException
 import kotlin.uuid.Uuid
+import java.nio.file.DirectoryIteratorException
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption
 import java.security.Key
 
@@ -609,7 +611,7 @@ class FileTransferRepository internal constructor(
                 val caller = inboundSyncPolicy.trustedSender(callerPin)
                 val user = userPreferences.getUser() as AppUser.LoggedIn
                 val pgpDir = File("${platform.getLocalPath()}/pgp/${user.userName}")
-                if (!pgpDir.isDirectory || pgpDir.listFiles()?.isEmpty() != false) return@runCatching null
+                if (!hasPullSourceEntries(pgpDir)) return@runCatching null
 
                 val bundle = refuseIfBusy("pgp sync pull") { DirectoryBundler.bundle(pgpDir) }
                 inboundSyncPolicy.sealSyncPullResponse(caller, bundle, clientPublicKeyBytes)
@@ -628,7 +630,7 @@ class FileTransferRepository internal constructor(
                 val caller = inboundSyncPolicy.trustedSender(callerPin)
                 val user = userPreferences.getUser() as AppUser.LoggedIn
                 val keystoreDir = File("${platform.getLocalPath()}/keystore/${user.userName}")
-                if (!keystoreDir.isDirectory || keystoreDir.listFiles()?.isEmpty() != false) return@runCatching null
+                if (!hasPullSourceEntries(keystoreDir)) return@runCatching null
 
                 // Don't ship the user's primary login keystore to the peer.
                 val excluded = DirectoryBundler.syncExclusions(user.userName)
@@ -643,6 +645,22 @@ class FileTransferRepository internal constructor(
         }
         recordInbound(SyncOps.KEYSTORE, callerPin, isPush = false)
         return result
+    }
+
+    // Only absence at open or a confirmed empty listing counts as a successful no-content pull.
+    private fun hasPullSourceEntries(directory: File): Boolean {
+        val entries = try {
+            Files.newDirectoryStream(directory.toPath())
+        } catch (_: NoSuchFileException) {
+            return false
+        }
+        return entries.use {
+            try {
+                it.iterator().hasNext()
+            } catch (failure: DirectoryIteratorException) {
+                throw failure.cause ?: failure
+            }
+        }
     }
 
     override suspend fun executeReconcileAction(reconcileAction: ReconcileAction): Outcome<Unit> =
