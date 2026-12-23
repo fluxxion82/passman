@@ -46,14 +46,14 @@ class PgpAddKeyViewModelTest {
 
     @Test
     fun initialRsaLengths_offerOnly4096And3072() = runTest {
-        val vm = PgpAddKeyViewModel(createPgpKey, addPassword)
+        val vm = PgpAddKeyViewModel(createPgpKey, addPassword, mockk())
         runCurrent()
         assertEquals(listOf("4096", "3072"), vm.lengthOptions.value, "New RSA keys must start with only 4096 and 3072")
     }
 
     @Test
     fun onAlgorithmSelected_offersOnly4096And3072ForRsa() = runTest {
-        val vm = PgpAddKeyViewModel(createPgpKey, addPassword)
+        val vm = PgpAddKeyViewModel(createPgpKey, addPassword, mockk())
         val rsa = PgpKeyAlgorithm.entries.filter { it.name.startsWith("RSA") }
         assertTrue(rsa.isNotEmpty(), "The new key form must offer RSA")
         val options = rsa.associateWith { algorithm ->
@@ -78,7 +78,7 @@ class PgpAddKeyViewModelTest {
             Outcome.Error("boom", PgpFailure.GeneralPgpError("boom"))
         }
 
-        val vm = PgpAddKeyViewModel(createPgpKey = createPgpKey, addPassword = addPassword)
+        val vm = PgpAddKeyViewModel(createPgpKey = createPgpKey, addPassword = addPassword, copyToClipboard = mockk())
         vm.onCreateSubkeyClick()
         vm.onCreateSubkeyClick()
         runCurrent()

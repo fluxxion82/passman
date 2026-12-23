@@ -1,6 +1,7 @@
 package ai.passman.screens.ui.pgp
 
 import ai.passman.domain.base.model.Outcome
+import ai.passman.domain.password.AddPassword
 import ai.passman.domain.pgp.AddSubKey
 import ai.passman.domain.pgp.CreatePgpKeyPair
 import ai.passman.domain.pgp.GetPgpKey
@@ -11,6 +12,7 @@ import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.SubKeyAction
 import ai.passman.domain.pgp.model.UserId
 import ai.passman.domain.pgp.model.UserIdAction
+import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.screens.ui.pgp.keys.AddPgpKeyScreen
 import ai.passman.screens.ui.pgp.keys.AddSubKeyScreen
 import ai.passman.screens.ui.pgp.keys.ModifySubKeyScreen
@@ -24,6 +26,7 @@ import ai.passman.viewmodel.pgp.userid.remove.RemoveUserIdViewModel
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ComposeUiTest
@@ -33,30 +36,129 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isToggleable
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.text.AnnotatedString
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 
 @OptIn(ExperimentalTestApi::class)
 class PgpCreationScreenTest {
     @Test
+    fun addPgpKey_unconfirmedSaveRequiresAcknowledgementEvenAfterEscape() = runComposeUiTest {
+        val create = mockk<CreatePgpKeyPair>()
+        val add = mockk<AddPassword>()
+        coEvery { create(any()) } returns Outcome.Success("created")
+        coEvery { add(any()) } returns false
+        val clipboard = mockk<CopyToClipboard>()
+        val copied = mutableListOf<String>()
+        coEvery { clipboard(capture(copied)) } returns Unit
+        val vm = PgpAddKeyViewModel(create, add, clipboard)
+        val host = SnackbarHostState()
+        val nav = openForm { AddPgpKeyScreen(it, host, vm) }
+
+        onNodeWithContentDescription("generate new password").performClick()
+        onNodeWithText("Create Key").performClick()
+        onNodeWithText("Keep your generated password").assertIsDisplayed()
+        onNodeWithText("I have kept it").requestFocus().performKeyInput { pressKey(Key.Escape) }
+        onNodeWithText("Keep your generated password").assertDoesNotExist()
+        runOnIdle { assertEquals("form", nav.currentDestination?.route, "Escape must cancel only the prompt") }
+        coVerify(exactly = 0) { create(any()) }
+
+        field("Password").performTextReplacement("")
+        submitKeyWithSave()
+        onNodeWithText("Keep your generated password").assertIsDisplayed()
+        onNodeWithText("I have kept it").performClick()
+        onNodeWithText("Password save unconfirmed").assertIsDisplayed()
+        onNodeWithText("Cancel").assertDoesNotExist()
+        onNodeWithText("Copy").assertIsDisplayed().performClick()
+        runOnIdle { assertTrue(copied.single() == "key passphrase", "Copy must use the submitted password") }
+        onNodeWithText("I have kept it").requestFocus().performKeyInput { pressKey(Key.Escape) }
+        onNodeWithText("Password save unconfirmed").assertIsDisplayed()
+        runOnIdle { assertEquals("form", nav.currentDestination?.route, "Escape must keep the form open") }
+
+        onNodeWithText("I have kept it").performClick()
+        onNodeWithText("Password save unconfirmed").assertDoesNotExist()
+        runOnIdle { assertEquals("keys", nav.currentDestination?.route) }
+        coVerify(exactly = 1) { create(any()) }
+        coVerify(exactly = 1) { add(any()) }
+    }
+
+    @Test
+    fun addPgpKey_copyFailureExplainsHowToKeepPasswordUntilCopySucceeds() = runComposeUiTest {
+        val create = mockk<CreatePgpKeyPair>()
+        val add = mockk<AddPassword>()
+        val clipboard = mockk<CopyToClipboard>()
+        coEvery { create(any()) } returns Outcome.Success("created")
+        coEvery { add(any()) } returns false
+        coEvery { clipboard(any()) } throws IllegalStateException("Clipboard busy") andThen Unit
+        val vm = PgpAddKeyViewModel(create, add, clipboard)
+        val host = SnackbarHostState()
+        val nav = openForm { AddPgpKeyScreen(it, host, vm) }
+
+        submitKeyWithSave()
+        val notice = "Copy failed. Use the eye button to show the password and write it down."
+        onNodeWithText("Copy").performClick()
+        onNodeWithText(notice).assertIsDisplayed()
+        onNodeWithText("Password save unconfirmed").assertIsDisplayed()
+        onNodeWithText("Copy").performClick()
+        onNodeWithText(notice).assertDoesNotExist()
+        onNodeWithText("Password save unconfirmed").assertIsDisplayed()
+        runOnIdle { assertEquals("form", nav.currentDestination?.route) }
+    }
+
+    @Test
+    fun addPgpKey_poppingFormCancelsCreationWithoutInsertion() = runComposeUiTest {
+        val create = mockk<CreatePgpKeyPair>()
+        val add = mockk<AddPassword>()
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        coEvery { create(any()) } coAnswers {
+            started.complete(Unit)
+            try {
+                awaitCancellation()
+            } finally {
+                cancelled.complete(Unit)
+            }
+        }
+        coEvery { add(any()) } returns true
+        val host = SnackbarHostState()
+        val nav = openForm { AddPgpKeyScreen(it, host, viewModel { PgpAddKeyViewModel(create, add, mockk()) }) }
+
+        submitKeyWithSave()
+        waitUntil(timeoutMillis = 10_000L) { started.isCompleted }
+        runOnIdle { nav.popBackStack() }
+        waitForIdle()
+        waitUntil(timeoutMillis = 10_000L) { cancelled.isCompleted }
+        runOnIdle { assertEquals("keys", nav.currentDestination?.route) }
+        coVerify(exactly = 0) { add(any()) }
+    }
+
+    @Test
     fun addPgpKey_keepsFormAfterErrorSnackbarDismissal() = runComposeUiTest {
         val create = mockk<CreatePgpKeyPair>()
         coEvery { create.invoke(any()) } returns Outcome.Error("Disk full", PgpFailure.GeneralPgpError("Disk full"))
-        val vm = PgpAddKeyViewModel(create, mockk())
+        val vm = PgpAddKeyViewModel(create, mockk(), mockk())
         val host = SnackbarHostState()
         val nav = openForm { AddPgpKeyScreen(it, host, vm) }
 
@@ -208,7 +310,7 @@ class PgpCreationScreenTest {
         val create = mockk<CreatePgpKeyPair>()
         val result = CompletableDeferred<Outcome<String>>()
         coEvery { create(any()) } coAnswers { result.await() }
-        val vm = PgpAddKeyViewModel(create, mockk())
+        val vm = PgpAddKeyViewModel(create, mockk(), mockk())
         val host = SnackbarHostState()
         openForm { AddPgpKeyScreen(it, host, vm) }
 
@@ -253,7 +355,7 @@ class PgpCreationScreenTest {
     fun addPgpKey_editClearsTheErrorSnackbar() = runComposeUiTest {
         val create = mockk<CreatePgpKeyPair>()
         coEvery { create(any()) } returns Outcome.Error("Disk full", PgpFailure.GeneralPgpError("Disk full"))
-        val vm = PgpAddKeyViewModel(create, mockk())
+        val vm = PgpAddKeyViewModel(create, mockk(), mockk())
         val host = SnackbarHostState()
         openForm { AddPgpKeyScreen(it, host, vm) }
 
@@ -267,7 +369,7 @@ class PgpCreationScreenTest {
     fun addPgpKey_partialWriteDisablesCreationUntilIdentityChanges() = runComposeUiTest {
         val create = mockk<CreatePgpKeyPair>()
         coEvery { create(any()) } returns Outcome.Error("Public file missing", PgpFailure.PublicKeyFileNotWritten)
-        val vm = PgpAddKeyViewModel(create, mockk())
+        val vm = PgpAddKeyViewModel(create, mockk(), mockk())
         val host = SnackbarHostState()
         val nav = openForm { AddPgpKeyScreen(it, host, vm) }
 
@@ -279,6 +381,13 @@ class PgpCreationScreenTest {
         }
         field("Name").performTextInput("New identity")
         onNodeWithText("Create Key").assertIsEnabled()
+    }
+
+    private fun ComposeUiTest.submitKeyWithSave() {
+        field("Password").performTextInput("key passphrase")
+        // Expiration is the first checkbox, saving the password is the second.
+        onAllNodes(isToggleable())[1].performClick()
+        onNodeWithText("Create Key").performClick()
     }
 
     private fun keyLookup(): GetPgpKey {

@@ -96,7 +96,7 @@ class PgpAddKeySubmissionTest {
     fun createPgpKey_clearsLoadingWhenCreationThrows() = runTest {
         val createPgpKey = mockk<CreatePgpKeyPair>()
         coEvery { createPgpKey.invoke(any()) } throws CreationFailure()
-        val vm = PgpAddKeyViewModel(createPgpKey, mockk())
+        val vm = PgpAddKeyViewModel(createPgpKey, mockk(), mockk())
         runCurrent()
 
         submitInChildScope(vm, vm::onCreateSubkeyClick)
@@ -112,7 +112,7 @@ class PgpAddKeySubmissionTest {
         val create = mockk<CreatePgpKeyPair>()
         val message = "Key created, public file missing"
         coEvery { create(any()) } returns Outcome.Error(message, PgpFailure.PublicKeyFileNotWritten)
-        val vm = PgpAddKeyViewModel(create, mockk())
+        val vm = PgpAddKeyViewModel(create, mockk(), mockk())
         vm.onNameChange("Ada")
         vm.onEmailChange("ada@example.com")
         vm.onReGenPass()
@@ -121,10 +121,11 @@ class PgpAddKeySubmissionTest {
         assertTrue(generated.isNotEmpty(), "The form should contain a generated password before creation")
 
         vm.onCreateSubkeyClick()
+        vm.confirmCredentialPrompt(checkNotNull(vm.credentialPrompt.value))
         runCurrent()
         assertEquals(ErrorMessage(message), vm.navigation.tryReceive().getOrNull(), "The partial write must be reported")
         assertNull(vm.navigation.tryReceive().getOrNull(), "The generated password must remain accessible on the form")
-        assertEquals(generated, vm.password.value, "A missing public file must preserve the generated password")
+        assertTrue(generated == vm.password.value, "A missing public file must preserve the generated password")
         assertFalse(vm.isLoading.value, "The key has finished generating")
         assertTrue(vm.creationBlocked.value, "An existing key must disable duplicate creation")
 
@@ -133,7 +134,7 @@ class PgpAddKeySubmissionTest {
         vm.onAlgorithmSelected(PgpKeyAlgorithm.RSA_ENCRYPT)
         vm.onLengthSelected("3072")
         vm.onExpirationEnabled(true)
-        vm.onPasswordChanged("edited")
+        vm.onPasswordTyped("edited")
         runCurrent()
         vm.onCreateSubkeyClick()
         runCurrent()
@@ -143,6 +144,7 @@ class PgpAddKeySubmissionTest {
         vm.onNameChange("Alice")
         runCurrent()
         vm.onCreateSubkeyClick()
+        vm.confirmCredentialPrompt(checkNotNull(vm.credentialPrompt.value))
         runCurrent()
         vm.onEmailChange("alice@example.com")
         runCurrent()

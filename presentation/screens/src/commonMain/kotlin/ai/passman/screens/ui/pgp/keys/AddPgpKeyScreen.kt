@@ -1,9 +1,12 @@
 package ai.passman.screens.ui.pgp.keys
 
+import ai.passman.design.dialog.CredentialDialog
+import ai.passman.design.dialog.DialogCredential
 import ai.passman.design.pgp.AddPgpKeyContent
 import ai.passman.domain.pgp.model.PgpKeyAlgorithm
 import ai.passman.viewvo.navigation.Back
 import ai.passman.viewvo.navigation.ErrorMessage
+import ai.passman.viewmodel.credential.CredentialPrompt
 import ai.passman.viewmodel.pgp.keys.PgpAddKeyViewModel
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.*
@@ -37,6 +40,40 @@ fun AddPgpKeyScreen(navController: NavController, snackbarHostState: SnackbarHos
     val isLoading by presenter.isLoading.collectAsState()
     val creationBlocked by presenter.creationBlocked.collectAsState()
 
+    val credentialPrompt by presenter.credentialPrompt.collectAsState()
+    credentialPrompt?.let { prompt ->
+        val keep = prompt is CredentialPrompt.KeepBeforeCreating
+        val message = when (prompt) {
+            is CredentialPrompt.KeepBeforeCreating ->
+                "You used the password generator on this form. Copy the current password and paste it somewhere safe now. " +
+                    "The clipboard may be cleared after a short time. If the app locks or this screen closes " +
+                    "before the password is saved, Passman cannot show it again."
+            is CredentialPrompt.SaveUnconfirmed -> if (prompt.saveAttempted) {
+                "${prompt.publicationMessage} Passman could not confirm that the password reached your password list. " +
+                    "It may or may not be there. Check the list before adding it by hand."
+            } else {
+                "${prompt.publicationMessage} The password was not added to your password list."
+            }
+        }
+        key(prompt) {
+            val copyFailed by presenter.copyFailed.collectAsState()
+            CredentialDialog(
+                title = when {
+                    keep -> "Keep your generated password"
+                    (prompt as? CredentialPrompt.SaveUnconfirmed)?.saveAttempted == false -> "Password not saved"
+                    else -> "Password save unconfirmed"
+                },
+                message = message,
+                credentials = prompt.credentials.map { DialogCredential(it.label, it.value) },
+                copyFailed = copyFailed,
+                confirmLabel = "I have kept it",
+                onConfirm = { presenter.confirmCredentialPrompt(prompt) },
+                onCopy = presenter::copyCredential,
+                onCancel = if (keep) presenter::cancelCredentialPrompt else null,
+            )
+        }
+    }
+
     fun <T> onEdit(change: (T) -> Unit): (T) -> Unit = { value ->
         errorJob?.cancel()
         change(value)
@@ -67,7 +104,7 @@ fun AddPgpKeyScreen(navController: NavController, snackbarHostState: SnackbarHos
         onDateSelected = onEdit(presenter::onDateSelected),
         onAlgorithmSelected = onEdit(presenter::onAlgorithmSelected),
         onLengthSelected = onEdit(presenter::onLengthSelected),
-        onPasswordChange = onEdit(presenter::onPasswordChanged),
+        onPasswordChange = onEdit(presenter::onPasswordTyped),
         onReGenPass = {
             errorJob?.cancel()
             presenter.onReGenPass()

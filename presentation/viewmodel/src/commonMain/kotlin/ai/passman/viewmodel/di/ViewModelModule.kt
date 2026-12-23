@@ -177,7 +177,7 @@ val viewModelModule = module {
             importDeveloperKey = get(),
         )
     }
-    viewModel { PgpAddKeyViewModel(createPgpKey = get(), addPassword = get()) }
+    viewModel { PgpAddKeyViewModel(createPgpKey = get(), addPassword = get(), copyToClipboard = get()) }
     viewModel { params ->
         PgpCryptViewModel(
             keyId = params[0],

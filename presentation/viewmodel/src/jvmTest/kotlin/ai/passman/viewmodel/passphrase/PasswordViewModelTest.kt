@@ -211,11 +211,12 @@ class PasswordViewModelTest {
         val vm = PgpAddKeyViewModel(
             createPgpKey = mockk(relaxed = true),
             addPassword = mockk(relaxed = true),
+            copyToClipboard = mockk(relaxed = true),
         )
 
         vm.onReGenPass()
         runCurrent()
-        vm.onPasswordChanged("")
+        vm.onPasswordTyped("")
         runCurrent()
         vm.onReGenPass()
         runCurrent()
