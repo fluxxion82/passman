@@ -2,6 +2,8 @@ package ai.passman.repo.repositories
 
 import ai.passman.cache.KeyCacheManager
 import ai.passman.crypto.jca.BouncyCastleRegistry
+import ai.passman.crypto.vault.PasswordVaultCipher
+import ai.passman.crypto.vault.VaultSession
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.crypto.model.CryptAction
 import ai.passman.domain.crypto.model.EncryptedData
@@ -13,6 +15,7 @@ import ai.passman.platform.transfer.KeystoreTransferService
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.repo.Platform
 import ai.passman.repo.di.KEYSTORE_CACHE
+import ai.passman.repo.di.VAULT_SESSION_HANDLE
 import ai.passman.domain.base.CoroutinesContextFacade
 import ai.passman.domain.base.DefaultContextFacade
 import ai.passman.domain.base.model.Outcome
@@ -38,6 +41,7 @@ import java.security.KeyStore
 import java.security.SignatureException
 import java.util.Base64
 import java.util.Date
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
@@ -80,12 +84,22 @@ import org.bouncycastle.pkcs.jcajce.JcePKCS12MacCalculatorBuilder
 import org.koin.core.context.startKoin
 import org.koin.core.context.stopKoin
 import org.koin.core.qualifier.named
+import org.koin.core.scope.Scope
 import org.koin.dsl.module
+import org.koin.dsl.onClose
+import org.koin.mp.KoinPlatform
 
 class LocalKeystoreRepositoryTest {
+    private companion object {
+        // The repository only checks for a binding. Once wiped, this marker cannot do vault work.
+        val sessionMarker = PasswordVaultCipher().createSession("repository-test").sessionKey
+    }
+
     private lateinit var localDir: File
     private lateinit var keystoreDir: File
     private lateinit var repository: LocalKeystoreRepository
+    private val preferences = FakePreferences()
+    private lateinit var sessionScope: Scope
 
     private val keystoreName = "test.pfx"
     private val keystorePassword = "keystore-password"
@@ -99,13 +113,17 @@ class LocalKeystoreRepositoryTest {
     }
 
     private class FakePreferences(private val userName: String = "alice") : UserPreferences {
+        private var sessionId = "keystore-repository-test"
+
         override suspend fun getUser(): AppUser = AppUser.LoggedIn(userName, Password("password", "salt"))
         override suspend fun upsert(user: AppUser) = Unit
         override suspend fun getStoredCredentials(username: String): Password? = null
         override suspend fun getUserState(): UserState? = null
         override suspend fun setUserState(state: UserState) = Unit
-        override suspend fun getSessionId(): String = "keystore-repository-test"
-        override suspend fun clear() = Unit
+        override suspend fun getSessionId(): String = sessionId
+        override suspend fun clear() {
+            sessionId = UUID.randomUUID().toString()
+        }
     }
 
     private class FakeTransferService : KeystoreTransferService {
@@ -137,18 +155,36 @@ class LocalKeystoreRepositoryTest {
         startKoin {
             modules(
                 module {
+                    scope(named("sessionScope")) {
+                        scoped(named(VAULT_SESSION_HANDLE)) { VaultSession() } onClose { it?.destroy() }
+                    }
                     scope(named("keystoreCacheScope")) {
                         scoped(named(KEYSTORE_CACHE)) { KeyCacheManager() }
                     }
                 },
             )
         }
+        runBlocking { startSession() }
         repository = repositoryWith(client)
+    }
+
+    private suspend fun openSessionScope() = KoinPlatform.getKoin()
+        .getOrCreateScope("session-${preferences.getSessionId()}", named("sessionScope"))
+
+    private suspend fun startSession() {
+        sessionScope = openSessionScope()
+        sessionScope.get<VaultSession>(named(VAULT_SESSION_HANDLE)).bind(sessionMarker)
+    }
+
+    private suspend fun endSession() {
+        sessionScope.close()
+        preferences.clear()
+        repository.clearKeyStore()
     }
 
     private fun repositoryWith(
         client: KeystoreClient,
-        userPreferences: UserPreferences = FakePreferences(),
+        userPreferences: UserPreferences = preferences,
         contexts: CoroutinesContextFacade = DefaultContextFacade(),
     ) = LocalKeystoreRepository(
         platform = FakePlatform(localDir),
@@ -541,6 +577,75 @@ class LocalKeystoreRepositoryTest {
         assertIs<KeystoreLookup.Found>(repository.loadKeystore(keystoreDir.absolutePath, keystoreName))
 
         assertIs<Outcome.Error>(repository.getAliases(keystoreDir.absolutePath, keystoreName, keystorePassword))
+        assertStoreUnloaded()
+    }
+
+    @Test
+    fun loadKeystore_afterLogoutDoesNotAllowUnlocking() = runBlocking {
+        loadAliases()
+        endSession()
+
+        repository.loadKeystore(keystoreDir.absolutePath, keystoreName)
+
+        assertUnlockRefused()
+    }
+
+    @Test
+    fun loadKeystore_afterNewLoginAllowsUnlockingAgain() = runBlocking {
+        loadAliases()
+        endSession()
+        repository.loadKeystore(keystoreDir.absolutePath, keystoreName)
+
+        startSession()
+
+        loadAliases()
+        assertRsaTextRoundTrip()
+    }
+
+    @Test
+    fun loadKeystore_startedWhileSignedOutCannotUnlockAfterLogin() = runBlocking {
+        repository = repositoryWith(
+            JvmKeyStoreClient(),
+            object : UserPreferences by preferences {
+                override suspend fun getUser(): AppUser = preferences.getUser().also { startSession() }
+            },
+        )
+        endSession()
+
+        repository.loadKeystore(keystoreDir.absolutePath, keystoreName)
+
+        assertNotNull(sessionScope.get<VaultSession>(named(VAULT_SESSION_HANDLE)).current)
+        assertUnlockRefused()
+    }
+
+    @Test
+    fun getAliases_scopeClosedDuringReadLeavesNothingLoaded() = runBlocking {
+        val session = sessionScope.get<VaultSession>(named(VAULT_SESSION_HANDLE))
+        afterStoreRead { sessionScope.close() }
+        assertIs<KeystoreLookup.Found>(repository.loadKeystore(keystoreDir.absolutePath, keystoreName))
+
+        repository.getAliases(keystoreDir.absolutePath, keystoreName, keystorePassword)
+
+        assertNull(session.current)
+        assertStoreUnloaded()
+    }
+
+    @Test
+    fun loadKeystore_unboundSessionDoesNotAllowUnlocking() = runBlocking {
+        endSession()
+        val session = openSessionScope().get<VaultSession>(named(VAULT_SESSION_HANDLE))
+        assertNull(session.current)
+
+        repository.loadKeystore(keystoreDir.absolutePath, keystoreName)
+
+        assertUnlockRefused()
+    }
+
+    private suspend fun assertUnlockRefused() {
+        assertEquals(
+            Outcome.Error("no longer in keystore session", KeystoreFailure.GetAliasesFailure),
+            repository.getAliases(keystoreDir.absolutePath, keystoreName, keystorePassword),
+        )
         assertStoreUnloaded()
     }
 

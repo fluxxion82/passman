@@ -5,6 +5,7 @@ import ai.passman.crypto.CryptoKey
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.crypto.io.ArtifactDirectoryLock
 import ai.passman.crypto.io.DurableFiles
+import ai.passman.crypto.vault.VaultSession
 import ai.passman.keystore.KeystoreClient
 import ai.passman.keystore.exception.KeystoreAliasConflict
 import ai.passman.keystore.model.Keystore
@@ -18,6 +19,7 @@ import ai.passman.repo.withStagedOutputFile
 import ai.passman.repo.di.KEYSTORE_CACHE
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY_HANDLE
+import ai.passman.repo.di.VAULT_SESSION_HANDLE
 import ai.passman.cache.di.passmanSessionScope
 import ai.passman.logging.KLogger
 import ai.passman.domain.base.CoroutinesContextFacade
@@ -107,10 +109,10 @@ class LocalKeystoreRepository(
         }
     }
 
-    // Overlapping unlocks return their own aliases, but a newer completed unlock or a clear prevents publication.
-    // Only logout or idle lock revokes permission to unlock until a store is found again.
+    // A lookup enables unlocking only for the login that started it. Overlapping unlocks return their
+    // own aliases, but a newer completed unlock, a clear or the end of that login prevents publication.
     private val sessionLock = Any()
-    private var unlockAllowed = false
+    private var unlockSessionId: String? = null
     private var clears = 0L
     private var activeSession: KeystoreSession? = null
     private var lastIssued = 0L
@@ -382,14 +384,24 @@ class LocalKeystoreRepository(
         }
     }
 
+    // Login and signup bind this key last. Logout closes the scope before clearing this repository.
+    private fun isSessionLive(id: String): Boolean {
+        val scope = KoinPlatform.getKoin().getScopeOrNull("session-$id") ?: return false
+        return scope.getOrNull<VaultSession>(named(VAULT_SESSION_HANDLE))?.current != null
+    }
+
     override suspend fun loadKeystore(path: String, name: String): KeystoreLookup {
         val clearsBefore = synchronized(sessionLock) { clears }
+        val sessionId = userPreferences.getSessionId().takeIf(::isSessionLive)
         return withContext(coroutinesContextFacade.io) {
             val stores = listKeystores() ?: return@withContext KeystoreLookup.Unavailable
             val found = stores.find { it.path == path && it.name == name }
                 ?: return@withContext KeystoreLookup.Absent
-            // A lookup that logout or the idle lock overtook must not allow unlocking again.
-            synchronized(sessionLock) { if (clears == clearsBefore) unlockAllowed = true }
+            synchronized(sessionLock) {
+                if (sessionId != null && clears == clearsBefore && isSessionLive(sessionId)) {
+                    unlockSessionId = sessionId
+                }
+            }
             KeystoreLookup.Found(found)
         }
     }
@@ -434,11 +446,12 @@ class LocalKeystoreRepository(
     }
 
     override suspend fun getAliases(path: String, keystoreName: String, password: String): Outcome<List<KeystoreKey>> {
-        val ticket = synchronized(sessionLock) {
-            if (!unlockAllowed) {
+        val (sessionId, ticket) = synchronized(sessionLock) {
+            val id = unlockSessionId
+            if (id == null || !isSessionLive(id)) {
                 return Outcome.Error("no longer in keystore session", KeystoreFailure.GetAliasesFailure)
             }
-            ++lastIssued
+            id to ++lastIssued
         }
         return withContext(coroutinesContextFacade.io) {
             val file = File(path, keystoreName)
@@ -462,6 +475,7 @@ class LocalKeystoreRepository(
                     ensureActive()
                     lastSettled = ticket
                     when {
+                        !isSessionLive(sessionId) -> replaceSession(null)
                         keyStore == null -> replaceSession(null)
                         before == null || before != after -> closeIfFileChanged()
                         else -> replaceSession(KeystoreSession(path, keystoreName, before, keyStore, entries))
@@ -1002,7 +1016,7 @@ class LocalKeystoreRepository(
 
     override fun clearKeyStore() {
         synchronized(sessionLock) {
-            unlockAllowed = false
+            unlockSessionId = null
             clears++
             lastSettled = lastIssued
             replaceSession(null)

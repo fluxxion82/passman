@@ -21,6 +21,7 @@ import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import ai.passman.platform.transfer.KeystoreTransferService
 import ai.passman.repo.Platform
+import ai.passman.repo.di.VAULT_SESSION_HANDLE
 import ai.passman.repo.di.jvmRepoModule
 import ai.passman.repo.di.toolsModule
 import ai.passman.viewmodel.base.BaseViewModel
@@ -31,6 +32,7 @@ import io.mockk.coEvery
 import io.mockk.mockk
 import java.io.File
 import java.nio.file.Files
+import java.util.UUID
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -48,18 +50,22 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.koin.core.context.startKoin
 import org.koin.core.context.stopKoin
+import org.koin.core.qualifier.named
+import org.koin.core.scope.Scope
 import org.koin.dsl.module
 
 // The desktop app gets the AndroidX ViewModel superclass only at runtime.
-class KeystoreToolsAfterAddKeyTest {
-    private val password = "keystore-password"
-    private val rsaAlias = "rsa-key"
-    private val contexts = DefaultContextFacade()
-    private val events = InMemoryKeystoreEventPersistence(contexts)
+abstract class KeystoreDetailsTestFixture {
+    protected val password = "keystore-password"
+    protected val rsaAlias = "rsa-key"
+    protected val contexts = DefaultContextFacade()
+    protected val events = InMemoryKeystoreEventPersistence(contexts)
     private val viewModelJobs = mutableListOf<Job>()
     private lateinit var localDir: File
-    private lateinit var repository: KeystoreRepository
-    private lateinit var store: KeyStoreInfo
+    protected lateinit var preferences: UserPreferences
+    protected lateinit var sessionScope: Scope
+    protected lateinit var repository: KeystoreRepository
+    protected lateinit var store: KeyStoreInfo
 
     @BeforeTest
     fun setUp() = runBlocking {
@@ -67,8 +73,11 @@ class KeystoreToolsAfterAddKeyTest {
         val platform = object : Platform() {
             override fun getLocalPath(): String = localDir.absolutePath
         }
-        val preferences = mockk<UserPreferences> {
+        var sessionId = "keystore-tools"
+        preferences = mockk<UserPreferences> {
             coEvery { getUser() } returns AppUser.LoggedIn("alice", Password("hash", "salt"))
+            coEvery { getSessionId() } answers { sessionId }
+            coEvery { clear() } answers { sessionId = UUID.randomUUID().toString() }
         }
         val koin = startKoin {
             modules(
@@ -82,6 +91,8 @@ class KeystoreToolsAfterAddKeyTest {
                 },
             )
         }.koin
+        sessionScope = koin.createScope("session-${preferences.getSessionId()}", named("sessionScope"))
+        bindVaultSession()
         repository = koin.get()
         val request = CreateKeyStore.CreateRequest(
             keystoreName = "test",
@@ -94,6 +105,17 @@ class KeystoreToolsAfterAddKeyTest {
         store = assertIs<Outcome.Success<KeyStoreInfo>>(repository.createKeyStore(request)).value
     }
 
+    // The desktop app only sees the vault classes at runtime, so resolve the toolsModule bindings by class.
+    private fun bindVaultSession() {
+        val cipherType = Class.forName("ai.passman.crypto.vault.VaultCipher")
+        val cipher = sessionScope.get<Any>(cipherType.kotlin)
+        val created = cipherType.getMethod("createSession", String::class.java).invoke(cipher, "desktop-test")
+        val key = created.javaClass.getMethod("getSessionKey").invoke(created)
+        val sessionType = Class.forName("ai.passman.crypto.vault.VaultSession")
+        val session = sessionScope.get<Any>(sessionType.kotlin, named(VAULT_SESSION_HANDLE))
+        sessionType.getMethod("bind", key.javaClass).invoke(session, key)
+    }
+
     @AfterTest
     fun tearDown() {
         runBlocking { viewModelJobs.forEach { it.cancelAndJoin() } }
@@ -101,6 +123,32 @@ class KeystoreToolsAfterAddKeyTest {
         localDir.deleteRecursively()
     }
 
+    protected fun trackScope(viewModel: BaseViewModel): Job {
+        return viewModel.viewModelScope.coroutineContext.job.also { viewModelJobs.add(it) }
+    }
+
+    protected suspend fun unlockDetails(aliasesRepository: KeystoreRepository = repository): String {
+        val details = KeystoreDetailsViewModel(
+            keystorePath = store.path,
+            keystoreName = store.name,
+            getKeystore = GetKeystore(repository, events),
+            getKeystoreAliases = GetKeystoreAliases(aliasesRepository),
+            deleteKeystore = mockk(relaxed = true),
+            deleteKeystoreKey = mockk(relaxed = true),
+            shareFile = mockk(relaxed = true),
+        )
+        trackScope(details)
+        details.onPasswordChanged(password)
+        withTimeout(60_000) { details.keyStoreName.first { it == store.name } }
+        withTimeout(60_000) { details.keyStorePassword.first { it == password } }
+        details.onPasswordEntered()
+        val alias = withTimeout(60_000) { details.keyAliasList.first { it.isNotEmpty() } }.single().keyAlias
+        assertEquals(rsaAlias, alias)
+        return alias
+    }
+}
+
+class KeystoreToolsAfterAddKeyTest : KeystoreDetailsTestFixture() {
     @Test
     fun toolsKeepRsaActionsAfterRejectedAliasAddition() = runBlocking {
         val alias = openAddKeyFromDetails()
@@ -143,23 +191,8 @@ class KeystoreToolsAfterAddKeyTest {
     }
 
     private suspend fun openAddKeyFromDetails(): String {
+        val alias = unlockDetails()
         val getKeystore = GetKeystore(repository, events)
-        val details = KeystoreDetailsViewModel(
-            keystorePath = store.path,
-            keystoreName = store.name,
-            getKeystore = getKeystore,
-            getKeystoreAliases = GetKeystoreAliases(repository),
-            deleteKeystore = mockk(relaxed = true),
-            deleteKeystoreKey = mockk(relaxed = true),
-            shareFile = mockk(relaxed = true),
-        )
-        trackScope(details)
-        details.onPasswordChanged(password)
-        withTimeout(60_000) { details.keyStorePassword.first { it == password } }
-        details.onPasswordEntered()
-        val alias = withTimeout(60_000) { details.keyAliasList.first { it.isNotEmpty() } }.single().keyAlias
-        assertEquals(rsaAlias, alias)
-
         val request = GetKeystore.GetKeystoreRequest(store.path, store.name)
         assertIs<KeystoreLookup.Found>(withTimeout(60_000) { getKeystore(request).first() })
         return alias
@@ -193,9 +226,5 @@ class KeystoreToolsAfterAddKeyTest {
         assertEquals(CryptAction.entries.toSet(), tools.availableActions.value.toSet())
         assertFalse(tools.isError.value)
         assertNull(tools.errorMessage.value)
-    }
-
-    private fun trackScope(viewModel: BaseViewModel): Job {
-        return viewModel.viewModelScope.coroutineContext.job.also { viewModelJobs.add(it) }
     }
 }

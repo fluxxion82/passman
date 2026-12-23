@@ -2,6 +2,8 @@ package ai.passman.repo.keystore
 
 import ai.passman.cache.KeyCacheManager
 import ai.passman.crypto.jca.BouncyCastleRegistry
+import ai.passman.crypto.vault.PasswordVaultCipher
+import ai.passman.crypto.vault.VaultSession
 import ai.passman.domain.base.DefaultContextFacade
 import ai.passman.domain.base.catchingCancellable
 import ai.passman.domain.base.model.Outcome
@@ -23,6 +25,7 @@ import ai.passman.keystore.KeyService
 import ai.passman.platform.transfer.KeystoreTransferService
 import ai.passman.repo.Platform
 import ai.passman.repo.di.KEYSTORE_CACHE
+import ai.passman.repo.di.VAULT_SESSION_HANDLE
 import ai.passman.repo.keystore.Pkcs12Fixtures.ENTRY_PASSWORD
 import ai.passman.repo.keystore.Pkcs12Fixtures.STORE_PASSWORD
 import ai.passman.repo.keystore.Pkcs12Fixtures.WRONG_PASSWORD
@@ -45,9 +48,15 @@ import org.koin.core.context.startKoin
 import org.koin.core.context.stopKoin
 import org.koin.core.qualifier.named
 import org.koin.dsl.module
+import org.koin.dsl.onClose
 
 // Desktop/JVM only. This table records alias listing and key recovery after creation without endorsing the defects.
 class KeystoreCreationReopenCharacterizationTest {
+    private companion object {
+        // A wiped key still serves as a binding marker because these tests never use it for vault work.
+        val sessionMarker = PasswordVaultCipher().createSession("reopen-test").sessionKey
+    }
+
     private lateinit var root: File
     private lateinit var cache: KeyCacheManager
     private val client = JvmKeyStoreClient()
@@ -245,15 +254,22 @@ class KeystoreCreationReopenCharacterizationTest {
     @BeforeTest
     fun setUp() {
         root = Files.createTempDirectory("keystore-reopen").toFile()
-        startKoin {
+        val koin = startKoin {
             modules(
                 module {
+                    scope(named("sessionScope")) {
+                        scoped(named(VAULT_SESSION_HANDLE)) { VaultSession() } onClose { it?.destroy() }
+                    }
                     scope(named("keystoreCacheScope")) {
                         scoped(named(KEYSTORE_CACHE)) { KeyCacheManager().also { cache = it } }
                     }
                 },
             )
-        }
+        }.koin
+        val sessionId = runBlocking { FakePreferences.getSessionId() }
+        koin.createScope("session-$sessionId", named("sessionScope"))
+            .get<VaultSession>(named(VAULT_SESSION_HANDLE))
+            .bind(sessionMarker)
     }
 
     @AfterTest
