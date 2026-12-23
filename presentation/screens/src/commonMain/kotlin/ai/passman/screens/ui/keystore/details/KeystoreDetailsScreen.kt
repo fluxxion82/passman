@@ -88,11 +88,7 @@ fun KeystoreDetailsScreen(
             val keyTarget = keyToDelete
             ConfirmDeleteDialog(
                 title = if (keyTarget != null) "Delete key?" else "Delete keystore?",
-                message = if (keyTarget != null) {
-                    "Delete key \"${keyTarget.keyAlias}\"? This cannot be undone."
-                } else {
-                    "Delete keystore \"$keyStoreName\"? This cannot be undone."
-                },
+                message = keystoreDetailsDeleteMessage(keyStoreName, keyTarget?.keyAlias),
                 onConfirm = {
                     keyTarget?.let { presenter.onDeleteKeyClick(it) }
                         ?: presenter.onDeleteKeystoreClicked()
@@ -131,4 +127,9 @@ fun KeystoreDetailsScreen(
             onToolsClicked = presenter::onKeyToolsClick,
         )
     }
+}
+
+internal fun keystoreDetailsDeleteMessage(keystoreName: String, keyAlias: String?): String {
+    val target = if (keyAlias != null) "key \"$keyAlias\"" else "keystore \"$keystoreName\""
+    return "Delete $target? This cannot be undone. Sync can restore this file from another device."
 }

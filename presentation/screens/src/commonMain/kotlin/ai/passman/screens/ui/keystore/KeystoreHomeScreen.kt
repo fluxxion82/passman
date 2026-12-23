@@ -137,11 +137,7 @@ fun KeystoreHomeScreen(
         val selectedName = keystores.firstOrNull { presenter.keystoreId(it) in selectedIds }?.name
         ConfirmDeleteDialog(
             title = if (count == 1) "Delete keystore?" else "Delete $count keystores?",
-            message = if (count == 1 && selectedName != null) {
-                "Delete \"$selectedName\"? This cannot be undone."
-            } else {
-                "Delete $count keystores? This cannot be undone."
-            },
+            message = keystoreHomeDeleteMessage(count, selectedName),
             onConfirm = {
                 presenter.deleteSelected()
                 showDeleteConfirm = false
@@ -163,4 +159,14 @@ fun KeystoreHomeScreen(
             isLoading = isLoading,
         )
     }
+}
+
+internal fun keystoreHomeDeleteMessage(count: Int, selectedName: String?): String {
+    val target = if (count == 1 && selectedName != null) "\"$selectedName\"" else "$count keystores"
+    val warning = if (count == 1) {
+        "Sync can restore this file from another device."
+    } else {
+        "Sync can restore these files from another device."
+    }
+    return "Delete $target? This cannot be undone. $warning"
 }
