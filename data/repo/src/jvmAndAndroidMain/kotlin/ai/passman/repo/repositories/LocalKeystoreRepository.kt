@@ -25,6 +25,7 @@ import ai.passman.domain.base.CoroutinesContextFacade
 import ai.passman.domain.base.catchingCancellable
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.base.model.isSuccessful
+import ai.passman.domain.crypto.model.CryptAction
 import ai.passman.domain.crypto.model.EncryptedData
 import ai.passman.domain.keystore.CreateKeyStore
 import ai.passman.domain.keystore.exception.KeystoreFailure
@@ -46,6 +47,9 @@ import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.security.GeneralSecurityException
 import java.security.Key
+import java.security.KeyStore
+import java.security.PrivateKey
+import java.security.SignatureException
 import java.util.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
@@ -362,7 +366,7 @@ class LocalKeystoreRepository(
                         val publicKey: Key? = keyStore.getCertificate(alias)?.publicKey
                         val algorithm = when {
                             publicKey?.algorithm == "RSA" -> KeystoreKeyAlgorithm.RSA
-                            keyStore.isKeyEntry(alias) && keyStore.getCertificate(alias) == null -> KeystoreKeyAlgorithm.AES
+                            keyStore.entryInstanceOf(alias, KeyStore.SecretKeyEntry::class.java) -> KeystoreKeyAlgorithm.AES
                             else -> KeystoreKeyAlgorithm.UNKNOWN
                         }
 
@@ -395,9 +399,27 @@ class LocalKeystoreRepository(
                     keyAlias = alias,
                     keyPassword = "",
                     keyAlgorithm = key?.algorithm ?: KeystoreKeyAlgorithm.UNKNOWN,
+                    supportedActions = if (key == null) emptySet() else supportedActions(keyCacheManager.keyStore, alias),
                 )
             }
         }
+
+    private fun supportedActions(store: KeyStore?, alias: String): Set<CryptAction> {
+        if (store == null) return emptySet()
+        val certificate = store.getCertificate(alias)
+        if (certificate != null && certificate.publicKey.algorithm != "RSA") return emptySet()
+
+        return when {
+            store.entryInstanceOf(alias, KeyStore.PrivateKeyEntry::class.java) -> {
+                if (certificate == null) setOf(CryptAction.DECRYPT, CryptAction.SIGN) else CryptAction.entries.toSet()
+            }
+            store.entryInstanceOf(alias, KeyStore.TrustedCertificateEntry::class.java) && certificate != null ->
+                setOf(CryptAction.ENCRYPT, CryptAction.VERIFY)
+            store.entryInstanceOf(alias, KeyStore.SecretKeyEntry::class.java) ->
+                setOf(CryptAction.ENCRYPT, CryptAction.DECRYPT)
+            else -> emptySet()
+        }
+    }
 
     override suspend fun updateKeystore(
         keystorePath: String,
@@ -595,39 +617,44 @@ class LocalKeystoreRepository(
         keyAlias: String,
         data: String,
         password: String,
-    ): Outcome<String> =
-        withContext(coroutinesContextFacade.io) {
-            keystoreCacheScope(keystoreSession) { scope ->
-                val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
-                when (val r = unwrapPrivateKey(keyCacheManager, keyAlias, password)) {
-                    is Outcome.Success -> {
-                        val signed = keyStoreClient.sign(privateKey = r.value, data, password)
-                        Outcome.Success(signed.orEmpty())
-                    }
-                    is Outcome.Error -> r
-                }
-            }
-        }
+    ): Outcome<String> = sign(keyAlias, password, data, isFile = false)
 
     override suspend fun signFile(
         filePath: String,
         keystorePath: String,
         keystoreName: String,
         keyAlias: String,
-        password: String
-    ): Outcome<String>  =
-        withContext(coroutinesContextFacade.io) {
-            keystoreCacheScope(keystoreSession) { scope ->
-                val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
-                when (val r = unwrapPrivateKey(keyCacheManager, keyAlias, password)) {
-                    is Outcome.Success -> {
-                        val signed = keyStoreClient.signFile(filePath, privateKey = r.value, password)
-                        Outcome.Success(signed.orEmpty())
-                    }
-                    is Outcome.Error -> r
-                }
-            }
+        password: String,
+    ): Outcome<String> = sign(keyAlias, password, filePath, isFile = true)
+
+    private suspend fun sign(
+        alias: String,
+        password: String,
+        input: String,
+        isFile: Boolean,
+    ): Outcome<String> = signatureOperation(signing = true, isFile = isFile) { cache ->
+        val unsupported = Outcome.Error("This key cannot sign data.", KeystoreFailure.UnsupportedKeyOperation)
+        // A store that is no longer loaded says nothing about the key; unwrapping reports that case.
+        val store = cache.keyStore
+        if (store != null && CryptAction.SIGN !in supportedActions(store, alias)) return@signatureOperation unsupported
+
+        val key = when (val result = unwrapPrivateKey(cache, alias, password)) {
+            is Outcome.Error -> return@signatureOperation result
+            is Outcome.Success -> result.value
         }
+        if (key !is PrivateKey || key.algorithm != "RSA") return@signatureOperation unsupported
+
+        val signature = if (isFile) {
+            keyStoreClient.signFile(input, key, password)
+        } else {
+            keyStoreClient.sign(key, input, password)
+        }
+        if (signature.isNullOrEmpty()) {
+            Outcome.Error("Signing failed.", KeystoreFailure.SignFailure)
+        } else {
+            Outcome.Success(signature)
+        }
+    }
 
     override suspend fun verifySignature(
         keystorePath: String,
@@ -635,33 +662,50 @@ class LocalKeystoreRepository(
         keyAlias: String,
         data: String,
         signature: String,
-    ): Outcome<Boolean> =
-        withContext(coroutinesContextFacade.io) {
-            keystoreCacheScope(keystoreSession) { scope ->
-                val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
-                keyCacheManager.getKey(keyAlias, keystoreName, keystorePath)?.publicKey?.let { publicKey ->
-                    val result = keyStoreClient.verify(publicKey, data = data.encodeToByteArray(), signature = signature)
-                    Outcome.Success(result)
-                } ?: Outcome.Error("Could not find key", KeystoreFailure.KeyNotFound)
-            }
-        }
+    ): Outcome<Boolean> = verify(keystorePath, keystoreName, keyAlias, data, signature, isFile = false)
 
     override suspend fun verifySignatureFile(
         keystorePath: String,
         keystoreName: String,
         keyAlias: String,
         dataPath: String,
-        signature: String
-    ): Outcome<Boolean> =
+        signature: String,
+    ): Outcome<Boolean> = verify(keystorePath, keystoreName, keyAlias, dataPath, signature, isFile = true)
+
+    private suspend fun verify(
+        path: String,
+        name: String,
+        alias: String,
+        input: String,
+        signature: String,
+        isFile: Boolean,
+    ): Outcome<Boolean> = signatureOperation(signing = false, isFile = isFile) { cache ->
+        val publicKey = cache.getKey(alias, name, path)?.publicKey
+            ?: return@signatureOperation Outcome.Error("Could not find the public key.", KeystoreFailure.KeyNotFound)
+        val data = if (isFile) File(input).readBytes() else input.encodeToByteArray()
+        Outcome.Success(keyStoreClient.verify(publicKey, data, signature))
+    }
+
+    private suspend fun <T : Any> signatureOperation(
+        signing: Boolean,
+        isFile: Boolean,
+        operation: (KeyCacheManager) -> Outcome<T>,
+    ): Outcome<T> = catchingCancellable {
         withContext(coroutinesContextFacade.io) {
             keystoreCacheScope(keystoreSession) { scope ->
-                val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
-                keyCacheManager.getKey(keyAlias, keystoreName, keystorePath)?.publicKey?.let { publicKey ->
-                    val dataFile = File(dataPath)
-                    Outcome.Success(keyStoreClient.verify(publicKey, dataFile.readBytes(), signature))
-                } ?: Outcome.Error("Could not find key", KeystoreFailure.KeyNotFound)
+                operation(scope.get(named(KEYSTORE_CACHE)))
             }
         }
+    }.getOrElse { failure ->
+        when {
+            isFile && (failure is IOException || failure is SecurityException) ->
+                Outcome.Error("Could not read the selected file.", KeystoreFailure.FileUnavailable)
+            !signing && failure is SignatureException ->
+                Outcome.Error("The signature is malformed.", KeystoreFailure.MalformedSignature)
+            signing -> Outcome.Error("Signing failed.", KeystoreFailure.SignFailure)
+            else -> Outcome.Error("Signature verification failed.", KeystoreFailure.VerifyFailure)
+        }
+    }
 
     override suspend fun getPublicKeyBytes(): ByteArray =
         withContext(coroutinesContextFacade.io) {

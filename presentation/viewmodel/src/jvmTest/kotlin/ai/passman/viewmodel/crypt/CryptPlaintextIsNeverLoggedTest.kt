@@ -84,6 +84,7 @@ class CryptPlaintextIsNeverLoggedTest {
             keyAlias = "signing",
             keyPassword = "",
             keyAlgorithm = KeystoreKeyAlgorithm.RSA,
+            supportedActions = CryptAction.entries.toSet(),
         )
         coEvery { getPgpKey.invoke(any()) } returns pgpKeyPair()
         coEvery { getAllPgpKeys.invoke(Unit) } returns flowOf(emptyList())
@@ -109,6 +110,19 @@ class CryptPlaintextIsNeverLoggedTest {
         signVm.onActionClick()
         assertEquals(SECRET, signVm.outputData.value)
 
+        assertNothingLeaked()
+    }
+
+    @Test
+    fun `a failed keystore action never logs input or exception details`() = runTest {
+        coEvery { sign.invoke(any()) } throws IllegalStateException(SECRET)
+        val vm = keystoreVm(CryptAction.SIGN)
+        vm.onInputTextChanged(SECRET)
+        vm.onPasswordChanged(PASSPHRASE)
+
+        vm.onActionClick()
+
+        assertEquals("Signing failed.", vm.errorMessage.value)
         assertNothingLeaked()
     }
 

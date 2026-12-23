@@ -1,6 +1,6 @@
 package ai.passman.viewmodel.keystore.crypt
 
-import ai.passman.logging.KLogger
+import ai.passman.domain.base.catchingCancellable
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.crypto.model.CryptAction
 import ai.passman.domain.keystore.*
@@ -11,6 +11,7 @@ import ai.passman.domain.settings.model.ShareFileKind
 import ai.passman.domain.settings.model.ShareFileRequest
 import ai.passman.viewmodel.base.BaseViewModel
 import androidx.lifecycle.viewModelScope
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.random.Random
@@ -34,8 +35,8 @@ open class KeystoreCryptViewModel(
 ) : BaseViewModel() {
     val action = MutableStateFlow(initialAction)
     val isFileTarget = MutableStateFlow(initialFileTarget)
-    val availableActions = MutableStateFlow(CryptAction.entries.toList())
-    val keystoreKeyAlgorithm = MutableStateFlow(KeystoreKeyAlgorithm.RSA)
+    val availableActions = MutableStateFlow(emptyList<CryptAction>())
+    val keystoreKeyAlgorithm = MutableStateFlow(KeystoreKeyAlgorithm.UNKNOWN)
     val aliasPassword = MutableStateFlow("")
     val selectedFilePath = MutableStateFlow("")
 
@@ -53,19 +54,21 @@ open class KeystoreCryptViewModel(
     val errorMessage = MutableStateFlow<String?>(null)
 
     init {
-        KLogger.d {
-            "keyAlias: $keyAlias from $keystoreName"
-        }
         viewModelScope.launch {
-            val keystoreKey = getKeystoreKey(
-                GetKeystoreKey.KeystoreKeyRequest(
-                    keystorePath = keystorePath,
-                    keystoreName = keystoreName,
-                    keyAlias = keyAlias,
+            val key = catchingCancellable {
+                getKeystoreKey(
+                    GetKeystoreKey.KeystoreKeyRequest(
+                        keystorePath = keystorePath,
+                        keystoreName = keystoreName,
+                        keyAlias = keyAlias,
+                    ),
                 )
-            )
-
-            keystoreKeyAlgorithm.emit(keystoreKey.keyAlgorithm)
+            }.getOrElse {
+                reportError("Could not load the keystore key.")
+                return@launch
+            }
+            keystoreKeyAlgorithm.value = key.keyAlgorithm
+            availableActions.value = CryptAction.entries.filter { it in key.supportedActions }
         }
     }
 
@@ -132,26 +135,41 @@ open class KeystoreCryptViewModel(
     }
 
     fun onActionClick() {
+        val selected = action.value
+        if (selected !in availableActions.value || isLoading.value) return
+
         viewModelScope.launch {
-            KLogger.d {
-                "action click: ${action.value}"
-            }
-            isLoading.emit(true)
-            isError.emit(false)
-            errorMessage.emit(null)
-            outputFilePath.value = null
+            if (!isLoading.compareAndSet(expect = false, update = true)) return@launch
+            try {
+                isError.value = false
+                errorMessage.value = null
+                outputFilePath.value = null
 
-            when (action.value) {
-                CryptAction.ENCRYPT -> doEncrypt()
-                CryptAction.DECRYPT -> doDecrypt()
-                CryptAction.SIGN -> doClearSign()
-                CryptAction.VERIFY -> doVerify()
-                CryptAction.ENCRYPT_AND_SIGN -> encryptAndSign()
-                CryptAction.DECRYPT_AND_VERIFY -> decryptAndVerify()
+                when (selected) {
+                    CryptAction.ENCRYPT -> doEncrypt()
+                    CryptAction.DECRYPT -> doDecrypt()
+                    CryptAction.SIGN -> doClearSign()
+                    CryptAction.VERIFY -> doVerify()
+                    CryptAction.ENCRYPT_AND_SIGN -> encryptAndSign()
+                    CryptAction.DECRYPT_AND_VERIFY -> decryptAndVerify()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                reportError(selected.failureMessage())
+            } finally {
+                isLoading.value = false
             }
-
-            isLoading.emit(false)
         }
+    }
+
+    private fun CryptAction.failureMessage(): String = when (this) {
+        CryptAction.ENCRYPT -> "Encryption failed."
+        CryptAction.DECRYPT -> "Decryption failed."
+        CryptAction.SIGN -> "Signing failed."
+        CryptAction.VERIFY -> "Signature verification failed."
+        CryptAction.ENCRYPT_AND_SIGN -> "Encryption and signing failed."
+        CryptAction.DECRYPT_AND_VERIFY -> "Decryption and signature verification failed."
     }
 
     fun onCopyClicked(inputText: String) {
@@ -186,15 +204,9 @@ open class KeystoreCryptViewModel(
             )
         }
         return when (val encryptOutcome = encrypt(request)) {
-            is Outcome.Success -> {
-                val encryptedData = encryptOutcome.value
-                val cipherText = encryptedData.ciphertextOrPath
-                // saltIv.value = Base64.encode(encryptedData.cipherIv?.encodeToByteArray() ?: saltIv.value.encodeToByteArray())
-                cipherText
-            }
+            is Outcome.Success -> encryptOutcome.value.ciphertextOrPath
             is Outcome.Error -> {
-                KLogger.i { "error encrypting:${encryptOutcome.message}" }
-                reportError(encryptOutcome.message, "Encryption failed.")
+                reportError(encryptOutcome.message.ifBlank { CryptAction.ENCRYPT.failureMessage() })
                 null
             }
         }
@@ -226,10 +238,7 @@ open class KeystoreCryptViewModel(
                 decrypted.value
             }
             is Outcome.Error -> {
-                KLogger.i {
-                    "error decrypting: ${decrypted.message}"
-                }
-                reportError(decrypted.message, "Decryption failed.")
+                reportError(decrypted.message.ifBlank { CryptAction.DECRYPT.failureMessage() })
                 null
             }
         }
@@ -259,10 +268,7 @@ open class KeystoreCryptViewModel(
                 signed.value
             }
             is Outcome.Error -> {
-                KLogger.i {
-                    "error signing: ${signed.message}"
-                }
-                reportError(signed.message, "Signing failed.")
+                reportError(signed.message.ifBlank { CryptAction.SIGN.failureMessage() })
                 null
             }
         }
@@ -288,7 +294,7 @@ open class KeystoreCryptViewModel(
         }
         return when (val outcome = verifySignatureKeystore(request)) {
             is Outcome.Error -> {
-                reportError(outcome.message, "Signature verification failed.")
+                reportError(outcome.message.ifBlank { CryptAction.VERIFY.failureMessage() })
                 null
             }
             is Outcome.Success -> outcome.value
@@ -392,7 +398,7 @@ open class KeystoreCryptViewModel(
         pendingShare.value = null
         viewModelScope.launch {
             if (!shareFile(request)) {
-                reportError("", "Could not offer ${request.displayName} to save.")
+                reportError("Could not offer ${request.displayName} to save.")
             }
         }
     }
@@ -410,9 +416,9 @@ open class KeystoreCryptViewModel(
         errorMessage.emit(null)
     }
 
-    private suspend fun reportError(message: String, fallback: String) {
+    private suspend fun reportError(message: String) {
         isError.emit(true)
-        errorMessage.emit(message.ifBlank { fallback })
+        errorMessage.emit(message)
     }
 
     companion object {

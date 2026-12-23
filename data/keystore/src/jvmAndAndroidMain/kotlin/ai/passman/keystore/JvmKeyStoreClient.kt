@@ -1051,14 +1051,16 @@ class JvmKeyStoreClient(
 
     @OptIn(ExperimentalEncodingApi::class)
     override fun verify(publicKey: Key, data: ByteArray, signature: String): Boolean {
-        val valid: Boolean = Signature.getInstance("SHA256withRSA").run {
+        val decoded = try {
+            Base64.decode(signature)
+        } catch (_: IllegalArgumentException) {
+            throw SignatureException("Invalid Base64 signature.")
+        }
+        return Signature.getInstance("SHA256withRSA").run {
             initVerify(publicKey as PublicKey)
             update(data)
-            val result = verify(Base64.decode(signature))
-
-            result
+            verify(decoded)
         }
-        return valid
     }
 
     @OptIn(ExperimentalEncodingApi::class)

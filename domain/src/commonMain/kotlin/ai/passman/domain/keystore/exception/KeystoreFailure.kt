@@ -12,4 +12,9 @@ sealed class KeystoreFailure {
     data object ChangePasswordFailure : Failure.FeatureFailure()
     data object EncryptFailure : Failure.FeatureFailure()
     data object DecryptFailure : Failure.FeatureFailure()
+    data object UnsupportedKeyOperation : Failure.FeatureFailure()
+    data object MalformedSignature : Failure.FeatureFailure()
+    data object FileUnavailable : Failure.FeatureFailure()
+    data object SignFailure : Failure.FeatureFailure()
+    data object VerifyFailure : Failure.FeatureFailure()
 }

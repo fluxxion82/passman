@@ -56,6 +56,7 @@ fun KeystoreCryptScreen(navController: NavController, snackbarHostState: Snackba
         toolSet = ToolSet.KEYSTORE,
         action = action,
         availableActions = availableActions,
+        actionEnabled = action in availableActions,
         keyAlgorithm = keyAlgorithm,
         isFileTarget = isFileTarget,
         keyName = presenter.keystoreName,

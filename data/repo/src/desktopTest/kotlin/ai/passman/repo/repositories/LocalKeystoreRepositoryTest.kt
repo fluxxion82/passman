@@ -1,7 +1,9 @@
 package ai.passman.repo.repositories
 
 import ai.passman.cache.KeyCacheManager
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.domain.connectivity.model.TrustedDevice
+import ai.passman.domain.crypto.model.CryptAction
 import ai.passman.keystore.JvmKeyStoreClient
 import ai.passman.keystore.KeystoreClient
 import ai.passman.keystore.model.Keystore
@@ -14,13 +16,20 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.keystore.exception.KeystoreFailure
 import ai.passman.domain.keystore.model.KeyStoreType
+import ai.passman.domain.keystore.model.KeystoreKey
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
 import ai.passman.domain.keystore.model.KeystoreLookup
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import java.io.File
+import java.math.BigInteger
 import java.nio.file.Files
+import java.security.Key
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.SignatureException
+import java.util.Date
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -33,6 +42,18 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import org.bouncycastle.asn1.nist.NISTObjectIdentifiers
+import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers
+import org.bouncycastle.asn1.x500.X500Name
+import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
+import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
+import org.bouncycastle.pkcs.PKCS12PfxPdu
+import org.bouncycastle.pkcs.PKCS12PfxPduBuilder
+import org.bouncycastle.pkcs.PKCS12SafeBagFactory
+import org.bouncycastle.pkcs.jcajce.JcePKCS12MacCalculatorBuilder
 import org.koin.core.context.startKoin
 import org.koin.core.context.stopKoin
 import org.koin.core.qualifier.named
@@ -446,6 +467,94 @@ class LocalKeystoreRepositoryTest {
     }
 
     @Test
+    fun keystoreKey_preservesStoredJsonWithoutActions() {
+        val key = KeystoreKey("alias", "password", KeystoreKeyAlgorithm.RSA, CryptAction.entries.toSet())
+        val stored = """{"keyAlias":"alias","keyPassword":"password","keyAlgorithm":"RSA"}"""
+
+        assertEquals(stored, Json.encodeToString(key))
+        assertEquals(key.copy(supportedActions = emptySet()), Json.decodeFromString<KeystoreKey>(stored))
+    }
+
+    @Test
+    fun getKeystoreKey_requiresMatchingCachedMetadata() = runBlocking {
+        loadAliases()
+
+        val keys = listOf(
+            repository.getKeystoreKey(localDir.absolutePath, keystoreName, rsaAlias),
+            repository.getKeystoreKey(keystoreDir.absolutePath, "other.pfx", rsaAlias),
+            repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, "missing"),
+        )
+
+        for (key in keys) {
+            assertEquals(KeystoreKeyAlgorithm.UNKNOWN, key.keyAlgorithm)
+            assertTrue(key.supportedActions.isEmpty())
+        }
+    }
+
+    @Test
+    fun getKeystoreKey_trustedRsaCertificateOnlyEncryptsAndVerifies() = runBlocking {
+        val trustedAlias = "trusted"
+        editFixtureStore { store ->
+            store.setCertificateEntry(trustedAlias, assertNotNull(store.getCertificate(rsaAlias)))
+        }
+        loadAliases()
+
+        val key = repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, trustedAlias)
+
+        assertEquals(KeystoreKeyAlgorithm.RSA, key.keyAlgorithm)
+        assertEquals(setOf(CryptAction.ENCRYPT, CryptAction.VERIFY), key.supportedActions)
+        val result = repository.signText(keystoreDir.absolutePath, keystoreName, trustedAlias, "text", rsaPassword)
+        assertEquals(KeystoreFailure.UnsupportedKeyOperation, assertIs<Outcome.Error>(result).cause)
+    }
+
+    @Test
+    fun getKeystoreKey_offersNoActionsForNonRsaCertificate() = runBlocking {
+        val provider = BouncyCastleRegistry.provider
+        val pair = KeyPairGenerator.getInstance("EC", provider).apply { initialize(256) }.generateKeyPair()
+        val name = X500Name("CN=Test")
+        val signer = JcaContentSignerBuilder("SHA256withECDSA").setProvider(provider).build(pair.private)
+        val certificate = JcaX509v3CertificateBuilder(
+            name, BigInteger.ONE, Date(0), Date(4102444800000L), name, pair.public,
+        ).build(signer)
+        val ecAlias = "ec-key"
+        val cert = JcaX509CertificateConverter().setProvider(provider).getCertificate(certificate)
+        editFixtureStore { store ->
+            store.setKeyEntry(ecAlias, pair.private, keystorePassword.toCharArray(), arrayOf(cert))
+        }
+
+        val listed = loadAliases().single { it.keyAlias == ecAlias }
+        val key = repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, ecAlias)
+
+        assertEquals(KeystoreKeyAlgorithm.UNKNOWN, listed.keyAlgorithm)
+        assertTrue(key.supportedActions.isEmpty())
+        val signed = repository.signText(keystoreDir.absolutePath, keystoreName, ecAlias, "text", keystorePassword)
+        assertEquals(KeystoreFailure.UnsupportedKeyOperation, assertIs<Outcome.Error>(signed).cause)
+    }
+
+    @Test
+    fun getKeystoreKey_privateKeyWithoutCertificateOnlyDecryptsAndSigns() = runBlocking {
+        // Keep the fixture's encrypted private key bag and omit the certificate bags, as a key-only export does.
+        val file = File(keystoreDir, keystoreName)
+        val keyBag = PKCS12PfxPdu(file.readBytes()).contentInfos
+            .filter { it.contentType == PKCSObjectIdentifiers.data }
+            .flatMap { PKCS12SafeBagFactory(it).safeBags.toList() }
+            .single { it.type == PKCSObjectIdentifiers.pkcs8ShroudedKeyBag }
+        val mac = JcePKCS12MacCalculatorBuilder(NISTObjectIdentifiers.id_sha256)
+            .setProvider(BouncyCastleRegistry.provider)
+        val keyOnly = PKCS12PfxPduBuilder().addData(keyBag).build(mac, keystorePassword.toCharArray())
+        file.writeBytes(keyOnly.encoded)
+
+        val listed = loadAliases().single()
+        val key = repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, rsaAlias)
+
+        assertEquals(KeystoreKeyAlgorithm.UNKNOWN, listed.keyAlgorithm)
+        assertEquals(KeystoreKeyAlgorithm.UNKNOWN, key.keyAlgorithm)
+        assertEquals(setOf(CryptAction.DECRYPT, CryptAction.SIGN), key.supportedActions)
+        val signed = repository.signText(keystoreDir.absolutePath, keystoreName, rsaAlias, "text", rsaPassword)
+        assertTrue(assertIs<Outcome.Success<String>>(signed).value.isNotBlank())
+    }
+
+    @Test
     fun signText_requiresCorrectKeyPasswordAndProducesVerifiableSignature() = runBlocking {
         loadAliases()
 
@@ -464,6 +573,171 @@ class LocalKeystoreRepositoryTest {
                 repository.verifySignature(keystoreDir.absolutePath, keystoreName, rsaAlias, "plain text", signature),
             ).value,
         )
+    }
+
+    @Test
+    fun signText_rejectsAesKey() = runBlocking {
+        loadAliases()
+
+        val result = repository.signText(keystoreDir.absolutePath, keystoreName, aesAlias, "plain text", aesPassword)
+
+        assertEquals(KeystoreFailure.UnsupportedKeyOperation, assertIs<Outcome.Error>(result).cause)
+        assertRsaTextRoundTrip()
+    }
+
+    @Test
+    fun signText_reportsAnUnloadedStoreAsNotFound() = runBlocking {
+        loadAliases()
+        repository.clearKeyStore()
+
+        val result = repository.signText(keystoreDir.absolutePath, keystoreName, rsaAlias, "plain text", rsaPassword)
+
+        assertEquals(KeystoreFailure.NotFound, assertIs<Outcome.Error>(result).cause)
+    }
+
+    @Test
+    fun signFile_rejectsAesKey() = runBlocking {
+        loadAliases()
+        val path = signatureInputPath()
+
+        val result = repository.signFile(path, keystoreDir.absolutePath, keystoreName, aesAlias, aesPassword)
+
+        assertEquals(KeystoreFailure.UnsupportedKeyOperation, assertIs<Outcome.Error>(result).cause)
+        assertRsaFileRoundTrip(path)
+    }
+
+    @Test
+    fun verifySignature_rejectsMalformedBase64() = runBlocking {
+        loadAliases()
+
+        val result = repository.verifySignature(keystoreDir.absolutePath, keystoreName, rsaAlias, "plain text", "%%%")
+
+        assertEquals(KeystoreFailure.MalformedSignature, assertIs<Outcome.Error>(result).cause)
+        assertRsaTextRoundTrip()
+    }
+
+    @Test
+    fun verifySignatureFile_rejectsMalformedBase64() = runBlocking {
+        loadAliases()
+        val path = signatureInputPath()
+
+        val result = repository.verifySignatureFile(keystoreDir.absolutePath, keystoreName, rsaAlias, path, "%%%")
+
+        assertEquals(KeystoreFailure.MalformedSignature, assertIs<Outcome.Error>(result).cause)
+        assertRsaFileRoundTrip(path)
+    }
+
+    @Test
+    fun verifySignature_rejectsWrongLength() = runBlocking {
+        loadAliases()
+
+        val result = repository.verifySignature(keystoreDir.absolutePath, keystoreName, rsaAlias, "plain text", "AQ==")
+
+        assertWrongLengthRejected(result)
+        assertRsaTextRoundTrip()
+    }
+
+    @Test
+    fun verifySignatureFile_rejectsWrongLength() = runBlocking {
+        loadAliases()
+        val path = signatureInputPath()
+
+        val result = repository.verifySignatureFile(keystoreDir.absolutePath, keystoreName, rsaAlias, path, "AQ==")
+
+        assertWrongLengthRejected(result)
+        assertRsaFileRoundTrip(path)
+    }
+
+    @Test
+    fun verifySignature_returnsFalseForDifferentData() = runBlocking {
+        loadAliases()
+        val signature = signRsaFile(signatureInputPath())
+
+        val result = repository.verifySignature(keystoreDir.absolutePath, keystoreName, rsaAlias, "changed", signature)
+
+        assertEquals(Outcome.Success(false), result)
+    }
+
+    @Test
+    fun signatureOperations_translateProviderFailuresWithoutLeakingDetails() = runBlocking {
+        val detail = "/private/notes.txt"
+        repository = repositoryWith(object : KeystoreClient by JvmKeyStoreClient() {
+            override fun sign(privateKey: Key, plainText: String, passPhrase: String): String =
+                throw SignatureException(detail)
+
+            override fun verify(publicKey: Key, data: ByteArray, signature: String): Boolean =
+                throw IllegalArgumentException(detail)
+        })
+        loadAliases()
+
+        val signed = repository.signText(keystoreDir.absolutePath, keystoreName, rsaAlias, "text", rsaPassword)
+        val verified = repository.verifySignature(keystoreDir.absolutePath, keystoreName, rsaAlias, "text", "AQ==")
+
+        assertEquals(Outcome.Error("Signing failed.", KeystoreFailure.SignFailure), signed)
+        assertEquals(Outcome.Error("Signature verification failed.", KeystoreFailure.VerifyFailure), verified)
+    }
+
+    @Test
+    fun verifySignature_mapsProviderSignatureExceptionToMalformedSignature() = runBlocking {
+        repository = repositoryWith(object : KeystoreClient by JvmKeyStoreClient() {
+            override fun verify(publicKey: Key, data: ByteArray, signature: String): Boolean =
+                throw SignatureException("provider details")
+        })
+        loadAliases()
+
+        val result = repository.verifySignature(keystoreDir.absolutePath, keystoreName, rsaAlias, "text", "AQ==")
+
+        assertEquals(Outcome.Error("The signature is malformed.", KeystoreFailure.MalformedSignature), result)
+    }
+
+    @Test
+    fun signatureOperations_rethrowCancellation() = runBlocking<Unit> {
+        repository = repositoryWith(object : KeystoreClient by JvmKeyStoreClient() {
+            override fun sign(privateKey: Key, plainText: String, passPhrase: String): String =
+                throw CancellationException("cancelled")
+
+            override fun verify(publicKey: Key, data: ByteArray, signature: String): Boolean =
+                throw CancellationException("cancelled")
+        })
+        loadAliases()
+
+        assertFailsWith<CancellationException> {
+            repository.signText(keystoreDir.absolutePath, keystoreName, rsaAlias, "text", rsaPassword)
+        }
+        assertFailsWith<CancellationException> {
+            repository.verifySignature(keystoreDir.absolutePath, keystoreName, rsaAlias, "text", "AQ==")
+        }
+    }
+
+    @Test
+    fun signFile_rejectsMissingAndEmptyPaths() = runBlocking {
+        loadAliases()
+        val path = signatureInputPath()
+
+        for (invalidPath in listOf(File(localDir, "missing.txt").absolutePath, "")) {
+            val result = repository.signFile(invalidPath, keystoreDir.absolutePath, keystoreName, rsaAlias, rsaPassword)
+
+            val error = assertIs<Outcome.Error>(result, "Expected an error for path '$invalidPath'")
+            assertEquals(KeystoreFailure.FileUnavailable, error.cause)
+            assertRsaFileRoundTrip(path)
+        }
+    }
+
+    @Test
+    fun verifySignatureFile_rejectsMissingAndEmptyPaths() = runBlocking {
+        loadAliases()
+        val path = signatureInputPath()
+        val signature = signRsaFile(path)
+
+        for (invalidPath in listOf(File(localDir, "missing.txt").absolutePath, "")) {
+            val result = repository.verifySignatureFile(
+                keystoreDir.absolutePath, keystoreName, rsaAlias, invalidPath, signature,
+            )
+
+            val error = assertIs<Outcome.Error>(result, "Expected an error for path '$invalidPath'")
+            assertEquals(KeystoreFailure.FileUnavailable, error.cause)
+            assertRsaFileRoundTrip(path)
+        }
     }
 
     @Test
@@ -534,14 +808,16 @@ class LocalKeystoreRepositoryTest {
     }
 
     @Test
-    fun getKeystoreKey_returnsCachedAlgorithm() = runBlocking {
+    fun getKeystoreKey_returnsCachedAlgorithmAndActionsForRsaAndAes() = runBlocking {
         loadAliases()
 
         val rsaKey = repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, rsaAlias)
         val aesKey = repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, aesAlias)
 
         assertEquals(KeystoreKeyAlgorithm.RSA, rsaKey.keyAlgorithm)
+        assertEquals(CryptAction.entries.toSet(), rsaKey.supportedActions)
         assertEquals(KeystoreKeyAlgorithm.AES, aesKey.keyAlgorithm)
+        assertEquals(setOf(CryptAction.ENCRYPT, CryptAction.DECRYPT), aesKey.supportedActions)
     }
 
     /**
@@ -962,11 +1238,21 @@ class LocalKeystoreRepositoryTest {
         }
     }
 
+    private fun editFixtureStore(edit: (KeyStore) -> Unit) {
+        val store = JvmKeyStoreClient().getKeyStoreInfo(
+            Keystore(keystoreDir.absolutePath, keystoreName, keystorePassword),
+        ).getOrThrow()
+        BouncyCastleRegistry.demoted {
+            edit(store)
+            File(keystoreDir, keystoreName).outputStream().use { store.store(it, keystorePassword.toCharArray()) }
+        }
+    }
+
     private suspend fun loadAliases() =
         repository.loadKeystore(keystoreDir.absolutePath, keystoreName).also {
             assertIs<KeystoreLookup.Found>(it)
         }.let {
-            assertIs<Outcome.Success<List<ai.passman.domain.keystore.model.KeystoreKey>>>(
+            assertIs<Outcome.Success<List<KeystoreKey>>>(
                 repository.getAliases(keystoreDir.absolutePath, keystoreName, keystorePassword),
             ).value
         }
@@ -975,6 +1261,37 @@ class LocalKeystoreRepositoryTest {
         assertIs<Outcome.Success<ai.passman.domain.crypto.model.EncryptedData>>(
             repository.encryptText(keystoreDir.absolutePath, keystoreName, rsaAlias, "", "salt", plaintext),
         ).value.ciphertextOrPath
+
+    private fun assertWrongLengthRejected(result: Outcome<Boolean>) {
+        // Providers can reject a short signature by returning false or throwing SignatureException.
+        when (result) {
+            is Outcome.Error -> assertEquals(KeystoreFailure.MalformedSignature, result.cause)
+            is Outcome.Success -> assertFalse(result.value)
+        }
+    }
+
+    private suspend fun assertRsaTextRoundTrip() {
+        val signature = assertIs<Outcome.Success<String>>(
+            repository.signText(keystoreDir.absolutePath, keystoreName, rsaAlias, "plain text", rsaPassword),
+        ).value
+        val verified = repository.verifySignature(
+            keystoreDir.absolutePath, keystoreName, rsaAlias, "plain text", signature,
+        )
+        assertEquals(Outcome.Success(true), verified)
+    }
+
+    private fun signatureInputPath(): String = File(localDir, "notes.txt").apply { writeText("plain text") }.absolutePath
+
+    private suspend fun signRsaFile(path: String): String =
+        assertIs<Outcome.Success<String>>(
+            repository.signFile(path, keystoreDir.absolutePath, keystoreName, rsaAlias, rsaPassword),
+        ).value
+
+    private suspend fun assertRsaFileRoundTrip(path: String) {
+        val signature = signRsaFile(path)
+        val verified = repository.verifySignatureFile(keystoreDir.absolutePath, keystoreName, rsaAlias, path, signature)
+        assertEquals(Outcome.Success(true), verified)
+    }
 
     private fun assertIncorrectKeyPassword(alias: String, outcome: Outcome<*>) {
         val error = assertIs<Outcome.Error>(outcome)

@@ -18,14 +18,19 @@ import androidx.lifecycle.ViewModelStore
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 
@@ -47,12 +52,15 @@ class KeystoreCryptViewModelTest {
     @BeforeTest
     fun setup() {
         Dispatchers.setMain(UnconfinedTestDispatcher())
-        coEvery { getKeystoreKey.invoke(any()) } returns KeystoreKey(
-            keyAlias = "signing",
-            keyPassword = "",
-            keyAlgorithm = KeystoreKeyAlgorithm.RSA,
-        )
+        coEvery { getKeystoreKey.invoke(any()) } returns key(KeystoreKeyAlgorithm.RSA, CryptAction.entries.toSet())
     }
+
+    private fun key(algorithm: KeystoreKeyAlgorithm, actions: Set<CryptAction>) = KeystoreKey(
+        keyAlias = "signing",
+        keyPassword = "",
+        keyAlgorithm = algorithm,
+        supportedActions = actions,
+    )
 
     @AfterTest
     fun tearDown() {
@@ -75,10 +83,150 @@ class KeystoreCryptViewModelTest {
     )
 
     @Test
-    fun `keystore tools always offer all crypt actions`() = runTest {
+    fun `available actions follow the open entry even when algorithms match`() = runTest {
+        val keys = listOf(
+            key(KeystoreKeyAlgorithm.RSA, CryptAction.entries.toSet()),
+            key(KeystoreKeyAlgorithm.RSA, setOf(CryptAction.ENCRYPT, CryptAction.VERIFY)),
+            key(KeystoreKeyAlgorithm.AES, setOf(CryptAction.ENCRYPT, CryptAction.DECRYPT)),
+            key(KeystoreKeyAlgorithm.UNKNOWN, setOf(CryptAction.DECRYPT, CryptAction.SIGN)),
+            key(KeystoreKeyAlgorithm.UNKNOWN, emptySet()),
+        )
+
+        for (entry in keys) {
+            coEvery { getKeystoreKey.invoke(any()) } returns entry
+            val vm = newVm()
+
+            assertEquals(entry.keyAlgorithm, vm.keystoreKeyAlgorithm.value)
+            assertEquals(entry.supportedActions.toList(), vm.availableActions.value)
+        }
+    }
+
+    @Test
+    fun `AES keys offer no signing or verification actions`() = runTest {
+        val aes = key(KeystoreKeyAlgorithm.AES, setOf(CryptAction.ENCRYPT, CryptAction.DECRYPT))
+        coEvery { getKeystoreKey.invoke(any()) } returns aes
+
+        val actions = newVm().availableActions.value
+
+        assertFalse(CryptAction.SIGN in actions)
+        assertFalse(CryptAction.VERIFY in actions)
+        assertFalse(CryptAction.ENCRYPT_AND_SIGN in actions)
+        assertFalse(CryptAction.DECRYPT_AND_VERIFY in actions)
+    }
+
+    @Test
+    fun `unknown keys with no capabilities offer no actions`() = runTest {
+        coEvery { getKeystoreKey.invoke(any()) } returns key(KeystoreKeyAlgorithm.UNKNOWN, emptySet())
+
+        assertTrue(newVm().availableActions.value.isEmpty())
+    }
+
+    @Test
+    fun `pending key lookup offers no actions and ignores clicks`() = runTest {
+        val lookup = CompletableDeferred<KeystoreKey>()
+        coEvery { getKeystoreKey.invoke(any()) } coAnswers { lookup.await() }
+        coEvery { sign.invoke(any()) } returns Outcome.Success("signature")
+        val vm = newVm(CryptAction.SIGN)
+        vm.onInputTextChanged("plain text")
+        vm.onPasswordChanged("password")
+        val pendingActions = vm.availableActions.value
+
+        vm.onActionClick()
+        runCurrent()
+        lookup.complete(key(KeystoreKeyAlgorithm.RSA, CryptAction.entries.toSet()))
+        runCurrent()
+
+        assertTrue(pendingActions.isEmpty())
+        coVerify(exactly = 1) { getKeystoreKey.invoke(any()) }
+        coVerify(exactly = 0) { encrypt.invoke(any()) }
+        coVerify(exactly = 0) { decrypt.invoke(any()) }
+        coVerify(exactly = 0) { sign.invoke(any()) }
+        coVerify(exactly = 0) { verifySignatureKeystore.invoke(any()) }
+        coVerify(exactly = 0) { copyToClipboard.invoke(any()) }
+        coVerify(exactly = 0) { shareFile.invoke(any()) }
+    }
+
+    @Test
+    fun `a trusted certificate cannot run a requested signing action`() = runTest {
+        val trusted = key(KeystoreKeyAlgorithm.RSA, setOf(CryptAction.ENCRYPT, CryptAction.VERIFY))
+        coEvery { getKeystoreKey.invoke(any()) } returns trusted
+        val vm = newVm(CryptAction.SIGN)
+
+        vm.onActionClick()
+
+        coVerify(exactly = 0) { sign.invoke(any()) }
+        coVerify(exactly = 0) { encrypt.invoke(any()) }
+        coVerify(exactly = 0) { verifySignatureKeystore.invoke(any()) }
+        assertFalse(vm.isLoading.value)
+    }
+
+    @Test
+    fun `a failed key lookup leaves actions disabled and shows a safe error`() = runTest {
+        coEvery { getKeystoreKey.invoke(any()) } throws IllegalStateException("/private/keys")
         val vm = newVm()
 
-        assertEquals(CryptAction.entries.toList(), vm.availableActions.value)
+        vm.onActionClick()
+
+        assertTrue(vm.availableActions.value.isEmpty())
+        assertTrue(vm.isError.value)
+        assertEquals("Could not load the keystore key.", vm.errorMessage.value)
+        coVerify(exactly = 0) { decrypt.invoke(any()) }
+    }
+
+    @Test
+    fun `a second click is ignored while signing`() = runTest {
+        val signature = CompletableDeferred<String>()
+        coEvery { sign.invoke(any()) } coAnswers { Outcome.Success(signature.await()) }
+        val vm = newVm(CryptAction.SIGN)
+
+        vm.onActionClick()
+        val started = vm.isLoading.value
+        vm.onActionClick()
+        signature.complete("signature")
+        runCurrent()
+
+        assertTrue(started)
+        coVerify(exactly = 1) { sign.invoke(any()) }
+        assertEquals("signature", vm.outputData.value)
+        assertFalse(vm.isLoading.value)
+    }
+
+    @Test
+    fun `cancelled signing clears loading without reporting an error`() = runTest {
+        coEvery { sign.invoke(any()) } throws CancellationException("cancelled")
+        val vm = newVm(CryptAction.SIGN)
+
+        vm.onActionClick()
+
+        assertFalse(vm.isLoading.value)
+        assertFalse(vm.isError.value)
+        assertEquals(null, vm.errorMessage.value)
+    }
+
+    @Test
+    fun `a signing exception stops loading and allows retry without exposing details`() = runTest {
+        val privateDetail = "/private/notes.txt"
+        coEvery { sign.invoke(any()) } throws IllegalStateException(privateDetail)
+        val vm = newVm(CryptAction.SIGN)
+        vm.onInputTextChanged("plain text")
+        vm.onPasswordChanged("password")
+
+        vm.onActionClick()
+        runCurrent()
+
+        assertFalse(vm.isLoading.value)
+        assertTrue(vm.isError.value)
+        val message = vm.errorMessage.value.orEmpty()
+        assertTrue(message.isNotBlank())
+        assertFalse(privateDetail in message)
+
+        coEvery { sign.invoke(any()) } returns Outcome.Success("signature")
+        vm.onActionClick()
+        runCurrent()
+
+        assertFalse(vm.isLoading.value)
+        assertFalse(vm.isError.value)
+        assertEquals("signature", vm.outputData.value)
     }
 
     @Test
