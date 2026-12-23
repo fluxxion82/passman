@@ -191,7 +191,12 @@ object DirectoryBundler {
         return withDestinationLock(sourceDir) { bundleLocked(sourceDir, excludeBaseNames) }
     }
 
-    private fun bundleLocked(sourceDir: File, excludeBaseNames: Set<String>): ByteArray {
+    /** The caller must hold the source directory's artifact lock throughout the walk. */
+    internal fun bundleLocked(
+        sourceDir: File,
+        excludeBaseNames: Set<String>,
+        onVisit: (Path, IOException?) -> Unit = { _, _ -> },
+    ): ByteArray {
         require(sourceDir.isDirectory) { "not a directory: $sourceDir" }
         // Both checks, and the union is deliberate. The resolved comparison is the stronger one and
         // catches everything a name comparison cannot; the name comparison is kept because dropping
@@ -204,6 +209,7 @@ object DirectoryBundler {
             val root = sourceDir.toPath()
             val visitor = object : SimpleFileVisitor<Path>() {
                 override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
+                    onVisit(file, exc)
                     // The keyring writer renames its publishing temp without taking our lock, so an
                     // excluded file may be gone by now. Any other failure could hide eligible keys.
                     val vanished = exc is NoSuchFileException && file != root
@@ -212,6 +218,7 @@ object DirectoryBundler {
                 }
 
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    onVisit(file, null)
                     val candidate = file.toFile()
                     if (exclusions.excludes(candidate)) return FileVisitResult.CONTINUE
                     // FOLLOW_LINKS can fall back to the link's own attributes when its target

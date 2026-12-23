@@ -9,19 +9,23 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.attribute.PosixFilePermissions
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
-import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import org.junit.Assume.assumeTrue
@@ -385,22 +389,39 @@ class InboundBundleIntegrityTest {
 
     @Test
     fun bundle_toleratesATempFileThatIsRenamedDuringTheWalk() {
+        // Windows returns attributes with the listing, so a listed file cannot vanish before they are read.
+        assumeTrue("requires POSIX directory listing", Files.getFileStore(root.toPath()).supportsFileAttributeView("posix"))
         val source = File(root, "source").apply { mkdirs() }
-        File(source, "visible.asc").writeText("visible")
-        val done = AtomicBoolean()
-        // KeyringStore publishes this way without holding the artifact lock.
-        val writer = thread {
-            var number = 0
-            while (!done.get()) {
-                val temps = List(20) { File(source, "keyring.pmk.${number++}.tmp").apply { writeText("ring") } }
-                temps.forEach { DurableFiles.replace(it, File(source, "keyring.pmk")) }
+        val original = "visible".toByteArray()
+        File(source, "visible.asc").writeBytes(original)
+        val keyring = File(source, "keyring.pmk")
+        val temps = List(20) { File(source, "keyring.pmk.$it.tmp").apply { writeText("ring") } }
+        var published = false
+        var sawVanishedTemp = false
+        val writer = Executors.newSingleThreadExecutor()
+        val bytes = try {
+            ArtifactDirectoryLock.withLock(source) {
+                DirectoryBundler.bundleLocked(source, DirectoryBundler.syncExclusions("alice")) { path, failure ->
+                    // Publish after the directory listing, whichever file the walker visits first.
+                    if (!published && failure == null) {
+                        writer.submit {
+                            temps.forEach { DurableFiles.replace(it, keyring) }
+                        }.get(10, TimeUnit.SECONDS)
+                        published = true
+                    } else if (published && failure is NoSuchFileException && path.toFile() in temps) {
+                        sawVanishedTemp = true
+                    }
+                }
             }
-        }
-        try {
-            repeat(200) { DirectoryBundler.bundle(source, DirectoryBundler.syncExclusions("alice")) }
         } finally {
-            done.set(true)
-            writer.join()
+            writer.shutdownNow()
+        }
+
+        assertTrue(sawVanishedTemp, "the walker must encounter a listed temp that vanished after publication")
+        ZipInputStream(bytes.inputStream()).use { zip ->
+            assertEquals("visible.asc", zip.nextEntry?.name, "the bundle must contain visible.asc")
+            assertContentEquals(original, zip.readBytes(), "visible.asc must retain its original bytes")
+            assertNull(zip.nextEntry, "the bundle must contain only visible.asc")
         }
     }
 
