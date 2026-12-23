@@ -9,9 +9,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
 import java.io.File
 import java.io.InputStream
@@ -20,6 +22,7 @@ import java.nio.file.Files
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.coroutines.coroutineContext
 import kotlin.time.Duration.Companion.minutes
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
@@ -67,16 +70,41 @@ actual fun getFileHandler(onFilePathSelected: (String) -> Unit): FileHandler {
     val latest = rememberUpdatedState(onFilePathSelected)
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            // Cancellable, so rotation both loses the pick and takes the half-written plaintext with
-            // it: this scope is dead by the time a NonCancellable copy would have resumed anyway.
-            when (val result = withContext(Dispatchers.IO) { stagePickedDocument(context, uri) }) {
-                is PickResult.Staged -> latest.value.invoke(result.file.absolutePath)
-                is PickResult.Failed -> Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
-            }
-        }
+        scope.stagePick(context, uri) { path -> latest.value.invoke(path) }
     }
     return remember { AndroidFileHandler(launcher) }
+}
+
+@Composable
+actual fun getRequestFileHandler(onFilePicked: (requestId: String, path: String) -> Unit): RequestFileHandler {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val latest = rememberUpdatedState(onFilePicked)
+    val pendingId = rememberSaveable { mutableStateOf<String?>(null) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        // Another picker can open while this document is still staging.
+        val requestId = pendingId.value
+        pendingId.value = null
+        if (requestId == null || uri == null) return@rememberLauncherForActivityResult
+        scope.stagePick(context, uri) { path -> latest.value.invoke(requestId, path) }
+    }
+    return remember {
+        RequestFileHandler { requestId ->
+            pendingId.value = requestId
+            launcher.launch("*/*")
+        }
+    }
+}
+
+private fun CoroutineScope.stagePick(context: Context, uri: Uri, onStaged: (String) -> Unit) {
+    launch {
+        // Cancellable, so rotation both loses the pick and takes the half-written plaintext with
+        // it: this scope is dead by the time a NonCancellable copy would have resumed anyway.
+        when (val result = withContext(Dispatchers.IO) { stagePickedDocument(context, uri) }) {
+            is PickResult.Staged -> onStaged(result.file.absolutePath)
+            is PickResult.Failed -> Toast.makeText(context, result.message, Toast.LENGTH_LONG).show()
+        }
+    }
 }
 
 internal suspend fun stagePickedDocument(context: Context, uri: Uri): PickResult {

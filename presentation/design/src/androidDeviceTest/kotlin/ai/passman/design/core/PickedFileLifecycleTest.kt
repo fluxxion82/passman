@@ -69,6 +69,45 @@ class PickedFileLifecycleTest {
         assertNull(PickerHostActivity.stagedPath, "the oversized file was handed on regardless")
     }
 
+    @Test
+    fun overlappingPicksKeepTheirOwnRequestIdsWhileStaging() {
+        ActivityScenario.launch(PickerHostActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val handler = checkNotNull(activity.requestFileHandler)
+                PickerHostActivity.pickedUri = named("slow.png", StubDocumentProvider.SLOW)
+                handler.openFilePicker("first")
+                PickerHostActivity.pickedUri = named("fast.png")
+                handler.openFilePicker("second")
+            }
+
+            assertEquals(
+                setOf("first" to "slow.png", "second" to "fast.png"),
+                setOf(nextRequest(), nextRequest()),
+            )
+        }
+    }
+
+    @Test
+    fun aPickKeepsItsRequestIdAcrossRecreationWhileThePickerIsOpen() {
+        ActivityScenario.launch(PickerHostActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.deferResult = true
+                checkNotNull(activity.requestFileHandler).openFilePicker("before rotation")
+            }
+
+            scenario.recreate()
+            scenario.onActivity { it.deliverDeferredResult(named("qr.png")) }
+
+            assertEquals("before rotation" to "qr.png", nextRequest())
+        }
+    }
+
+    private fun nextRequest(): Pair<String, String> {
+        val (requestId, path) = PickerHostActivity.stagedRequests.poll(TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            ?: throw AssertionError("the picker never delivered a staged request")
+        return requestId to File(path).name
+    }
+
     private fun pick(scenario: ActivityScenario<PickerHostActivity>): String {
         scenario.onActivity { it.awaitHandler().openFilePicker() }
         return await("the pick never produced a staged file") { PickerHostActivity.stagedPath }
@@ -97,8 +136,8 @@ class PickedFileLifecycleTest {
         throw AssertionError(failure)
     }
 
-    private fun named(displayName: String): Uri =
-        uri(StubDocumentProvider.NAMED).buildUpon()
+    private fun named(displayName: String, mode: String = StubDocumentProvider.NAMED): Uri =
+        uri(mode).buildUpon()
             .appendQueryParameter(StubDocumentProvider.NAME_PARAM, displayName)
             .build()
 

@@ -12,6 +12,7 @@ import ai.passman.domain.password.model.PasswordEntry
 import ai.passman.domain.password.totp.TotpConfig
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.viewmodel.passphrase.PasswordViewModel
+import ai.passman.viewmodel.passphrase.QrImageRequest
 import ai.passman.viewvo.passphrase.Back
 import ai.passman.viewvo.passphrase.Copied
 import ai.passman.viewvo.passphrase.PassphraseNavigation
@@ -43,6 +44,8 @@ open class PassDetailsViewModel(
     private val generateTotpCode: GenerateTotpCode,
     private val decodeTotpQrImage: DecodeTotpQrImage,
 ) : PasswordViewModel() {
+    private val qrImageRequest = QrImageRequest()
+
     val navigation = Channel<PassphraseNavigation>()
 
     val entryName = MutableStateFlow("")
@@ -137,24 +140,30 @@ open class PassDetailsViewModel(
     }
 
     fun onTotpSeedChanged(seed: String) {
+        qrImageRequest.invalidate()
         viewModelScope.launch { totpSeed.emit(seed) }
     }
 
     fun onQrScanned(payload: String) {
-        viewModelScope.launch {
-            val seed = TotpConfig.normalizeSeed(payload)
-            if (seed != null) {
-                totpSeed.emit(seed)
-            } else {
+        val seed = TotpConfig.normalizeSeed(payload)
+        if (seed != null) {
+            onTotpSeedChanged(seed)
+        } else {
+            viewModelScope.launch {
                 navigation.send(ShowMessage("That QR code is not a TOTP setup code"))
             }
         }
     }
 
-    fun onQrImagePicked(path: String) {
-        KLogger.d { "qr image picked: $path" }
+    fun onQrImageRequested(): String = qrImageRequest.begin()
+
+    fun onQrImagePicked(requestId: String, path: String) {
         viewModelScope.launch {
-            when (val result = decodeTotpQrImage(path)) {
+            if (!qrImageRequest.isCurrent(requestId)) return@launch
+            KLogger.d { "qr image picked: $path" }
+            val result = decodeTotpQrImage(path)
+            if (!qrImageRequest.finish(requestId)) return@launch
+            when (result) {
                 is DecodeTotpQrImage.Result.Seed -> totpSeed.emit(result.seed)
                 DecodeTotpQrImage.Result.NoQrFound ->
                     navigation.send(ShowMessage("No QR code found in that image"))
@@ -205,6 +214,7 @@ open class PassDetailsViewModel(
             "save clicked"
         }
         if (isSaving.value) return
+        qrImageRequest.invalidate()
         isSaving.value = true
         viewModelScope.launch {
             val entry = passwordEntry ?: run {
@@ -294,6 +304,7 @@ open class PassDetailsViewModel(
     fun onCancelEdit() {
         // A revert under an in-flight write is the edit its failure message says is still here.
         if (isSaving.value) return
+        qrImageRequest.invalidate()
         passwordEntry?.let { entry ->
             entryName.value = entry.entryName
             userName.value = entry.username

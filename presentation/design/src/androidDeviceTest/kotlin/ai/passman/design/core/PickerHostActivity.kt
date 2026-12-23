@@ -10,14 +10,21 @@ import androidx.activity.result.ActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.core.app.ActivityOptionsCompat
+import java.util.concurrent.LinkedBlockingQueue
 
-// Hosts the real getFileHandler with the picker short-circuited to [pickedUri], and declares no
+// Hosts the real file handlers with the picker short-circuited to [pickedUri], and declares no
 // configChanges exactly as MainActivity does, so a recreate here is the one rotation causes there.
 class PickerHostActivity : ComponentActivity() {
 
     @Volatile
     var fileHandler: FileHandler? = null
         private set
+
+    @Volatile
+    var requestFileHandler: RequestFileHandler? = null
+        private set
+
+    var deferResult = false
 
     private val registryOwner = object : ActivityResultRegistryOwner {
         override val activityResultRegistry = object : ActivityResultRegistry() {
@@ -27,6 +34,10 @@ class PickerHostActivity : ComponentActivity() {
                 input: I,
                 options: ActivityOptionsCompat?,
             ) {
+                if (deferResult) {
+                    deferredRequestCode = requestCode
+                    return
+                }
                 @Suppress("UNCHECKED_CAST")
                 dispatchResult(requestCode, pickedUri as O)
             }
@@ -35,16 +46,37 @@ class PickerHostActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        registryOwner.activityResultRegistry.onRestoreInstanceState(savedInstanceState?.getBundle(REGISTRY_STATE))
         setShowWhenLocked(true)
         setTurnScreenOn(true)
         setContent {
             CompositionLocalProvider(LocalActivityResultRegistryOwner provides registryOwner) {
                 fileHandler = getFileHandler { stagedPath = it }
+                requestFileHandler = getRequestFileHandler { requestId, path ->
+                    stagedRequests.offer(requestId to path)
+                }
             }
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val registryState = Bundle()
+        registryOwner.activityResultRegistry.onSaveInstanceState(registryState)
+        outState.putBundle(REGISTRY_STATE, registryState)
+    }
+
+    fun deliverDeferredResult(uri: Uri) {
+        val code = checkNotNull(deferredRequestCode)
+        deferredRequestCode = null
+        check(registryOwner.activityResultRegistry.dispatchResult(code, uri))
+    }
+
     companion object {
+        private const val REGISTRY_STATE = "pickerRegistry"
+        private var deferredRequestCode: Int? = null
+        val stagedRequests = LinkedBlockingQueue<Pair<String, String>>()
+
         @Volatile
         var pickedUri: Uri? = null
 
@@ -53,6 +85,8 @@ class PickerHostActivity : ComponentActivity() {
         var stagedPath: String? = null
 
         fun reset() {
+            deferredRequestCode = null
+            stagedRequests.clear()
             pickedUri = null
             stagedPath = null
         }

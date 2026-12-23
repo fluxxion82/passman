@@ -1,6 +1,6 @@
 package ai.passman.screens.ui.passphrase.details
 
-import ai.passman.design.core.getFileHandler
+import ai.passman.design.core.getRequestFileHandler
 import ai.passman.design.dialog.ConfirmDeleteDialog
 import ai.passman.design.pass.PassDetailsContent
 import ai.passman.design.pass.QrCameraScannerDialog
@@ -55,7 +55,7 @@ fun PassDetailsScreen(
 
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showScanner by remember { mutableStateOf(false) }
-    val qrImagePicker = getFileHandler { path -> presenter.onQrImagePicked(path) }
+    val qrImagePicker = getRequestFileHandler(presenter::onQrImagePicked)
 
     if (showScanner) {
         QrCameraScannerDialog(
@@ -104,7 +104,7 @@ fun PassDetailsScreen(
         activity = activity,
         isSaving = isSaving,
         onTotpSeedChanged = presenter::onTotpSeedChanged,
-        onScanQrFromImage = qrImagePicker::openFilePicker,
+        onScanQrFromImage = { qrImagePicker.openFilePicker(presenter.onQrImageRequested()) },
         onScanQrWithCamera = if (cameraQrScanningSupported) {
             { showScanner = true }
         } else {

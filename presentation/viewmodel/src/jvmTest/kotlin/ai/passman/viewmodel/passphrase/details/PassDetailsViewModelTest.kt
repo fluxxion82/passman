@@ -25,6 +25,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
@@ -388,13 +389,198 @@ class PassDetailsViewModelTest {
         assertEquals(repaired, repository.getPasswordEntries().single())
     }
 
+    private val imageSeed = "MZXW6YTBOIMZXW6Y"
+
+    private fun editingVm(): PassDetailsViewModel {
+        coEvery { getPassword.invoke(stored.uuid) } returns stored.copy(totpSeed = rfcSeed)
+        return newVm().apply { onEditClicked() }
+    }
+
+    private fun kotlinx.coroutines.test.TestScope.pickQrImage(
+        vm: PassDetailsViewModel,
+        path: String = "/cache/qr.png",
+    ): CompletableDeferred<DecodeTotpQrImage.Result> {
+        val deferred = CompletableDeferred<DecodeTotpQrImage.Result>()
+        coEvery { decodeTotpQrImage.invoke(path) } coAnswers { deferred.await() }
+        vm.onQrImagePicked(vm.onQrImageRequested(), path)
+        runCurrent()
+        coVerify(exactly = 1) { decodeTotpQrImage.invoke(path) }
+        return deferred
+    }
+
+    @Test
+    fun `a late path from the first picker is ignored while the second still lands`() = runTest {
+        coEvery { decodeTotpQrImage.invoke("/cache/second.png") } returns DecodeTotpQrImage.Result.Seed(imageSeed)
+        val vm = editingVm()
+        val first = vm.onQrImageRequested()
+        val second = vm.onQrImageRequested()
+
+        vm.onQrImagePicked(first, "/cache/first.png")
+        runCurrent()
+        coVerify(exactly = 0) { decodeTotpQrImage.invoke("/cache/first.png") }
+
+        vm.onQrImagePicked(second, "/cache/second.png")
+        runCurrent()
+        assertEquals(imageSeed, vm.totpSeed.value)
+    }
+
+    @Test
+    fun `a path delivered after cancel is never decoded`() = runTest {
+        val vm = editingVm()
+        val requestId = vm.onQrImageRequested()
+
+        vm.onCancelEdit()
+        vm.onQrImagePicked(requestId, "/cache/qr.png")
+        runCurrent()
+
+        coVerify(exactly = 0) { decodeTotpQrImage.invoke(any()) }
+    }
+
+    @Test
+    fun `editing again after cancel does not revive the old picker request`() = runTest {
+        val vm = editingVm()
+        val requestId = vm.onQrImageRequested()
+
+        vm.onCancelEdit()
+        vm.onEditClicked()
+        vm.onQrImagePicked(requestId, "/cache/qr.png")
+        runCurrent()
+
+        coVerify(exactly = 0) { decodeTotpQrImage.invoke(any()) }
+    }
+
+    @Test
+    fun `a late qr decode after cancel leaves the stored seed intact`() = runTest {
+        val vm = editingVm()
+        val decode = pickQrImage(vm)
+
+        vm.onCancelEdit()
+        decode.complete(DecodeTotpQrImage.Result.Seed(imageSeed))
+        runCurrent()
+
+        assertEquals(rfcSeed, vm.totpSeed.value)
+    }
+
+    @Test
+    fun `a notes save after cancel preserves the stored seed despite a late qr decode`() = runTest {
+        val saved = slot<PasswordEntry>()
+        coEvery { updatePassword.invoke(capture(saved)) } returns true
+        val vm = editingVm()
+        val decode = pickQrImage(vm)
+
+        vm.onCancelEdit()
+        decode.complete(DecodeTotpQrImage.Result.Seed(imageSeed))
+        runCurrent()
+        vm.onEditClicked()
+        vm.onNotesChanged("berth 4")
+        vm.onSaveClick()
+
+        assertEquals(Back, vm.navigation.tryReceive().getOrNull())
+        assertEquals("berth 4", saved.captured.notes)
+        assertEquals(rfcSeed, saved.captured.totpSeed)
+    }
+
+    @Test
+    fun `a late qr decode cannot replace a typed seed`() = runTest {
+        val vm = editingVm()
+        val decode = pickQrImage(vm)
+
+        vm.onTotpSeedChanged("JBSWY3DPEHPK3PXP")
+        decode.complete(DecodeTotpQrImage.Result.Seed(imageSeed))
+        runCurrent()
+
+        assertEquals("JBSWY3DPEHPK3PXP", vm.totpSeed.value)
+    }
+
+    @Test
+    fun `the second qr image wins when the first finishes last`() = runTest {
+        val vm = editingVm()
+        val first = pickQrImage(vm, "/cache/first.png")
+        val second = pickQrImage(vm, "/cache/second.png")
+
+        second.complete(DecodeTotpQrImage.Result.Seed("JBSWY3DPEHPK3PXP"))
+        runCurrent()
+        assertEquals("JBSWY3DPEHPK3PXP", vm.totpSeed.value)
+        first.complete(DecodeTotpQrImage.Result.Seed(imageSeed))
+        runCurrent()
+
+        assertEquals("JBSWY3DPEHPK3PXP", vm.totpSeed.value)
+    }
+
+    @Test
+    fun `the first qr image cannot replace the seed while the second is still decoding`() = runTest {
+        val vm = editingVm()
+        val first = pickQrImage(vm, "/cache/first.png")
+        val second = pickQrImage(vm, "/cache/second.png")
+
+        first.complete(DecodeTotpQrImage.Result.Seed(imageSeed))
+        runCurrent()
+        assertEquals(rfcSeed, vm.totpSeed.value)
+        second.complete(DecodeTotpQrImage.Result.Seed("JBSWY3DPEHPK3PXP"))
+        runCurrent()
+
+        assertEquals("JBSWY3DPEHPK3PXP", vm.totpSeed.value)
+    }
+
+    @Test
+    fun `a late qr decode cannot replace a camera scan`() = runTest {
+        val vm = editingVm()
+        val decode = pickQrImage(vm)
+
+        vm.onQrScanned("otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP")
+        decode.complete(DecodeTotpQrImage.Result.Seed(imageSeed))
+        runCurrent()
+
+        assertEquals("JBSWY3DPEHPK3PXP", vm.totpSeed.value)
+    }
+
+    @Test
+    fun `a late qr decode cannot replace the seed after a failed save`() = runTest {
+        coEvery { updatePassword.invoke(any()) } returns false
+        val vm = editingVm()
+        vm.onTotpSeedChanged("JBSWY3DPEHPK3PXP")
+        val decode = pickQrImage(vm)
+
+        vm.onSaveClick()
+        coVerify(exactly = 1) { updatePassword.invoke(any()) }
+        assertIs<ShowMessage>(vm.navigation.tryReceive().getOrNull())
+        decode.complete(DecodeTotpQrImage.Result.Seed(imageSeed))
+        runCurrent()
+
+        assertEquals("JBSWY3DPEHPK3PXP", vm.totpSeed.value)
+    }
+
+    @Test
+    fun `a late qr failure after cancel sends no message`() = runTest {
+        val vm = editingVm()
+        val decode = pickQrImage(vm)
+
+        vm.onCancelEdit()
+        decode.complete(DecodeTotpQrImage.Result.NoQrFound)
+        runCurrent()
+
+        assertNull(vm.navigation.tryReceive().getOrNull())
+    }
+
+    @Test
+    fun `editing notes still lets a pending qr decode fill the seed`() = runTest {
+        val vm = editingVm()
+        val decode = pickQrImage(vm)
+
+        vm.onNotesChanged("berth 4")
+        decode.complete(DecodeTotpQrImage.Result.Seed(imageSeed))
+        runCurrent()
+
+        assertEquals(imageSeed, vm.totpSeed.value)
+    }
+
     @Test
     fun `a picked qr image fills the totp seed`() = runTest {
         coEvery { decodeTotpQrImage.invoke("/cache/qr.png") } returns
             DecodeTotpQrImage.Result.Seed(rfcSeed)
 
         val vm = newVm()
-        vm.onQrImagePicked("/cache/qr.png")
+        vm.onQrImagePicked(vm.onQrImageRequested(), "/cache/qr.png")
 
         assertEquals(rfcSeed, vm.totpSeed.value)
     }
@@ -405,7 +591,7 @@ class PassDetailsViewModelTest {
         coEvery { decodeTotpQrImage.invoke(any()) } returns DecodeTotpQrImage.Result.NoQrFound
 
         val vm = newVm()
-        vm.onQrImagePicked("/cache/photo.png")
+        vm.onQrImagePicked(vm.onQrImageRequested(), "/cache/photo.png")
 
         assertEquals(
             ai.passman.viewvo.passphrase.ShowMessage("No QR code found in that image"),
@@ -419,7 +605,7 @@ class PassDetailsViewModelTest {
         coEvery { decodeTotpQrImage.invoke(any()) } returns DecodeTotpQrImage.Result.UnreadableImage
 
         val vm = newVm()
-        vm.onQrImagePicked("/cache/photo.heic")
+        vm.onQrImagePicked(vm.onQrImageRequested(), "/cache/photo.heic")
 
         assertEquals(
             ai.passman.viewvo.passphrase.ShowMessage("Couldn't read that image file — try a PNG or JPEG"),

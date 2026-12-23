@@ -11,6 +11,7 @@ import ai.passman.viewvo.navigation.AddPasswordNavigation
 import ai.passman.viewvo.navigation.Back
 import ai.passman.viewvo.navigation.InvalidEntry
 import ai.passman.viewmodel.passphrase.PasswordViewModel
+import ai.passman.viewmodel.passphrase.QrImageRequest
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +24,8 @@ open class AddPassEntryViewModel(
     private val passwordEventPersistence: PasswordEventPersistence,
     private val decodeTotpQrImage: DecodeTotpQrImage,
 ) : PasswordViewModel() {
+    private val qrImageRequest = QrImageRequest()
+
     val navigation = Channel<AddPasswordNavigation>(Channel.RENDEZVOUS)
     val entryName = MutableStateFlow("")
     val userName = MutableStateFlow("")
@@ -63,24 +66,30 @@ open class AddPassEntryViewModel(
     }
 
     fun onTotpSeedChanged(seed: String) {
+        qrImageRequest.invalidate()
         viewModelScope.launch { totpSeed.emit(seed) }
     }
 
     fun onQrScanned(payload: String) {
-        viewModelScope.launch {
-            val seed = TotpConfig.normalizeSeed(payload)
-            if (seed != null) {
-                totpSeed.emit(seed)
-            } else {
+        val seed = TotpConfig.normalizeSeed(payload)
+        if (seed != null) {
+            onTotpSeedChanged(seed)
+        } else {
+            viewModelScope.launch {
                 navigation.send(InvalidEntry("That QR code is not a TOTP setup code"))
             }
         }
     }
 
-    fun onQrImagePicked(path: String) {
-        KLogger.d { "qr image picked: $path" }
+    fun onQrImageRequested(): String = qrImageRequest.begin()
+
+    fun onQrImagePicked(requestId: String, path: String) {
         viewModelScope.launch {
-            when (val result = decodeTotpQrImage(path)) {
+            if (!qrImageRequest.isCurrent(requestId)) return@launch
+            KLogger.d { "qr image picked: $path" }
+            val result = decodeTotpQrImage(path)
+            if (!qrImageRequest.finish(requestId)) return@launch
+            when (result) {
                 is DecodeTotpQrImage.Result.Seed -> totpSeed.emit(result.seed)
                 DecodeTotpQrImage.Result.NoQrFound ->
                     navigation.send(InvalidEntry("No QR code found in that image"))
@@ -120,6 +129,7 @@ open class AddPassEntryViewModel(
 
     fun onSaveClick() {
         if (isSaving.value) return
+        qrImageRequest.invalidate()
         isSaving.value = true
         viewModelScope.launch {
             // Only the name: an entry with no password or no username is a legitimate record.

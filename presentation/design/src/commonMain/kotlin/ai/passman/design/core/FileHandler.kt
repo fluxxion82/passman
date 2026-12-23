@@ -8,3 +8,10 @@ interface FileHandler {
 
 @Composable
 expect fun getFileHandler(onFilePathSelected: (String) -> Unit): FileHandler
+
+fun interface RequestFileHandler {
+    fun openFilePicker(requestId: String)
+}
+
+@Composable
+expect fun getRequestFileHandler(onFilePicked: (requestId: String, path: String) -> Unit): RequestFileHandler

@@ -39,3 +39,13 @@ actual fun getFileHandler(onFilePathSelected: (String) -> Unit): FileHandler {
     val latest = rememberUpdatedState(onFilePathSelected)
     return remember { DesktopFileHandler { path -> latest.value.invoke(path) } }
 }
+
+@Composable
+actual fun getRequestFileHandler(onFilePicked: (requestId: String, path: String) -> Unit): RequestFileHandler {
+    val latest = rememberUpdatedState(onFilePicked)
+    return remember {
+        RequestFileHandler { requestId ->
+            DesktopFileHandler { path -> latest.value.invoke(requestId, path) }.openFilePicker()
+        }
+    }
+}

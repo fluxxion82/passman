@@ -1,6 +1,6 @@
 package ai.passman.screens.ui.passphrase.add
 
-import ai.passman.design.core.getFileHandler
+import ai.passman.design.core.getRequestFileHandler
 import ai.passman.design.pass.AddEntryContent
 import ai.passman.design.pass.QrCameraScannerDialog
 import ai.passman.design.pass.cameraQrScanningSupported
@@ -50,7 +50,7 @@ fun AddPassEntryScreen(
     val isSaving by presenter.isSaving.collectAsState()
 
     var showScanner by remember { mutableStateOf(false) }
-    val qrImagePicker = getFileHandler { path -> presenter.onQrImagePicked(path) }
+    val qrImagePicker = getRequestFileHandler(presenter::onQrImagePicked)
 
     if (showScanner) {
         QrCameraScannerDialog(
@@ -84,7 +84,7 @@ fun AddPassEntryScreen(
         onFieldFourChanged = presenter::onWebsiteChanged,
         onFieldFiveChanged = presenter::onNotesChanged,
         onTotpSeedChanged = presenter::onTotpSeedChanged,
-        onScanQrFromImage = qrImagePicker::openFilePicker,
+        onScanQrFromImage = { qrImagePicker.openFilePicker(presenter.onQrImageRequested()) },
         onScanQrWithCamera = if (cameraQrScanningSupported) {
             { showScanner = true }
         } else {

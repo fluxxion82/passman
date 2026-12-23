@@ -9,3 +9,7 @@ actual fun getFileHandler(onFilePathSelected: (String) -> Unit): FileHandler =
             // iOS file picker not yet implemented (would use UIDocumentPickerViewController via cinterop).
         }
     }
+
+@Composable
+actual fun getRequestFileHandler(onFilePicked: (requestId: String, path: String) -> Unit): RequestFileHandler =
+    RequestFileHandler { }

@@ -14,6 +14,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -189,13 +190,134 @@ class AddPassEntryViewModelTest {
         assertSeedSaved("   ", "")
     }
 
+    private val imageSeed = "MZXW6YTBOIMZXW6Y"
+
+    private fun kotlinx.coroutines.test.TestScope.pickQrImage(
+        vm: AddPassEntryViewModel,
+        path: String = "/cache/qr.png",
+    ): CompletableDeferred<DecodeTotpQrImage.Result> {
+        val deferred = CompletableDeferred<DecodeTotpQrImage.Result>()
+        coEvery { decodeTotpQrImage.invoke(path) } coAnswers { deferred.await() }
+        vm.onQrImagePicked(vm.onQrImageRequested(), path)
+        runCurrent()
+        coVerify(exactly = 1) { decodeTotpQrImage.invoke(path) }
+        return deferred
+    }
+
+    @Test
+    fun `a late path from the first picker is ignored while the second still lands`() = runTest {
+        coEvery { decodeTotpQrImage.invoke("/cache/second.png") } returns DecodeTotpQrImage.Result.Seed(imageSeed)
+        val vm = newVm()
+        val first = vm.onQrImageRequested()
+        val second = vm.onQrImageRequested()
+
+        vm.onQrImagePicked(first, "/cache/first.png")
+        runCurrent()
+        coVerify(exactly = 0) { decodeTotpQrImage.invoke("/cache/first.png") }
+
+        vm.onQrImagePicked(second, "/cache/second.png")
+        runCurrent()
+        assertEquals(imageSeed, vm.totpSeed.value)
+    }
+
+    @Test
+    fun `a late qr decode cannot replace a typed seed`() = runTest {
+        val vm = newVm()
+        val decode = pickQrImage(vm)
+
+        vm.onTotpSeedChanged("JBSWY3DPEHPK3PXP")
+        runCurrent()
+        decode.complete(DecodeTotpQrImage.Result.Seed(imageSeed))
+        runCurrent()
+
+        assertEquals("JBSWY3DPEHPK3PXP", vm.totpSeed.value)
+    }
+
+    @Test
+    fun `the second qr image wins when the first finishes last`() = runTest {
+        val vm = newVm()
+        val first = pickQrImage(vm, "/cache/first.png")
+        val second = pickQrImage(vm, "/cache/second.png")
+
+        second.complete(DecodeTotpQrImage.Result.Seed("JBSWY3DPEHPK3PXP"))
+        runCurrent()
+        assertEquals("JBSWY3DPEHPK3PXP", vm.totpSeed.value)
+        first.complete(DecodeTotpQrImage.Result.Seed(imageSeed))
+        runCurrent()
+
+        assertEquals("JBSWY3DPEHPK3PXP", vm.totpSeed.value)
+    }
+
+    @Test
+    fun `the first qr image cannot replace the seed while the second is still decoding`() = runTest {
+        val vm = newVm()
+        val initialSeed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        vm.onTotpSeedChanged(initialSeed)
+        runCurrent()
+        val first = pickQrImage(vm, "/cache/first.png")
+        val second = pickQrImage(vm, "/cache/second.png")
+
+        first.complete(DecodeTotpQrImage.Result.Seed(imageSeed))
+        runCurrent()
+        assertEquals(initialSeed, vm.totpSeed.value)
+        second.complete(DecodeTotpQrImage.Result.Seed("JBSWY3DPEHPK3PXP"))
+        runCurrent()
+
+        assertEquals("JBSWY3DPEHPK3PXP", vm.totpSeed.value)
+    }
+
+    @Test
+    fun `a late qr decode cannot replace a camera scan`() = runTest {
+        val vm = newVm()
+        val decode = pickQrImage(vm)
+
+        vm.onQrScanned("otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP")
+        runCurrent()
+        decode.complete(DecodeTotpQrImage.Result.Seed(imageSeed))
+        runCurrent()
+
+        assertEquals("JBSWY3DPEHPK3PXP", vm.totpSeed.value)
+    }
+
+    @Test
+    fun `a late qr decode cannot replace the seed after a failed save`() = runTest {
+        coEvery { addPassword.invoke(any()) } returns false
+        val vm = newVm()
+        vm.onEntryNameChanged("gmail")
+        vm.onTotpSeedChanged("JBSWY3DPEHPK3PXP")
+        runCurrent()
+        val decode = pickQrImage(vm)
+
+        vm.onSaveClick()
+        runCurrent()
+        assertEquals(InvalidEntry("Couldn't save that entry — try again"), vm.navigation.receive())
+        runCurrent()
+        decode.complete(DecodeTotpQrImage.Result.Seed(imageSeed))
+        runCurrent()
+
+        assertEquals("JBSWY3DPEHPK3PXP", vm.totpSeed.value)
+    }
+
+    @Test
+    fun `editing notes still lets a pending qr decode fill the seed`() = runTest {
+        val vm = newVm()
+        val decode = pickQrImage(vm)
+
+        vm.onNotesChanged("berth 4")
+        runCurrent()
+        decode.complete(DecodeTotpQrImage.Result.Seed(imageSeed))
+        runCurrent()
+
+        assertEquals(imageSeed, vm.totpSeed.value)
+    }
+
     @Test
     fun `a picked qr image fills the totp seed`() = runTest {
         coEvery { decodeTotpQrImage.invoke("/cache/qr.png") } returns
             DecodeTotpQrImage.Result.Seed("otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP")
 
         val vm = newVm()
-        vm.onQrImagePicked("/cache/qr.png")
+        vm.onQrImagePicked(vm.onQrImageRequested(), "/cache/qr.png")
         runCurrent()
 
         assertEquals("otpauth://totp/Example?secret=JBSWY3DPEHPK3PXP", vm.totpSeed.value)
@@ -208,7 +330,7 @@ class AddPassEntryViewModelTest {
         val vm = newVm()
         vm.onTotpSeedChanged("JBSWY3DPEHPK3PXP")
         runCurrent()
-        vm.onQrImagePicked("/cache/photo.png")
+        vm.onQrImagePicked(vm.onQrImageRequested(), "/cache/photo.png")
         runCurrent()
 
         assertEquals(InvalidEntry("No QR code found in that image"), vm.navigation.receive())
@@ -220,7 +342,7 @@ class AddPassEntryViewModelTest {
         coEvery { decodeTotpQrImage.invoke(any()) } returns DecodeTotpQrImage.Result.UnreadableImage
 
         val vm = newVm()
-        vm.onQrImagePicked("/cache/photo.heic")
+        vm.onQrImagePicked(vm.onQrImageRequested(), "/cache/photo.heic")
         runCurrent()
 
         assertEquals(
@@ -234,7 +356,7 @@ class AddPassEntryViewModelTest {
         coEvery { decodeTotpQrImage.invoke(any()) } returns DecodeTotpQrImage.Result.NotTotp
 
         val vm = newVm()
-        vm.onQrImagePicked("/cache/menu.png")
+        vm.onQrImagePicked(vm.onQrImageRequested(), "/cache/menu.png")
         runCurrent()
 
         assertEquals(InvalidEntry("That QR code is not a TOTP setup code"), vm.navigation.receive())
