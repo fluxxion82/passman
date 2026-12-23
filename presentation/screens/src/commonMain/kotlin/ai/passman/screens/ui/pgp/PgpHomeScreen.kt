@@ -156,14 +156,14 @@ fun PgpHomeScreen(
         val count = selectedIds.size
         val selectedName = pgpKeys.firstOrNull { it.publicKey.keyId in selectedIds }
             ?.publicKey?.userIds?.firstOrNull()?.name
-        val question = when {
-            count != 1 -> "Delete $count PGP keys?"
-            selectedName != null -> "Delete \"$selectedName\"?"
-            else -> "Delete this PGP key?"
+        val target = when {
+            count != 1 -> "$count PGP keys"
+            selectedName != null -> "\"$selectedName\""
+            else -> "this PGP key"
         }
         ConfirmDeleteDialog(
             title = if (count == 1) "Delete PGP key?" else "Delete $count PGP keys?",
-            message = "$question This cannot be undone. Sync can restore this file from another device.",
+            message = "Delete $target from this device? Sync can restore this file from another device.",
             onConfirm = {
                 presenter.deleteSelected()
                 showDeleteConfirm = false

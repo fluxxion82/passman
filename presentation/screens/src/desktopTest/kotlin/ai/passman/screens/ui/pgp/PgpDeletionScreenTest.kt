@@ -78,24 +78,47 @@ class PgpDeletionScreenTest {
     }
 
     @Test
+    fun deleteSelected_confirmationExplainsLocalDeletionAndSyncRecovery() = runComposeUiTest {
+        val named = key(1L, listOf(UserId("Work", "work@example.com", isRevoked = false)))
+        val unnamed = key(2L)
+        val keys = listOf(named, unnamed, key(3L))
+        val vm = openHome(keys)
+
+        fun assertConfirmation(selected: List<PgpKeyPair>, expected: String) {
+            runOnIdle {
+                vm.exitSelection()
+                selected.forEach(vm::toggleSelect)
+            }
+            onNodeWithContentDescription("Delete selected").performClick()
+            onNodeWithText(expected)
+                .assertExists("The confirmation must explain deletion from this device and recovery through sync")
+                .assertIsDisplayed()
+            onNodeWithText("cannot be undone", substring = true, ignoreCase = true).assertDoesNotExist()
+            onNodeWithText("Cancel").performClick()
+        }
+
+        assertConfirmation(
+            listOf(named),
+            "Delete \"Work\" from this device? Sync can restore this file from another device.",
+        )
+        assertConfirmation(
+            listOf(unnamed),
+            "Delete this PGP key from this device? Sync can restore this file from another device.",
+        )
+        assertConfirmation(
+            keys,
+            "Delete 3 PGP keys from this device? Sync can restore this file from another device.",
+        )
+    }
+
+    @Test
     fun deleteSelected_disablesTheActionUntilTheBatchFinishes() = runComposeUiTest {
         val first = key(1L)
         val second = key(2L)
-        val getAll = mockk<GetAllPgpKeys>()
-        coEvery { getAll(Unit) } returns flowOf(listOf(first, second))
         val delete = mockk<DeletePgpKey>()
         val result = CompletableDeferred<Outcome<Unit>>()
         coEvery { delete(1L) } coAnswers { result.await() }
-        val vm = PgpHomeViewModel(getAll, mockk(), mockk(), mockk(), delete, mockk())
-        val actions = mutableStateOf<@Composable RowScope.() -> Unit>({})
-        val bar = mutableStateOf<(@Composable () -> Unit)?>(null)
-        val host = SnackbarHostState()
-        setContent {
-            Column {
-                bar.value?.invoke()
-                PgpHomeScreen(rememberNavController(), vm, actions, bar, host)
-            }
-        }
+        val vm = openHome(listOf(first, second), delete)
 
         runOnIdle { vm.toggleSelect(first) }
         onNodeWithContentDescription("Delete selected").performClick()
@@ -175,6 +198,25 @@ class PgpDeletionScreenTest {
         onNodeWithText("Create public key file")
             .assertExists("A failed write must leave the creation button available for retry")
             .assertIsEnabled()
+    }
+
+    private fun ComposeUiTest.openHome(
+        keys: List<PgpKeyPair>,
+        delete: DeletePgpKey = mockk(),
+    ): PgpHomeViewModel {
+        val getAll = mockk<GetAllPgpKeys>()
+        coEvery { getAll(Unit) } returns flowOf(keys)
+        val vm = PgpHomeViewModel(getAll, mockk(), mockk(), mockk(), delete, mockk())
+        val actions = mutableStateOf<@Composable RowScope.() -> Unit>({})
+        val bar = mutableStateOf<(@Composable () -> Unit)?>(null)
+        val host = SnackbarHostState()
+        setContent {
+            Column {
+                bar.value?.invoke()
+                PgpHomeScreen(rememberNavController(), vm, actions, bar, host)
+            }
+        }
+        return vm
     }
 
     private fun ComposeUiTest.openDetails(
