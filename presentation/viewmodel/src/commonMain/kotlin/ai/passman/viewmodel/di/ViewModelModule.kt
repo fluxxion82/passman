@@ -147,6 +147,7 @@ val viewModelModule = module {
             getKeystore = get(),
             addKeystoreKey = get(),
             addPassword = get(),
+            copyToClipboard = get(),
         )
     }
     viewModel { params ->

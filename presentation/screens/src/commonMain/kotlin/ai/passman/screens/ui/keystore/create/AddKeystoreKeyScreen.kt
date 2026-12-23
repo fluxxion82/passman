@@ -1,6 +1,7 @@
 package ai.passman.screens.ui.keystore.create
 
 import ai.passman.design.keystore.AddKeystoreKeyContent
+import ai.passman.screens.ui.password.CredentialPromptDialog
 import ai.passman.viewmodel.keystore.create.AddKeystoreKeyViewModel
 import ai.passman.viewvo.navigation.Back
 import ai.passman.viewvo.navigation.ErrorCreation
@@ -9,15 +10,17 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.*
 import androidx.navigation.NavController
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 
 @Composable
 fun AddKeystoreKeyScreen(navController: NavController, snackbarHostState: SnackbarHostState, presenter: AddKeystoreKeyViewModel) {
-    val scope = rememberCoroutineScope()
-    LaunchedEffect(scope) {
+    LaunchedEffect(presenter, snackbarHostState) {
         presenter.navigation.receiveAsFlow().collect { navEvent ->
             when (navEvent) {
                 Back -> navController.navigateUp()
-                is ErrorCreation -> snackbarHostState.showSnackbar("Error adding key: ${navEvent.message}")
+                is ErrorCreation -> launch {
+                    snackbarHostState.showSnackbar(presenter.snackbarMessage(navEvent))
+                }
                 SuccessCreation -> navController.navigateUp()
             }
         }
@@ -31,6 +34,14 @@ fun AddKeystoreKeyScreen(navController: NavController, snackbarHostState: Snackb
     val keystorePassword by presenter.keystorePassword.collectAsState()
     val isSavePassToListChecked by presenter.isSavePassToListChecked.collectAsState()
     val isLoading by presenter.isLoading.collectAsState()
+
+    CredentialPromptDialog(
+        prompt = presenter.credentialPrompt,
+        copyFailed = presenter.copyFailed,
+        onConfirm = presenter::confirmCredentialPrompt,
+        onCopy = presenter::copyCredential,
+        onCancel = presenter::cancelCredentialPrompt,
+    )
 
     AddKeystoreKeyContent(
         keyStoreType = keyStoreType,

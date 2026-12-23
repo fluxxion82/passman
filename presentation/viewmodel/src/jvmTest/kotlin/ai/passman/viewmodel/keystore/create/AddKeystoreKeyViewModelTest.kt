@@ -100,6 +100,7 @@ class AddKeystoreKeyViewModelTest {
         getKeystore = getKeystore,
         addKeystoreKey = addKeystoreKey,
         addPassword = addPassword,
+        copyToClipboard = mockk(),
     )
 
     /** Adding a key runs a slow keygen; a double-tap must not mint two keys. */
@@ -110,13 +111,7 @@ class AddKeystoreKeyViewModelTest {
             Outcome.Error("boom", AuthFailure.KeystoreCreationFailure)
         }
 
-        val vm = AddKeystoreKeyViewModel(
-            keystorePath = "/tmp/store.pfx",
-            keystoreName = "store",
-            getKeystore = getKeystore,
-            addKeystoreKey = addKeystoreKey,
-            addPassword = addPassword,
-        )
+        val vm = newVm()
         runCurrent()
         vm.onAddKeyClick()
         runCurrent()
