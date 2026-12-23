@@ -11,6 +11,7 @@ import ai.passman.domain.pgp.model.SubKeyAction
 import ai.passman.domain.pgp.model.UserId
 import ai.passman.domain.pgp.model.UserIdAction
 import ai.passman.domain.pgp.persistence.PgpEventPersistence
+import ai.passman.domain.pgp.repository.PgpRepository
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -74,6 +75,28 @@ class PgpWriteEventsTest {
 
         assertIs<Outcome.Error>(outcome)
         assertEquals(emptyList(), events.recorded, "nothing was written for a key list to pick up")
+    }
+
+    @Test
+    fun `deletion refreshes the list only when files changed`() = runTest {
+        val refused = Outcome.Error("shared file", PgpFailure.DeleteKeyPairFailure)
+        val partial = Outcome.Error("public file remains", PgpFailure.PartialKeyDeletion)
+        val repository = object : PgpRepository by FakePgpRepository() {
+            override suspend fun deletePgpKey(keyId: Long): Outcome<Unit> = when (keyId) {
+                1L -> refused
+                2L -> partial
+                else -> Outcome.Success(Unit)
+            }
+        }
+        val delete = DeletePgpKey(repository, events)
+
+        assertEquals<Outcome<Unit>>(refused, delete(1L), "the refusal must reach the caller")
+        assertEquals(emptyList(), events.recorded, "a refusal must not refresh an unchanged list")
+        assertEquals<Outcome<Unit>>(partial, delete(2L), "the caller must see the partial failure")
+        assertEquals(listOf<PgpEvent>(PgpEvent.KeyModified), events.recorded, "the list must show the survivor")
+        events.recorded.clear()
+        assertIs<Outcome.Success<Unit>>(delete(3L), "a complete deletion must report success")
+        assertEquals(listOf<PgpEvent>(PgpEvent.KeyModified), events.recorded, "a deleted key must leave the list")
     }
 
     // ------------------------------------------------------------------ import

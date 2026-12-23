@@ -1,12 +1,18 @@
 package ai.passman.pgp.utils
 
 import ai.passman.pgp.bundled.BundledDeveloperKey
+import org.bouncycastle.bcpg.BCPGOutputStream
+import org.bouncycastle.bcpg.PacketTags
+import org.bouncycastle.bcpg.PaddingPacket
 import org.bouncycastle.openpgp.PGPPublicKeyRing
 import org.bouncycastle.openpgp.PGPUtil
 import org.bouncycastle.openpgp.jcajce.JcaPGPObjectFactory
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -14,6 +20,97 @@ import kotlin.test.assertTrue
  * Use a private algorithm ID to exercise the case where the provider silently drops a subkey.
  */
 class PgpKeyRingSupportTest {
+
+    @Test
+    fun `framing between rings leaves both primaries visible to deletion`() {
+        val ring = developerRingBytes()
+        val marker = byteArrayOf(0xca.toByte(), 3) + "PGP".toByteArray()
+        val inventory = inspectKeyFileForDeletion(ring + marker + PaddingPacket(ByteArray(4)).encoded + ring)
+
+        assertTrue(inventory.complete, "marker and padding between rings must count as framing")
+        assertEquals(2, inventory.primaries.size, "deletion must see both primaries across the framing")
+    }
+
+    @Test
+    fun `a damaged secret packet retains the identity of its public portion`() {
+        val ring = JcaPGPObjectFactory(developerRingBytes()).nextObject() as PGPPublicKeyRing
+        val body = ring.publicKey.publicKeyPacket.encodedContents + byteArrayOf(254.toByte(), 9, 3)
+        val encoded = ByteArrayOutputStream()
+        BCPGOutputStream(encoded, PacketTags.SECRET_KEY, body.size.toLong()).use { it.write(body) }
+
+        val inventory = inspectKeyFileForDeletion(encoded.toByteArray())
+
+        assertFalse(inventory.complete, "a truncated S2K must make the inventory incomplete")
+        val primary = inventory.primaries.singleOrNull()
+        assertEquals(ring.publicKey.keyID, primary?.keyId, "the intact public portion must identify the key")
+        assertTrue(primary?.secret == true, "the damaged packet must still be classified as secret")
+    }
+
+    @Test
+    fun `a truncated secret packet still identifies its intact public portion`() {
+        val ring = JcaPGPObjectFactory(developerRingBytes()).nextObject() as PGPPublicKeyRing
+        val publicBody = ring.publicKey.publicKeyPacket.encodedContents
+        val encoded = ByteArrayOutputStream()
+        BCPGOutputStream(encoded, PacketTags.SECRET_KEY, publicBody.size.toLong() + 10).use { it.write(publicBody) }
+
+        val inventory = inspectKeyFileForDeletion(encoded.toByteArray())
+
+        assertFalse(inventory.complete, "a short body must prevent deletion")
+        assertEquals(ring.publicKey.keyID, inventory.primaries.singleOrNull()?.keyId, "a short secret must retain its ID")
+    }
+
+    @Test
+    fun `a headerless ring must account for all the input`() {
+        val encoded = Base64.getEncoder().encodeToString(developerRingBytes())
+        val inventory = inspectKeyFileForDeletion("$encoded\n-\ntrailing data".toByteArray())
+
+        assertFalse(inventory.complete, "a dash must not hide extra content after a Base64 ring")
+        assertEquals(1, inventory.primaries.size, "a damaged tail must not hide the decoded primary")
+    }
+
+    @Test
+    fun `a Base64 ring in front of an armored block is found`() {
+        val ring = developerRingBytes()
+        val padding = PaddingPacket(ByteArray(3)).encoded
+        // Whole Base64 groups, so no '=' ends the decoding before the armored block.
+        val front = generateSequence(ring) { it + padding }.first { it.size % 3 == 0 }
+        val file = Base64.getMimeEncoder().encodeToString(front) + "\n" + BundledDeveloperKey.ARMOR
+
+        val inventory = inspectKeyFileForDeletion(file.toByteArray())
+
+        assertEquals(2, inventory.primaries.size, "the ring without armor headers must not count as a note")
+        assertFalse(inventory.complete, "a second ring in the file must prevent deletion")
+    }
+
+    @Test
+    fun `a note in front of an armored block is allowed`() {
+        val inventory = inspectKeyFileForDeletion("My key, 2026\n\n${BundledDeveloperKey.ARMOR}".toByteArray())
+
+        assertTrue(inventory.complete, "a note is not key material")
+        assertEquals(1, inventory.primaries.size, "only the armored key is in the file")
+    }
+
+    @Test
+    fun `surplus bytes in a public subkey prevent deletion`() {
+        val ring = JcaPGPObjectFactory(developerRingBytes()).nextObject() as PGPPublicKeyRing
+        val subkey = ring.publicKeys.asSequence().first { !it.isMasterKey }.publicKeyPacket.encodedContents
+        fun fileWith(body: ByteArray): ByteArray {
+            val encoded = ByteArrayOutputStream()
+            BCPGOutputStream(encoded, PacketTags.PUBLIC_SUBKEY, body.size.toLong()).use { it.write(body) }
+            return ring.publicKey.publicKeyPacket.encoded + encoded.toByteArray()
+        }
+
+        assertTrue(inspectKeyFileForDeletion(fileWith(subkey)).complete, "the unmodified subkey must be accepted")
+        val inventory = inspectKeyFileForDeletion(fileWith(subkey + developerRingBytes()))
+        assertFalse(inventory.complete, "bytes the decoder ignores could be another ring")
+    }
+
+    @Test
+    fun `a malformed marker prevents deletion`() {
+        val inventory = inspectKeyFileForDeletion(developerRingBytes() + byteArrayOf(0xca.toByte(), 2, 0, 0))
+
+        assertFalse(inventory.complete, "only a marker holding PGP is framing")
+    }
 
     @Test
     fun `the bundled developer key is supported`() {

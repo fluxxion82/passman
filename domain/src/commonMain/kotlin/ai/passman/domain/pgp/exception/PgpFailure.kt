@@ -35,6 +35,7 @@ sealed class PgpFailure : Failure.FeatureFailure() {
     data object RevokeSubKeyFailure : FeatureFailure()
     data object ChangePasswordFailure : FeatureFailure()
     data object DeleteKeyPairFailure : FeatureFailure()
+    data object PartialKeyDeletion : FeatureFailure()
     data object SharePublicKeyFailure : FeatureFailure()
     data object PublicKeyFileNotWritten : FeatureFailure()
     data object ExportPrivateKeyFailure : FeatureFailure()

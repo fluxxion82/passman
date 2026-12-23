@@ -22,11 +22,12 @@ class DeleteKeyViewModel(
     fun onConfirmDeleteClick() {
         viewModelScope.launch {
             val outcome = deletePgpKey(keyId)
-
+            isError.value = !outcome.isSuccessful()
             if (outcome.isSuccessful()) {
+                errorMessage.value = ""
                 navigation.send(DeleteSuccess)
             } else {
-                errorMessage.emit(outcome.message)
+                errorMessage.value = outcome.message.ifBlank { "Could not delete the PGP key." }
             }
         }
     }

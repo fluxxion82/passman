@@ -1,6 +1,13 @@
 package ai.passman.pgp.utils
 
+import org.bouncycastle.bcpg.ArmoredInputStream
+import org.bouncycastle.bcpg.BCPGInputStream
+import org.bouncycastle.bcpg.BCPGOutputStream
+import org.bouncycastle.bcpg.PacketTags
+import org.bouncycastle.bcpg.PublicKeyPacket
 import org.bouncycastle.openpgp.PGPUtil
+import org.bouncycastle.openpgp.operator.bc.BcKeyFingerprintCalculator
+import org.bouncycastle.util.encoders.Hex
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
@@ -140,6 +147,152 @@ private fun inspectKeyRingPackets(packets: ByteArray): PgpKeyRingSupport {
     return if (sawKeyPacket) PgpKeyRingSupport.Supported else PgpKeyRingSupport.NotAKeyRing
 }
 
+class DeletionKeyInventory internal constructor(
+    val primaries: List<Primary>,
+    val complete: Boolean,
+    val extraContent: Boolean,
+) {
+    data class Primary(val keyId: Long, val fingerprint: String, val secret: Boolean)
+}
+
+/** Inspect every block independently so even a broken first block cannot hide a later secret ring. */
+fun inspectKeyFileForDeletion(bytes: ByteArray): DeletionKeyInventory {
+    val primaries = mutableListOf<DeletionKeyInventory.Primary>()
+    if (bytes.firstOrNull()?.toInt()?.and(0x80) == 0x80) {
+        val complete = scanDeletionPackets(bytes, primaries)
+        return DeletionKeyInventory(primaries, complete, extraContent = false)
+    }
+
+    // ISO-8859-1 keeps the character offsets identical to the byte offsets used by the decoder.
+    val text = bytes.toString(Charsets.ISO_8859_1)
+    var header = Regex("(?m)^-----BEGIN [^\\r\\n]*").find(text)
+    // BC can stop at a dash even without armor headers. Raw Base64 has no such terminator.
+    var complete = header != null || '-' !in text
+    var extraContent = false
+    val preamble = header?.range?.first ?: 0
+    if (text.take(preamble).isNotBlank()) {
+        // Usually a note, but Base64 without armor headers is a key ring to the decoder too.
+        val (packets, _) = decodeArmor(bytes, 0, preamble, headerless = true)
+        scanDeletionPackets(packets, primaries)
+        if (primaries.isNotEmpty()) complete = false
+    }
+    do {
+        val next = header?.next()
+        val start = header?.range?.first ?: 0
+        val end = next?.range?.first ?: bytes.size
+        val (packets, intact) = decodeArmor(bytes, start, end, headerless = header == null)
+        if (!intact) complete = false
+        if (!scanDeletionPackets(packets, primaries)) complete = false
+        if (header != null) {
+            val footer = when (header.value.trimEnd()) {
+                "-----BEGIN PGP PUBLIC KEY BLOCK-----" -> "-----END PGP PUBLIC KEY BLOCK-----"
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----" -> "-----END PGP PRIVATE KEY BLOCK-----"
+                else -> null
+            }
+            // BC also stops at a malformed dashed line. Only a matching footer ends a clean block.
+            val lines = text.substring(header.range.last + 1, end).lineSequence().iterator()
+            val boundary = lines.asSequence().firstOrNull { it.trimStart().startsWith('-') }
+            if (footer == null || boundary?.trim() != footer) complete = false
+            if (next != null || lines.asSequence().any { it.isNotBlank() }) extraContent = true
+        }
+        header = next
+    } while (header != null)
+    return DeletionKeyInventory(primaries, complete, extraContent)
+}
+
+/** The bytes decoded from one stretch of text, and whether decoding reached its end. */
+private fun decodeArmor(bytes: ByteArray, start: Int, end: Int, headerless: Boolean): Pair<ByteArray, Boolean> {
+    val input = bytes.inputStream(start, end - start)
+    val decoded = ByteArrayOutputStream()
+    try {
+        val armor = if (headerless) PGPUtil.getDecoderStream(input) else ArmoredInputStream(input)
+        while (true) {
+            val byte = armor.read()
+            if (byte < 0) break
+            decoded.write(byte)
+        }
+    } catch (_: Exception) {
+        // A bad checksum or damaged tail can follow a completely readable primary.
+        return decoded.toByteArray() to false
+    }
+    return decoded.toByteArray() to true
+}
+
+/** Retain each primary as soon as its packet is readable, even if the rest of the ring is damaged. */
+private fun scanDeletionPackets(packets: ByteArray, primaries: MutableList<DeletionKeyInventory.Primary>): Boolean {
+    val reader = PacketReader(packets)
+    val calculator = BcKeyFingerprintCalculator()
+    var complete = true
+    var inRing = false
+    while (reader.position < packets.size) {
+        val start = reader.position
+        val packet = try {
+            reader.next(recoverTruncatedPrimary = true) as? PacketRead.Packet ?: return false
+        } catch (_: EOFException) {
+            return false
+        }
+        if (packet.tag == PacketTags.MARKER || packet.tag == PacketTags.PADDING) {
+            if (packet.tag == PacketTags.MARKER && !packet.body.contentEquals("PGP".toByteArray())) complete = false
+            continue
+        }
+        if (packet.truncated) complete = false
+        val primary = packet.tag == TAG_PUBLIC_KEY || packet.tag == TAG_SECRET_KEY
+        if (primary) inRing = true
+        if (!inRing) complete = false
+        when (packet.tag) {
+            TAG_PUBLIC_SUBKEY, TAG_SECRET_SUBKEY -> {
+                // Even an unknown subkey algorithm belongs to the preceding primary. Its
+                // packet boundary is enough to continue looking for other owners.
+                val algorithm = packet.algorithmId()
+                if (algorithm == null) complete = false
+                if (algorithm !in SUPPORTED_ALGORITHMS) continue
+            }
+            TAG_PUBLIC_KEY, TAG_SECRET_KEY, PacketTags.SIGNATURE, PacketTags.TRUST,
+            PacketTags.USER_ID, PacketTags.USER_ATTRIBUTE -> Unit
+            else -> {
+                complete = false
+                continue
+            }
+        }
+        // Decode one bounded packet at a time so a bad packet cannot hide the next primary.
+        try {
+            val input = BCPGInputStream.wrap(packets.inputStream(start, reader.position - start))
+            if (!primary) {
+                val decoded = input.readPacket()
+                // Surplus bytes after the key material could be another ring.
+                if (packet.tag == TAG_PUBLIC_SUBKEY &&
+                    (decoded as PublicKeyPacket).encodedContents.size != packet.body.size
+                ) complete = false
+                continue
+            }
+            // A secret packet starts with the public key. Record its identity before parsing
+            // the S2K and secret material, which may be damaged independently.
+            val secret = packet.tag == TAG_SECRET_KEY
+            val public = if (secret || packet.truncated) {
+                val encoded = ByteArrayOutputStream()
+                BCPGOutputStream(encoded, TAG_PUBLIC_KEY, packet.body.size.toLong()).use { it.write(packet.body) }
+                BCPGInputStream.wrap(encoded.toByteArray().inputStream()).readPacket() as PublicKeyPacket
+            } else {
+                input.readPacket() as PublicKeyPacket
+            }
+            val fingerprint = calculator.calculateFingerprint(public)
+            primaries += DeletionKeyInventory.Primary(
+                keyId = PublicKeyPacket.getKeyID(public, fingerprint),
+                fingerprint = Hex.toHexString(fingerprint),
+                secret = secret,
+            )
+            if (secret) {
+                input.readPacket()
+            } else if (public.encodedContents.size != packet.body.size) {
+                complete = false
+            }
+        } catch (_: Exception) {
+            complete = false
+        }
+    }
+    return complete && inRing
+}
+
 /** What one step of [PacketReader] produced. */
 private sealed interface PacketRead {
     /** Nothing left, and nothing was skipped to get here. */
@@ -148,7 +301,7 @@ private sealed interface PacketRead {
     /** A length form this walker cannot step over, so the remainder cannot be vouched for. */
     data object Unreadable : PacketRead
 
-    data class Packet(val tag: Int, val body: ByteArray) : PacketRead {
+    data class Packet(val tag: Int, val body: ByteArray, val truncated: Boolean) : PacketRead {
         /**
          * The algorithm byte, or null if the body is too short or the version is one nobody has
          * defined. v4, v5 (LibrePGP) and v6 all place it directly after the 4-byte creation time;
@@ -177,7 +330,7 @@ private class PacketReader(private val bytes: ByteArray) {
         private set
 
     /** The next step. Throws [EOFException] on a truncated or desynchronised header. */
-    fun next(): PacketRead {
+    fun next(recoverTruncatedPrimary: Boolean = false): PacketRead {
         if (position >= bytes.size) return PacketRead.EndOfInput
 
         val header = readByte()
@@ -194,11 +347,15 @@ private class PacketReader(private val bytes: ByteArray) {
         // caller must not conclude anything about them. Neither form is legal on a key packet.
         if (length == null) return PacketRead.Unreadable
 
-        val end = position + length
-        if (length < 0 || length > bytes.size - position) throw EOFException("packet runs past end of input")
+        // Only the deletion inventory can use a partial primary to identify a file it must leave alone.
+        val truncated = length < 0 || length > bytes.size - position
+        if (truncated && !(recoverTruncatedPrimary && (tag == TAG_PUBLIC_KEY || tag == TAG_SECRET_KEY))) {
+            throw EOFException("packet runs past end of input")
+        }
+        val end = if (truncated) bytes.size else position + length
         val body = bytes.copyOfRange(position, end)
         position = end
-        return PacketRead.Packet(tag, body)
+        return PacketRead.Packet(tag, body, truncated)
     }
 
     private fun readByte(): Int {

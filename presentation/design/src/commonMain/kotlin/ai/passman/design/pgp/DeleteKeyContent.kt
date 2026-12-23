@@ -31,7 +31,10 @@ fun DeleteKeyContent(
             onDismissRequest = onCancelClick,
             title = { Text("Delete key pair?") },
             text = {
-                Text("This deletes the public and secret key. Data encrypted to this key can no longer be decrypted.")
+                Text(
+                    "This deletes the public and secret key. Data encrypted to this key can no longer be decrypted. " +
+                        "Sync can restore this file from another device.",
+                )
             },
             confirmButton = {
                 TextButton(onClick = onConfirmDeleteClick) {

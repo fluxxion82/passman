@@ -231,7 +231,7 @@ class PgpHomeViewModelTest {
 
         vm.deleteSelected()
 
-        assertEquals("Deleted 2 of 3 PGP keys; 1 failed", vm.userMessages.receive())
+        assertEquals("Deleted 2 of 3 PGP keys; 1 failed. locked", vm.userMessages.receive())
         assertEquals(emptySet(), vm.selectedIds.value)
     }
 

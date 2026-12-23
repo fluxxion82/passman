@@ -1,6 +1,8 @@
 package ai.passman.viewmodel.pgp
 
+import ai.passman.domain.base.catchingCancellable
 import ai.passman.domain.base.invoke
+import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.base.model.isSuccessful
 import ai.passman.domain.connectivity.GetSyncTargets
 import ai.passman.domain.connectivity.UpdateTrustedDeviceHost
@@ -8,6 +10,7 @@ import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.pgp.DeletePgpKey
 import ai.passman.domain.pgp.GetAllPgpKeys
 import ai.passman.domain.pgp.ImportDeveloperKey
+import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.settings.SyncPgpKeys
 import ai.passman.domain.settings.model.SyncSessionState
@@ -101,14 +104,27 @@ open class PgpHomeViewModel(
         val ids = selectedIds.value
         if (ids.isEmpty()) return
         viewModelScope.launch {
-            var success = 0
-            var failed = 0
-            ids.forEach { id ->
-                val outcome = runCatching { deletePgpKey(id) }.getOrNull()
-                if (outcome != null && outcome.isSuccessful()) success++ else failed++
+            val failures = ids.mapNotNull { id ->
+                catchingCancellable { deletePgpKey(id) }.getOrElse {
+                    Outcome.Error("Could not delete the PGP key.", PgpFailure.DeleteKeyPairFailure)
+                } as? Outcome.Error
             }
             selectedIds.value = emptySet()
-            userMessages.send(buildDeleteMessage(success, failed, ids.size, "PGP key"))
+            val summary = buildDeleteMessage(ids.size - failures.size, failures.size, ids.size, "PGP key")
+            val first = failures.firstOrNull()
+            val message = when {
+                first == null -> summary
+                ids.size == 1 -> first.message.ifBlank { summary }
+                else -> buildString {
+                    append(summary)
+                    if (failures.any { it.cause == PgpFailure.PartialKeyDeletion }) {
+                        append(". At least one key may be only partially deleted")
+                    }
+                    append(". ")
+                    append(first.message.ifBlank { "Could not delete the PGP key." })
+                }
+            }
+            userMessages.send(message)
         }
     }
 

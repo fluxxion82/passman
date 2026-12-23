@@ -17,6 +17,7 @@ import ai.passman.pgp.service.PgpClient
 import ai.passman.pgp.utils.PgpGenerationException
 import ai.passman.pgp.utils.PgpKeyRingSupport
 import ai.passman.pgp.utils.PgpKeys
+import ai.passman.pgp.utils.inspectKeyFileForDeletion
 import ai.passman.pgp.utils.inspectKeyRingSupport
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.platform.transfer.PgpTransferService
@@ -88,6 +89,7 @@ internal class LocalPgpRepository(
      * generation and public-key export.
      */
     private val durable: DurableWriter = DurableFiles,
+    private val deleteFile: (File) -> Unit = { Files.delete(it.toPath()) },
 ) : PgpRepository {
     private val pgpDir = "${platform.getLocalPath()}${File.separator}pgp${File.separator}"
 
@@ -407,13 +409,13 @@ internal class LocalPgpRepository(
      * is about to vanish. Same suffix contract as DirectoryBundler's sync exclusion, so what
      * the listing ignores is exactly what sync never ships.
      */
-    private fun keyFiles(userName: String): List<File> =
+    private fun keyFiles(userName: String, strict: Boolean = false): List<File> =
         File("$pgpDir$userName")
             .listFiles { file ->
                 file.isFile && !file.name.endsWith(DirectoryBundler.TEMP_FILE_SUFFIX)
             }
-            .orEmpty()
-            .sortedBy { it.name }
+            ?.sortedBy { it.name }
+            ?: if (strict) throw IOException("Could not list the key directory.") else emptyList()
 
     /**
      * Every key entry in the user's key directory, in file-name order so callers that dedup by
@@ -1088,47 +1090,77 @@ internal class LocalPgpRepository(
             ?.fingerprint?.joinToString("") { byte -> String.format("%02X", byte) }
     }
 
+    private fun deleteFailure(message: String) = Outcome.Error(message, PgpFailure.DeleteKeyPairFailure)
+
+    private fun deletionInventory(userName: String, keyId: Long): Outcome<List<File>> {
+        val files = catchingCancellable { keyFiles(userName, strict = true) }.getOrElse {
+            return deleteFailure("Could not list the key directory.")
+        }
+        val secrets = mutableListOf<File>()
+        val certificates = mutableListOf<File>()
+        var fingerprint: String? = null
+        for (file in files) {
+            val inventory = catchingCancellable { inspectKeyFileForDeletion(file.readBytes()) }.getOrElse {
+                return deleteFailure("Could not read key file ${file.name}.")
+            }
+            val primaries = inventory.primaries
+            if (primaries.none { it.keyId == keyId }) continue
+            if (primaries.any { it.keyId != keyId }) {
+                return deleteFailure("${file.name} is shared with other keys.")
+            }
+            if (inventory.extraContent) {
+                return deleteFailure("${file.name} contains extra data after the first key block.")
+            }
+            if (!inventory.complete) return deleteFailure("Could not read all of key file ${file.name}.")
+            if (fingerprint == null) fingerprint = primaries.first().fingerprint
+            if (primaries.any { it.fingerprint != fingerprint }) {
+                return deleteFailure("Multiple keys share this ID, including a key in ${file.name}.")
+            }
+            if (primaries.any { it.secret }) secrets += file else certificates += file
+        }
+        return Outcome.Success(secrets + certificates)
+    }
+
     override suspend fun deletePgpKey(keyId: Long): Outcome<Unit> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
-            // Delete EVERY file that carries this key, by scanning the key directory — not the
-            // single path recorded on the listed entry. A keypair lives in two files
-            // (<name>_public_ring.asc + <name>_secret_ring.asc), and processKeyRing emits a
-            // public-typed entry from the SECRET ring too; getKeys' last-file-wins dedup then
-            // pointed the listed public entry's path at the secret file, so the old
-            // delete-by-recorded-path removed the secret file twice and left the public ring
-            // behind — the key stayed in the list until a second delete.
             val user = userPreferences.getUser() as AppUser.LoggedIn
-            var deletedAny = false
-            // Each file is parsed to decide whether it holds only this key, and then deleted on the
-            // strength of that answer - read and delete both inside, or a sync could replace a ring
-            // between the two and the delete would remove a file nobody inspected.
             inKeyDirectory(user.userName) {
-                val entries = readKeyEntries(user.userName)
-                if (entries.ambiguousId(keyId)) {
-                    return@inKeyDirectory Outcome.Error("Multiple keys share this ID", PgpFailure.DeleteKeyPairFailure)
-                }
-                entries.groupBy { it.key.path }.forEach { (path, fileEntries) ->
-                    val file = File(path)
-                    val primaries = fileEntries.map { it.key }
-                    if (primaries.none { it.keyId == keyId }) return@forEach
-                    if (primaries.any { it.keyId != keyId }) {
-                        // Mixed-ring file (e.g. an imported collection): deleting the whole file would
-                        // take unrelated keys with it. Leave it and surface the partial delete.
-                        KLogger.e { "deletePgpKey: ${file.name} also contains other keys; not deleting it" }
-                        return@forEach
+                val inventory = deletionInventory(user.userName, keyId)
+                if (!inventory.isSuccessful()) return@inKeyDirectory inventory
+                val targets = inventory.value
+                if (targets.isEmpty()) return@inKeyDirectory deleteFailure("key not found")
+
+                var deleted = 0
+                for (file in targets) {
+                    val failure = catchingCancellable { deleteFile(file) }.exceptionOrNull()
+                    if (failure != null) {
+                        KLogger.e(failure) { "failed to delete ${file.name}" }
+                        break
                     }
-                    if (file.delete()) deletedAny = true
+                    deleted++
                 }
-                if (deletedAny) {
-                    Outcome.Success(Unit)
-                } else {
-                    Outcome.Error("key not found", PgpFailure.DeleteKeyPairFailure)
+
+                val rescan = deletionInventory(user.userName, keyId)
+                if (rescan.isSuccessful() && rescan.value.isEmpty()) return@inKeyDirectory Outcome.Success(Unit)
+                if (deleted == 0) return@inKeyDirectory deleteFailure("Could not delete ${targets.first().name}.")
+                if (rescan is Outcome.Error && deleted == targets.size) {
+                    return@inKeyDirectory Outcome.Error(
+                        "The key files were deleted, but the app could not check that none are left. ${rescan.message}",
+                        PgpFailure.PartialKeyDeletion,
+                    )
                 }
+                val remaining = if (rescan.isSuccessful()) rescan.value else targets.drop(deleted)
+                val message = buildString {
+                    append("Part of the key remains on this device")
+                    if (remaining.isNotEmpty()) append(" in " + remaining.joinToString { it.name })
+                    append(".")
+                    if (rescan is Outcome.Error) append(" ${rescan.message}")
+                }
+                Outcome.Error(message, PgpFailure.PartialKeyDeletion)
             }
-        }.onFailure {
-            KLogger.e(it) { "failed to delete key pair" }
         }.getOrElse {
-            Outcome.Error("failed to delete key pair", PgpFailure.DeleteKeyPairFailure)
+            KLogger.e(it) { "failed to delete key pair" }
+            deleteFailure("Failed to delete the key pair.")
         }
     }
 

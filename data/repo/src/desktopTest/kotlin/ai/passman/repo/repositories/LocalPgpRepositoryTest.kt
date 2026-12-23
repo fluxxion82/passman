@@ -31,7 +31,9 @@ import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
+import java.util.Base64
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -48,6 +50,8 @@ import org.bouncycastle.bcpg.BCPGInputStream
 import org.bouncycastle.bcpg.BCPGOutputStream
 import org.bouncycastle.bcpg.HashAlgorithmTags
 import org.bouncycastle.bcpg.PacketTags
+import org.bouncycastle.bcpg.PublicKeyAlgorithmTags
+import org.bouncycastle.bcpg.PublicKeyPacket
 import org.bouncycastle.bcpg.S2K
 import org.bouncycastle.bcpg.SecretKeyPacket
 import org.bouncycastle.bcpg.SignaturePacket
@@ -1015,8 +1019,7 @@ class LocalPgpRepositoryTest {
         val before = repository.getKeys().single().publicKey.keyId
         publicRingFile.writeBytes(binaryRingWithUnknownSubkey())
 
-        // Refusing to LIST it would leave the user no way to remove it — delete resolves the file
-        // through the same listing. Sharing it is what gets refused, not seeing it.
+        // The user still needs to be able to select this key for deletion.
         assertEquals(before, repository.getKeys().single().publicKey.keyId)
     }
 
@@ -1863,6 +1866,309 @@ class LocalPgpRepositoryTest {
         )
 
         assertIs<Outcome.Error>(result)
+    }
+
+    @Test
+    fun deletePgpKey_acceptsAPreambleBeforeOneArmoredBlock() = runBlocking {
+        publicRingFile.writeBytes("Key for Alice\n".toByteArray() + publicRingFile.readBytes())
+
+        assertKeyFilesDeleted("a preamble accepted on import must not prevent deletion")
+    }
+
+    @Test
+    fun deletePgpKey_acceptsHeaderlessBase64() = runBlocking {
+        publicRingFile.writeBytes(Base64.getEncoder().encode(publicRing.encoded))
+
+        assertKeyFilesDeleted("a complete Base64 ring without armor headers must be deletable")
+    }
+
+    @Test
+    fun deletePgpKey_acceptsMarkerAndPaddingAroundTheRing() = runBlocking {
+        val marker = byteArrayOf(0xca.toByte(), 3) + "PGP".toByteArray()
+        val padding = byteArrayOf(0xd5.toByte(), 2, 0, 0)
+        publicRingFile.writeBytes(marker + publicRing.encoded + padding)
+
+        assertKeyFilesDeleted("marker and padding packets must not prevent deletion")
+    }
+
+    @Test
+    fun deletePgpKey_refusesABrokenSecretS2kBesideAGoodPublicRing() = runBlocking {
+        val primary = BCPGInputStream.wrap(secretRing.encoded.inputStream()).readPacket() as SecretKeyPacket
+        val body = primary.encodedContents
+        // The v4 S2K type follows the public material, usage octet and cipher id.
+        body[primary.publicKeyPacket.encodedContents.size + 2] = 99
+        BCPGOutputStream(secretRingFile.outputStream(), PacketTags.SECRET_KEY, body.size.toLong()).use { it.write(body) }
+
+        assertDeleteRefusedWithoutChanges("a broken S2K must not hide the matching secret primary", secretRingFile)
+    }
+
+    @Test
+    fun deletePgpKey_refusesSurplusBytesInsideAPublicPrimary() = runBlocking {
+        val body = publicRing.publicKey.publicKeyPacket.encodedContents + byteArrayOf(1, 2, 3)
+        BCPGOutputStream(publicRingFile.outputStream(), PacketTags.PUBLIC_KEY, body.size.toLong()).use { it.write(body) }
+
+        assertDeleteRefusedWithoutChanges("unaccounted bytes inside the public packet must block deletion", publicRingFile)
+    }
+
+    @Test
+    fun deletePgpKey_refusesASharedSecretFileBeforeDeletingThePublicRing() = runBlocking {
+        writeMultiKeySecretFile(secretRingFile.name)
+
+        assertDeleteRefusedWithoutChanges("a secret file shared with another key must prevent deletion")
+    }
+
+    @Test
+    fun deletePgpKey_refusesASharedPublicFileBeforeDeletingTheSecretRing() = runBlocking {
+        val other = otherKeyForDeletion().generatePublicKeyRing()
+        publicRingFile.writeBytes(publicRing.encoded + other.encoded)
+
+        assertDeleteRefusedWithoutChanges("a public file shared with another key must prevent deletion")
+    }
+
+    @Test
+    fun deletePgpKey_refusesASecretRingHiddenBehindAnotherArmoredKey() = runBlocking {
+        val secret = secretRingFile.readBytes()
+        PgpKeys.savePublicKeyRingToFile(otherKeyForDeletion().generatePublicKeyRing(), secretRingFile.absolutePath)
+        secretRingFile.appendBytes(secret)
+
+        assertDeleteRefusedWithoutChanges("a secret ring behind another armored key must block deletion", secretRingFile)
+    }
+
+    @Test
+    fun deletePgpKey_refusesATruncatedUserIdAfterTheSelectedPrimary() = runBlocking {
+        val truncatedId = UserIDPacket("Incomplete").encoded.dropLast(1).toByteArray()
+        publicRingFile.writeBytes(publicRing.publicKey.publicKeyPacket.encoded + truncatedId)
+
+        assertDeleteRefusedWithoutChanges("a broken user ID must not hide its primary key", publicRingFile)
+    }
+
+    @Test
+    fun deletePgpKey_refusesAnEncryptOnlyRsaPrimaryInTheSameCollection() = runBlocking {
+        val rsa = PGPUtil.getDecoderStream(BundledDeveloperKey.ARMOR.byteInputStream()).use {
+            BCPGInputStream.wrap(it).readPacket() as PublicKeyPacket
+        }
+        val other = PublicKeyPacket(4, PublicKeyAlgorithmTags.RSA_ENCRYPT, rsa.time, rsa.key)
+        publicRingFile.writeBytes(publicRing.encoded + other.encoded)
+
+        assertDeleteRefusedWithoutChanges("an encrypt-only primary must count as another key", publicRingFile)
+    }
+
+    @Test
+    fun deletePgpKey_refusesLiteralDataAfterTheSelectedRing() = runBlocking {
+        val literalData = byteArrayOf(0xcb.toByte(), 6, 'b'.code.toByte(), 0, 0, 0, 0, 0)
+        publicRingFile.writeBytes(publicRing.encoded + literalData)
+
+        assertDeleteRefusedWithoutChanges("deleting the ring must not discard a literal data packet", publicRingFile)
+    }
+
+    @Test
+    fun deletePgpKey_removesARingWithAnUnknownSubkeyAlgorithm() = runBlocking {
+        publicRingFile.writeBytes(binaryRingWithUnknownSubkey())
+
+        assertKeyFilesDeleted("an unknown subkey still belongs to the selected primary")
+    }
+
+    @Test
+    fun deletePgpKey_refusesATruncatedRingAfterTheSelectedRing() = runBlocking {
+        publicRingFile.writeBytes(publicRing.encoded + byteArrayOf(0xc6.toByte(), 16, 4))
+
+        assertDeleteRefusedWithoutChanges("a truncated public key packet after the selected ring must prevent deletion")
+    }
+
+    @Test
+    fun deletePgpKey_refusesAnUnlistedSecondArmoredBlock() = runBlocking {
+        PgpKeys.savePublicKeyRingToFile(otherKeyForDeletion().generatePublicKeyRing(), senderFile.absolutePath)
+        publicRingFile.appendBytes(senderFile.readBytes())
+
+        assertDeleteRefusedWithoutChanges("a second armored block after the listed key must prevent deletion")
+    }
+
+    private suspend fun assertDeleteRefusedWithoutChanges(message: String, refusedFile: File? = null) {
+        val publicBytes = publicRingFile.readBytes()
+        val secretBytes = secretRingFile.readBytes()
+
+        val error = assertIs<Outcome.Error>(repository.deletePgpKey(publicRing.publicKey.keyID), message)
+        assertEquals(PgpFailure.DeleteKeyPairFailure, error.cause, "the refusal must precede any deletion")
+        if (refusedFile != null) assertTrue(refusedFile.name in error.message, "the refusal must name the unsafe file")
+
+        assertFileUnchanged(publicRingFile, publicBytes)
+        assertFileUnchanged(secretRingFile, secretBytes)
+    }
+
+    @Test
+    fun deletePgpKey_leavesAnUnparseableFileAlone() = runBlocking {
+        val unrelated = File(pgpUserDir, "holiday.png")
+        val bytes = ByteArray(64) { it.toByte() }
+        unrelated.writeBytes(bytes)
+
+        assertKeyFilesDeleted("an unrelated file that cannot be parsed as a key ring must not block deletion")
+        assertFileUnchanged(unrelated, bytes)
+    }
+
+    @Test
+    fun deletePgpKey_removesACombinedFileAndASeparatePublicCopyOfTheSameKey() = runBlocking {
+        writeCombinedRingFile(secretRingFile.name)
+
+        assertKeyFilesDeleted("public and secret rings for the same key may be deleted together")
+    }
+
+    @Test
+    fun deletePgpKey_preservesAnotherKeysPublicAndSecretFiles() = runBlocking {
+        val other = otherKeyForDeletion()
+        val otherPublic = File(pgpUserDir, "other_public_ring.asc")
+        val otherSecret = File(pgpUserDir, "other_secret_ring.asc")
+        PgpKeys.savePublicKeyRingToFile(other.generatePublicKeyRing(), otherPublic.absolutePath)
+        PgpKeys.saveSecretKeyRingToFile(other.generateSecretKeyRing(), otherSecret.absolutePath)
+        val publicBytes = otherPublic.readBytes()
+        val secretBytes = otherSecret.readBytes()
+
+        assertKeyFilesDeleted("another key in the directory must not block deletion")
+        assertFileUnchanged(otherPublic, publicBytes)
+        assertFileUnchanged(otherSecret, secretBytes)
+    }
+
+    private suspend fun assertKeyFilesDeleted(message: String) {
+        assertIs<Outcome.Success<Unit>>(repository.deletePgpKey(publicRing.publicKey.keyID), message)
+        assertFalse(publicRingFile.exists(), "deletion must remove the standalone public ring")
+        assertFalse(secretRingFile.exists(), "deletion must remove the file containing the secret ring")
+    }
+
+    private fun assertFileUnchanged(file: File, bytes: ByteArray) {
+        assertTrue(file.isFile, "deletion must preserve ${file.name}")
+        assertContentEquals(bytes, file.readBytes(), "deletion must leave ${file.name} byte-for-byte unchanged")
+    }
+
+    private fun otherKeyForDeletion() = PgpKeys.createPgpKeyRingGenerator(
+        userId = "Other <other@example.com>",
+        algorithm = EDDSA,
+        length = 256,
+        expirationInSeconds = 0,
+        password = "other-password",
+        s2kCount = 0x60,
+    )
+
+    @Test
+    fun deletePgpKey_reportsThePublicSurvivorWhenTheSecondDeleteFails() = runBlocking {
+        val publicBytes = publicRingFile.readBytes()
+        var attempts = 0
+        val failing = repositoryWithDelete { file ->
+            if (++attempts == 2) throw IOException("second delete failed")
+            Files.delete(file.toPath())
+        }
+
+        val error = assertIs<Outcome.Error>(
+            failing.deletePgpKey(publicRing.publicKey.keyID), "losing only the secret ring must be reported",
+        )
+
+        assertEquals(PgpFailure.PartialKeyDeletion, error.cause, "a partial deletion must be distinct")
+        assertTrue(publicRingFile.name in error.message, "the message must name the surviving certificate")
+        assertFalse(pgpUserDir.absolutePath in error.message, "the message must not disclose the directory")
+        assertFalse(secretRingFile.exists(), "the secret ring must be deleted first")
+        assertFileUnchanged(publicRingFile, publicBytes)
+        val survivor = assertNotNull(failing.getKeys().singleOrNull(), "the surviving key must still be listed")
+        assertEquals(publicRing.publicKey.keyID, survivor.publicKey.keyId, "the original certificate must remain")
+        assertNull(survivor.secretKey, "the refreshed list must show a public-only key")
+    }
+
+    @Test
+    fun deletePgpKey_stopsWithoutChangesWhenTheFirstDeleteFails() = runBlocking {
+        val publicBytes = publicRingFile.readBytes()
+        val secretBytes = secretRingFile.readBytes()
+        val attempts = mutableListOf<File>()
+        val failing = repositoryWithDelete { file ->
+            attempts += file
+            if (attempts.size == 1) throw IOException("first delete failed")
+            Files.delete(file.toPath())
+        }
+
+        val error = assertIs<Outcome.Error>(
+            failing.deletePgpKey(publicRing.publicKey.keyID), "the first failed deletion must be reported",
+        )
+
+        assertEquals(PgpFailure.DeleteKeyPairFailure, error.cause, "nothing was deleted")
+        assertTrue(secretRingFile.name in error.message, "the failure must name the file that could not be deleted")
+        assertEquals(listOf(secretRingFile), attempts, "deletion must stop at the first failure")
+        assertFileUnchanged(publicRingFile, publicBytes)
+        assertFileUnchanged(secretRingFile, secretBytes)
+    }
+
+    @Test
+    fun deletePgpKey_acceptsAnEmptyRescanWhenTheLastFileWasAlreadyGone() = runBlocking {
+        val deleting = repositoryWithDelete { file ->
+            Files.delete(file.toPath())
+            if (file == publicRingFile) throw java.nio.file.NoSuchFileException(file.name)
+        }
+
+        assertIs<Outcome.Success<Unit>>(
+            deleting.deletePgpKey(publicRing.publicKey.keyID), "an empty rescan must confirm that the key is gone",
+        )
+        assertFalse(publicRingFile.exists(), "the public ring must be gone")
+        assertFalse(secretRingFile.exists(), "the secret ring must be gone")
+    }
+
+    @Test
+    fun deletePgpKey_reportsUncertaintyWhenTheRescanFailsAfterBothDeletes() = runBlocking {
+        val deleting = repositoryWithDelete { file ->
+            Files.delete(file.toPath())
+            if (file == publicRingFile) Files.delete(pgpUserDir.toPath())
+        }
+
+        val error = assertIs<Outcome.Error>(
+            deleting.deletePgpKey(publicRing.publicKey.keyID), "an unlistable directory cannot confirm deletion",
+        )
+
+        assertFalse(pgpUserDir.exists(), "both files must have been removed before the rescan")
+        assertEquals(PgpFailure.PartialKeyDeletion, error.cause, "an unverified deletion must refresh the list")
+        assertTrue("were deleted" in error.message, "the message must acknowledge the completed deletes")
+        assertTrue("could not check" in error.message, "the message must explain the failed check")
+        assertFalse("remains" in error.message, "a failed check cannot establish that part of the key remains")
+    }
+
+    @Test
+    fun deletePgpKey_rescansForSurvivorsAfterEveryDeleteSucceeded() = runBlocking {
+        val survivor = File(pgpUserDir, "another_copy.asc")
+        val deleting = repositoryWithDelete { file ->
+            if (file == publicRingFile) file.copyTo(survivor)
+            Files.delete(file.toPath())
+        }
+
+        val error = assertIs<Outcome.Error>(
+            deleting.deletePgpKey(publicRing.publicKey.keyID), "a new copy must prevent a success report",
+        )
+
+        assertEquals(PgpFailure.PartialKeyDeletion, error.cause, "the rescan must detect the remaining copy")
+        assertTrue(survivor.name in error.message, "the message must name the copy found by the rescan")
+    }
+
+    private fun repositoryWithDelete(deleteFile: (File) -> Unit) = LocalPgpRepository(
+        platform = FakePlatform(localDir),
+        coroutinesContextFacade = DefaultContextFacade(),
+        pgpClient = PgpClient(),
+        userPreferences = userPreferences,
+        pgpTransferService = FakeTransferService(),
+        pgpPreferences = pgpPreferences,
+        deleteFile = deleteFile,
+    )
+
+    @Test
+    fun deletePgpKey_refusesAnUnreadableFileBeforeDeletingEitherRing() = runBlocking {
+        val unreadable = publicRingFile.copyTo(File(pgpUserDir, "zzz_copy.asc"))
+        val publicBytes = publicRingFile.readBytes()
+        val secretBytes = secretRingFile.readBytes()
+        try {
+            if (!unreadable.setReadable(false, false) || unreadable.canRead()) return@runBlocking
+
+            val error = assertIs<Outcome.Error>(
+                repository.deletePgpKey(publicRing.publicKey.keyID), "an unreadable file must prevent deletion",
+            )
+            assertEquals(PgpFailure.DeleteKeyPairFailure, error.cause, "the inventory must fail before any deletion")
+            assertTrue(unreadable.name in error.message, "the refusal must identify the unreadable file")
+        } finally {
+            unreadable.setReadable(true, true)
+        }
+        assertFileUnchanged(publicRingFile, publicBytes)
+        assertFileUnchanged(secretRingFile, secretBytes)
+        assertFileUnchanged(unreadable, publicBytes)
     }
 
     @Test
