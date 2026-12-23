@@ -142,6 +142,7 @@ class TrustedDevicesViewModel(
 
     val pairAddress = MutableStateFlow("")
     val pairName = MutableStateFlow("")
+    private var pairNamePrefilled = false
 
     /** The explicit "I compared these values" attestation; reset on every new ceremony. */
     val safetyNumberCompared = MutableStateFlow(false)
@@ -399,7 +400,12 @@ class TrustedDevicesViewModel(
     }
 
     fun onPairNameChanged(value: String) {
+        pairNamePrefilled = false
         pairName.value = value
+    }
+
+    private fun clearPrefilledPairName() {
+        if (pairNamePrefilled) onPairNameChanged("")
     }
 
     fun onSafetyNumberComparedChanged(value: Boolean) {
@@ -444,6 +450,7 @@ class TrustedDevicesViewModel(
      */
     fun onShowQrClick() {
         if (ceremonyJob?.isActive == true) return
+        clearPrefilledPairName()
         _entryMode.value = PairingEntryMode.QR
         val abandoned = pairingState.value is PairingState.CompareSafetyNumber
         ceremonyJob = viewModelScope.launch {
@@ -655,6 +662,7 @@ class TrustedDevicesViewModel(
         // Abandon whatever ceremony operation is mid-flight (a hung fetch included) before
         // discarding the exchange; a cancelled begin must never publish its late result.
         ceremonyJob?.cancel()
+        clearPrefilledPairName()
         ceremonyJob = viewModelScope.launch {
             cancelDevicePairing()
             safetyNumberCompared.value = false
@@ -673,6 +681,7 @@ class TrustedDevicesViewModel(
         // owns it well enough to publish its own result. Leaving it untouched is the whole handling;
         // writing Idle would blank a screen mid-fetch on the strength of a stale click.
         if (ceremonyJob?.isActive == true) return
+        clearPrefilledPairName()
         ceremonyJob = viewModelScope.launch { returnToEntry() }
     }
 
@@ -683,7 +692,10 @@ class TrustedDevicesViewModel(
      * pairing keeps working untouched until the user explicitly confirms the new one.
      */
     fun onUpgradePairingClick(device: TrustedDevice) {
+        // A dropped re-pair must not leave its name or address on another peer's pairing.
+        if (ceremonyJob?.isActive == true) return
         pairAddress.value = device.lastHost
+        pairNamePrefilled = true
         pairName.value = device.name
         onBeginPairingClick()
     }
