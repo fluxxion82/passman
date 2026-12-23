@@ -262,8 +262,8 @@ class JvmKeyStoreClient(
 
     @OptIn(ExperimentalEncodingApi::class)
     override fun encryptData(publicKey: Key, plainData: String, cipherIv: ByteArray): Outcome<EncryptedData> {
-        return runCatching {
-            val encrypted = encryptVersioned(publicKey, plainData.encodeToByteArray(), cipherIv)
+        return catchingCancellable {
+            val encrypted = encryptBytes(publicKey, plainData.encodeToByteArray(), cipherIv)
             Outcome.Success(EncryptedData(Base64.encode(encrypted.bytes), Base64.encode(encrypted.nonce)))
         }.getOrElse {
             KLogger.e(it) { "failed to init cipher" }
@@ -276,8 +276,8 @@ class JvmKeyStoreClient(
 
     @OptIn(ExperimentalEncodingApi::class)
     override fun encryptFile(filePath: String, newFilePath: String, publicKey: Key, cipherIv: ByteArray): Outcome<EncryptedData> {
-        return runCatching {
-            val encrypted = encryptVersioned(publicKey, File(filePath).readBytes(), cipherIv)
+        return catchingCancellable {
+            val encrypted = encryptBytes(publicKey, File(filePath).readBytes(), cipherIv)
             FileOutputStream(File(newFilePath)).use { it.write(encrypted.bytes) }
             Outcome.Success(EncryptedData(newFilePath, Base64.encode(encrypted.nonce)))
         }.getOrElse {
@@ -291,9 +291,9 @@ class JvmKeyStoreClient(
 
     @OptIn(ExperimentalEncodingApi::class)
     override fun decryptData(secretKey: Key, cipherData: String, cipherIv: String): Outcome<String> {
-        return runCatching {
+        return catchingCancellable {
             val decoded = Base64.decode(cipherData)
-            val decrypt = decryptPayload(secretKey, decoded, cipherIv.encodeToByteArray())
+            val decrypt = decryptBytes(secretKey, decoded, cipherIv.encodeToByteArray())
             Outcome.Success(String(decrypt))
         }.getOrElse {
             KLogger.e(it) { "failed to init cipher for decryption" }
@@ -305,9 +305,8 @@ class JvmKeyStoreClient(
     }
 
     override fun decryptFile(secretKey: Key, cipherFilePath: String, decryptedFilePath: String, cipherIv: String, keyPassword: String): Outcome<String> {
-        return runCatching {
-            KLogger.i { "cipherData:" }
-            val decrypted = decryptPayload(secretKey, File(cipherFilePath).readBytes(), cipherIv.encodeToByteArray())
+        return catchingCancellable {
+            val decrypted = decryptBytes(secretKey, File(cipherFilePath).readBytes(), cipherIv.encodeToByteArray())
             FileOutputStream(File(decryptedFilePath)).use { it.write(decrypted) }
             Outcome.Success(decryptedFilePath)
         }.getOrElse {
@@ -320,7 +319,7 @@ class JvmKeyStoreClient(
         }
     }
 
-    private fun encryptVersioned(key: Key, plaintext: ByteArray, aad: ByteArray): VersionedCiphertext {
+    override fun encryptBytes(key: Key, plaintext: ByteArray, aad: ByteArray): EncryptedBytes {
         val keyType = keyType(key)
         val contentKey = if (keyType == RSA_ENVELOPE_KEY_TYPE) newAesKey() else key as? SecretKey
             ?: throw IllegalArgumentException("AES encryption requires a secret key")
@@ -341,10 +340,10 @@ class JvmKeyStoreClient(
             write(nonce)
             write(ciphertext)
         }.toByteArray()
-        return VersionedCiphertext(envelope, nonce)
+        return EncryptedBytes(envelope, nonce)
     }
 
-    private fun decryptPayload(key: Key, ciphertext: ByteArray, aad: ByteArray): ByteArray =
+    override fun decryptBytes(key: Key, ciphertext: ByteArray, aad: ByteArray): ByteArray =
         if (isVersioned(ciphertext)) decryptVersioned(key, ciphertext, aad) else decryptLegacy(key, ciphertext, aad)
 
     private fun decryptVersioned(key: Key, ciphertext: ByteArray, aad: ByteArray): ByteArray {
@@ -425,8 +424,6 @@ class JvmKeyStoreClient(
         require(body.size >= GCM_TAG_LENGTH_BITS / 8) { "Truncated GCM ciphertext" }
         return KeystoreEnvelope(keyType, wrappedKey, nonce, body)
     }
-
-    private data class VersionedCiphertext(val bytes: ByteArray, val nonce: ByteArray)
 
     private data class KeystoreEnvelope(
         val keyType: Byte,
@@ -1063,24 +1060,17 @@ class JvmKeyStoreClient(
         }
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
-    override fun sign(privateKey: Key, plainText: String, passPhrase: String): String {
-        return Signature.getInstance("SHA256withRSA").run {
-            initSign(privateKey as PrivateKey)
-            val textBytes = plainText.encodeToByteArray()
-            update(textBytes)
-            Base64.encode(sign())
-        }
-    }
+    override fun sign(privateKey: Key, plainText: String, passPhrase: String): String =
+        signBytes(privateKey, plainText.encodeToByteArray())
+
+    override fun signFile(filePath: String, privateKey: Key, passPhrase: String): String =
+        signBytes(privateKey, File(filePath).readBytes())
 
     @OptIn(ExperimentalEncodingApi::class)
-    override fun signFile(filePath: String, privateKey: Key, passPhrase: String): String {
+    override fun signBytes(privateKey: Key, data: ByteArray): String {
         return Signature.getInstance("SHA256withRSA").run {
             initSign(privateKey as PrivateKey)
-            val inputFile = File(filePath)
-            val fileBytes = inputFile.readBytes()
-            update(fileBytes)
-
+            update(data)
             Base64.encode(sign())
         }
     }

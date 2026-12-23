@@ -34,9 +34,11 @@ import ai.passman.domain.keystore.AddKeystoreKey
 import ai.passman.domain.keystore.ClearCryptoKeys
 import ai.passman.domain.keystore.CreateKeyStore
 import ai.passman.domain.keystore.Decrypt
+import ai.passman.domain.keystore.DecryptAndVerifyFile
 import ai.passman.domain.keystore.DeleteKeystore
 import ai.passman.domain.keystore.DeleteKeystoreKey
 import ai.passman.domain.keystore.Encrypt
+import ai.passman.domain.keystore.EncryptAndSignFile
 import ai.passman.domain.keystore.GetAllKeystores
 import ai.passman.domain.keystore.GetKeystore
 import ai.passman.domain.keystore.GetKeystoreAliases
@@ -168,6 +170,8 @@ val domainModule = module {
     single { DeleteKeystoreKey(keystoreRepository = get(), keystoreEventPersistence = get()) }
     single { Decrypt(keystoreRepository = get()) }
     single { Encrypt(keystoreRepository = get()) }
+    single { EncryptAndSignFile(keystoreRepository = get()) }
+    single { DecryptAndVerifyFile(keystoreRepository = get()) }
     single { VerifySignatureKeystore(keystoreRepository = get()) }
     single { SignWithKey(keystoreRepository = get()) }
     single { ImportKeystore(keystoreRepository = get(), keystoreEventPersistence = get()) }

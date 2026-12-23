@@ -178,6 +178,8 @@ class CryptPlaintextIsNeverLoggedTest {
         decrypt = decrypt,
         sign = sign,
         verifySignatureKeystore = verifySignatureKeystore,
+        encryptAndSignFile = mockk(),
+        decryptAndVerifyFile = mockk(),
         copyToClipboard = copyToClipboard,
         shareFile = shareFile,
     )

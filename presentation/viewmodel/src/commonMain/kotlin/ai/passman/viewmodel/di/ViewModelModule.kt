@@ -160,6 +160,8 @@ val viewModelModule = module {
             decrypt = get(),
             sign = get(),
             verifySignatureKeystore = get(),
+            encryptAndSignFile = get(),
+            decryptAndVerifyFile = get(),
             copyToClipboard = get(),
             shareFile = get(),
         )

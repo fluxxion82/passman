@@ -10,6 +10,8 @@ import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
 import java.security.Key
 import java.security.KeyStore
 
+class EncryptedBytes(val bytes: ByteArray, val nonce: ByteArray)
+
 interface KeystoreClient {
     /**
      * [initialKey], when given, is generated and added before the store is first written, so a new
@@ -126,6 +128,10 @@ interface KeystoreClient {
         password: String,
         expectedAlias: String,
     ): Boolean
+
+    fun encryptBytes(key: Key, plaintext: ByteArray, aad: ByteArray): EncryptedBytes
+    fun decryptBytes(key: Key, ciphertext: ByteArray, aad: ByteArray): ByteArray
+    fun signBytes(privateKey: Key, data: ByteArray): String
 
     fun encryptData(publicKey: Key, plainData: String, cipherIv: ByteArray): Outcome<EncryptedData>
     fun encryptFile(filePath: String, newFilePath: String, publicKey: Key, cipherIv: ByteArray): Outcome<EncryptedData>

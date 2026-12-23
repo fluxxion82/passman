@@ -14,6 +14,7 @@ sealed class KeystoreFailure {
     data object DecryptFailure : Failure.FeatureFailure()
     data object UnsupportedKeyOperation : Failure.FeatureFailure()
     data object MalformedSignature : Failure.FeatureFailure()
+    data object SignatureNotValid : Failure.FeatureFailure()
     data object FileUnavailable : Failure.FeatureFailure()
     data object SignFailure : Failure.FeatureFailure()
     data object VerifyFailure : Failure.FeatureFailure()

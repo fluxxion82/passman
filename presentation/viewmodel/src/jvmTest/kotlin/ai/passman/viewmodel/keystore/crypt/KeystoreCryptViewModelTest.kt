@@ -2,14 +2,19 @@ package ai.passman.viewmodel.keystore.crypt
 
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.crypto.model.CryptAction
+import ai.passman.domain.crypto.model.EncryptedData
 import ai.passman.domain.exception.Failure
 import ai.passman.domain.keystore.Decrypt
+import ai.passman.domain.keystore.DecryptAndVerifyFile
 import ai.passman.domain.keystore.Encrypt
+import ai.passman.domain.keystore.EncryptAndSignFile
 import ai.passman.domain.keystore.GetKeystoreKey
 import ai.passman.domain.keystore.SignWithKey
 import ai.passman.domain.keystore.VerifySignatureKeystore
+import ai.passman.domain.keystore.exception.KeystoreFailure
 import ai.passman.domain.keystore.model.KeystoreKey
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
+import ai.passman.domain.keystore.model.SignedEncryptedFile
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.ShareFile
 import ai.passman.viewmodel.password.SecretPickerResult
@@ -24,15 +29,18 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 
 /**
  * The keystore tool screen can fill its key-password field from the vault. Same contract as the PGP
@@ -46,6 +54,8 @@ class KeystoreCryptViewModelTest {
     private val decrypt: Decrypt = mockk(relaxed = true)
     private val sign: SignWithKey = mockk(relaxed = true)
     private val verifySignatureKeystore: VerifySignatureKeystore = mockk(relaxed = true)
+    private val encryptAndSignFile: EncryptAndSignFile = mockk()
+    private val decryptAndVerifyFile: DecryptAndVerifyFile = mockk()
     private val copyToClipboard: CopyToClipboard = mockk(relaxed = true)
     private val shareFile: ShareFile = mockk(relaxed = true)
 
@@ -78,6 +88,8 @@ class KeystoreCryptViewModelTest {
         decrypt = decrypt,
         sign = sign,
         verifySignatureKeystore = verifySignatureKeystore,
+        encryptAndSignFile = encryptAndSignFile,
+        decryptAndVerifyFile = decryptAndVerifyFile,
         copyToClipboard = copyToClipboard,
         shareFile = shareFile,
     )
@@ -142,6 +154,8 @@ class KeystoreCryptViewModelTest {
         coVerify(exactly = 0) { decrypt.invoke(any()) }
         coVerify(exactly = 0) { sign.invoke(any()) }
         coVerify(exactly = 0) { verifySignatureKeystore.invoke(any()) }
+        coVerify(exactly = 0) { encryptAndSignFile.invoke(any()) }
+        coVerify(exactly = 0) { decryptAndVerifyFile.invoke(any()) }
         coVerify(exactly = 0) { copyToClipboard.invoke(any()) }
         coVerify(exactly = 0) { shareFile.invoke(any()) }
     }
@@ -227,6 +241,456 @@ class KeystoreCryptViewModelTest {
         assertFalse(vm.isLoading.value)
         assertFalse(vm.isError.value)
         assertEquals("signature", vm.outputData.value)
+    }
+
+    private fun forEachEdit(testEdit: (String, KeystoreCryptViewModel.() -> Unit) -> Unit) {
+        testEdit("file") { onFileSelectedChanged("/replacement.enc") }
+        testEdit("signature") { onInputSignatureChanged("replacement signature") }
+        testEdit("input text") { onInputTextChanged("replacement text") }
+        testEdit("password") { onPasswordChanged("replacement password") }
+        testEdit("action") { onActionSelected(CryptAction.ENCRYPT) }
+        testEdit("target") { onTargetToggle(!isFileTarget.value) }
+        testEdit("salt checkbox") { onSaltIvChecked(true) }
+        testEdit("salt text") { onSaltIvChanged("replacement salt") }
+        testEdit("salt regeneration") { regenSalt() }
+    }
+
+    private fun KeystoreCryptViewModel.assertNoResult(reason: String) {
+        assertEquals("", outputData.value, reason)
+        assertNull(outputFilePath.value, reason)
+        assertNull(pendingShare.value, reason)
+        assertFalse(isError.value, reason)
+        assertNull(errorMessage.value, reason)
+    }
+
+    @Test
+    fun `each edit clears a completed verification verdict immediately`() = runTest {
+        coEvery { verifySignatureKeystore.invoke(any()) } returns Outcome.Success(true)
+
+        forEachEdit { name, edit ->
+            for (fileTarget in listOf(true, false)) {
+                val vm = newVm(CryptAction.VERIFY)
+                if (fileTarget) {
+                    vm.onTargetToggle(true)
+                    vm.onFileSelectedChanged("/original.enc")
+                } else {
+                    vm.onInputTextChanged("signed text")
+                }
+                vm.onInputSignatureChanged("signature")
+                vm.onActionClick()
+                assertEquals("Signature is valid.", vm.outputData.value, "before $name edit")
+
+                vm.edit()
+
+                vm.assertNoResult("after $name edit with fileTarget=$fileTarget")
+            }
+        }
+    }
+
+    @Test
+    fun `each edit clears decrypted file output and its pending share immediately`() = runTest {
+        coEvery { decrypt.invoke(any()) } returns Outcome.Success("/decrypted.txt")
+
+        forEachEdit { name, edit ->
+            val vm = newVm(CryptAction.DECRYPT)
+            vm.onTargetToggle(true)
+            vm.onFileSelectedChanged("/original.enc")
+            vm.onPasswordChanged("password")
+            vm.onActionClick()
+            vm.onSaveOutputClick()
+            assertEquals("/decrypted.txt", vm.outputFilePath.value, "before $name edit")
+            assertEquals("/decrypted.txt", vm.pendingShare.value?.filePath, "before $name edit")
+
+            vm.edit()
+
+            vm.assertNoResult("after $name edit")
+        }
+    }
+
+    @Test
+    fun `each edit clears a file verification error immediately`() = runTest {
+        val error = Outcome.Error("Malformed signature.", KeystoreFailure.MalformedSignature)
+        coEvery { verifySignatureKeystore.invoke(any()) } returns error
+
+        forEachEdit { name, edit ->
+            val vm = newVm(CryptAction.VERIFY)
+            vm.onTargetToggle(true)
+            vm.onFileSelectedChanged("/original.enc")
+            vm.onInputSignatureChanged("bad signature")
+            vm.onActionClick()
+            assertTrue(vm.isError.value, "before $name edit")
+            assertEquals("Malformed signature.", vm.errorMessage.value, "before $name edit")
+
+            vm.edit()
+
+            vm.assertNoResult("after $name edit")
+        }
+    }
+
+    // A provider may return a result even after the caller has cancelled the operation.
+    private suspend fun <T> CompletableDeferred<T>.awaitProviderResult(): T =
+        withContext(NonCancellable) { await() }
+
+    @Test
+    fun `undoing a signature edit still discards a late verdict`() = runTest {
+        val verdict = CompletableDeferred<Boolean>()
+        coEvery { verifySignatureKeystore.invoke(any()) } coAnswers { Outcome.Success(verdict.awaitProviderResult()) }
+        val vm = newVm(CryptAction.VERIFY)
+        vm.onInputTextChanged("signed text")
+        vm.onInputSignatureChanged("original")
+        vm.onActionClick()
+        val started = vm.isLoading.value
+
+        vm.onInputSignatureChanged("replacement")
+        vm.onInputSignatureChanged("original")
+        verdict.complete(true)
+        runCurrent()
+
+        assertTrue(started)
+        assertEquals("original", vm.inputSignatureData.value)
+        vm.assertNoResult("verification completed after an undone signature edit")
+        assertFalse(vm.isLoading.value)
+    }
+
+    @Test
+    fun `changing the file discards a late decryption`() = runTest {
+        val decrypted = CompletableDeferred<String>()
+        coEvery { decrypt.invoke(any()) } coAnswers { Outcome.Success(decrypted.awaitProviderResult()) }
+        val vm = newVm(CryptAction.DECRYPT)
+        vm.onTargetToggle(true)
+        vm.onFileSelectedChanged("/first.enc")
+        vm.onActionClick()
+        val started = vm.isLoading.value
+
+        vm.onFileSelectedChanged("/second.enc")
+        decrypted.complete("/first.txt")
+        runCurrent()
+        vm.onSaveOutputClick()
+
+        assertTrue(started)
+        vm.assertNoResult("decryption completed after a file edit")
+        assertFalse(vm.isLoading.value)
+    }
+
+    @Test
+    fun `editing the plaintext discards a late encryption`() = runTest {
+        val encrypted = CompletableDeferred<EncryptedData>()
+        coEvery { encrypt.invoke(any()) } coAnswers { Outcome.Success(encrypted.awaitProviderResult()) }
+        val vm = newVm(CryptAction.ENCRYPT)
+        vm.onInputTextChanged("first")
+        vm.onActionClick()
+        val started = vm.isLoading.value
+
+        vm.onInputTextChanged("second")
+        encrypted.complete(EncryptedData("stale ciphertext"))
+        runCurrent()
+
+        assertTrue(started)
+        vm.assertNoResult("encryption completed after a plaintext edit")
+        assertFalse(vm.isLoading.value)
+    }
+
+    @Test
+    fun `a new submission after an edit wins even when the old decrypt finishes last`() = runTest {
+        val first = CompletableDeferred<String>()
+        coEvery { decrypt.invoke(any()) } coAnswers {
+            val request = firstArg<Decrypt.DecryptKeystoreData.DecryptText>()
+            Outcome.Success(if (request.cipherText == "first") first.awaitProviderResult() else "new plaintext")
+        }
+        val vm = newVm(CryptAction.DECRYPT)
+        vm.onInputTextChanged("first")
+        vm.onActionClick()
+        val started = vm.isLoading.value
+
+        vm.onInputTextChanged("second")
+        vm.onActionClick()
+        runCurrent()
+        val beforeOldCompletion = vm.outputData.value
+        first.complete("stale plaintext")
+        runCurrent()
+
+        assertTrue(started)
+        assertEquals("new plaintext", beforeOldCompletion)
+        assertEquals("new plaintext", vm.outputData.value)
+        assertFalse(vm.isError.value)
+        assertNull(vm.errorMessage.value)
+        assertFalse(vm.isLoading.value)
+    }
+
+    @Test
+    fun `failed text verification withholds decrypted text and shows an error`() = runTest {
+        val verdict = CompletableDeferred<Boolean>()
+        coEvery { decrypt.invoke(any()) } returns Outcome.Success("private plaintext")
+        coEvery { verifySignatureKeystore.invoke(any()) } coAnswers { Outcome.Success(verdict.await()) }
+        val vm = newVm(CryptAction.DECRYPT_AND_VERIFY)
+        vm.onInputTextChanged("ciphertext")
+        vm.onInputSignatureChanged("signature")
+
+        vm.onActionClick()
+        val duringVerification = vm.outputData.value
+        verdict.complete(false)
+        runCurrent()
+
+        coVerify(exactly = 1) { verifySignatureKeystore.invoke(any()) }
+        assertEquals("", duringVerification)
+        assertFalse("private plaintext" in vm.outputData.value)
+        assertTrue(vm.isError.value)
+        assertFalse(vm.errorMessage.value.isNullOrBlank())
+        assertFalse(vm.isLoading.value)
+    }
+
+    @Test
+    fun `failed text signing withholds ciphertext and shows the signing error`() = runTest {
+        coEvery { encrypt.invoke(any()) } returns Outcome.Success(EncryptedData("first ciphertext"))
+        coEvery { sign.invoke(any()) } returns Outcome.Success("first signature")
+        val vm = newVm(CryptAction.ENCRYPT_AND_SIGN)
+        vm.onInputTextChanged("plain text")
+        vm.onActionClick()
+        assertEquals("encrypted:\nfirst ciphertext\n\nsigned:\nfirst signature", vm.outputData.value)
+
+        val signature = CompletableDeferred<Outcome<String>>()
+        coEvery { encrypt.invoke(any()) } returns Outcome.Success(EncryptedData("retry ciphertext"))
+        coEvery { sign.invoke(any()) } coAnswers { signature.await() }
+        vm.onActionClick()
+        val duringSigning = vm.outputData.value
+        signature.complete(Outcome.Error("Could not sign.", KeystoreFailure.SignFailure))
+        runCurrent()
+
+        assertEquals("", duringSigning)
+        assertEquals("", vm.outputData.value)
+        assertTrue(vm.isError.value)
+        assertEquals("Could not sign.", vm.errorMessage.value)
+        assertFalse(vm.isLoading.value)
+    }
+
+    @Test
+    fun `text encryption passes its ciphertext to signing`() = runTest {
+        val ciphertext = "Y2lwaGVydGV4dA=="
+        coEvery { encrypt.invoke(any()) } returns Outcome.Success(EncryptedData(ciphertext))
+        coEvery { sign.invoke(any()) } returns Outcome.Success("signature")
+        val vm = newVm(CryptAction.ENCRYPT_AND_SIGN)
+        vm.onInputTextChanged("plain text")
+
+        vm.onActionClick()
+
+        coVerify(exactly = 1) {
+            sign.invoke(match { it is SignWithKey.SignText && it.dataToSign == ciphertext })
+        }
+        assertTrue(ciphertext in vm.outputData.value)
+        assertTrue("signature" in vm.outputData.value)
+    }
+
+    @Test
+    fun `text decryption passes the entered ciphertext to verification`() = runTest {
+        val ciphertext = "Y2lwaGVydGV4dA=="
+        coEvery { decrypt.invoke(any()) } returns Outcome.Success("plain text")
+        coEvery { verifySignatureKeystore.invoke(any()) } returns Outcome.Success(true)
+        val vm = newVm(CryptAction.DECRYPT_AND_VERIFY)
+        vm.onInputTextChanged(ciphertext)
+        vm.onInputSignatureChanged("signature")
+
+        vm.onActionClick()
+
+        coVerify(exactly = 1) {
+            verifySignatureKeystore.invoke(
+                match {
+                    it is VerifySignatureKeystore.VerifySignText && it.data == ciphertext && it.signature == "signature"
+                },
+            )
+        }
+        assertTrue("plain text" in vm.outputData.value)
+        assertFalse(vm.isError.value)
+    }
+
+    @Test
+    fun `editing the password during text encryption prevents stale signing`() = runTest {
+        val encrypted = CompletableDeferred<EncryptedData>()
+        coEvery { encrypt.invoke(any()) } coAnswers { Outcome.Success(encrypted.awaitProviderResult()) }
+        val vm = newVm(CryptAction.ENCRYPT_AND_SIGN)
+        vm.onInputTextChanged("message")
+        vm.onPasswordChanged("original")
+        vm.onActionClick()
+
+        vm.onPasswordChanged("replacement")
+        encrypted.complete(EncryptedData("stale ciphertext"))
+        runCurrent()
+
+        coVerify(exactly = 1) { encrypt.invoke(any()) }
+        coVerify(exactly = 0) { sign.invoke(any()) }
+        vm.assertNoResult("after changing the signing password")
+        assertFalse(vm.isLoading.value)
+    }
+
+    @Test
+    fun `a late failure cannot stop the replacement run or show an error`() = runTest {
+        val first = CompletableDeferred<Outcome<String>>()
+        val second = CompletableDeferred<Outcome<String>>()
+        coEvery { decrypt.invoke(any()) } coAnswers {
+            val request = firstArg<Decrypt.DecryptKeystoreData.DecryptText>()
+            if (request.cipherText == "first") first.awaitProviderResult() else second.await()
+        }
+        val vm = newVm()
+        vm.onInputTextChanged("first")
+        vm.onActionClick()
+        vm.onInputTextChanged("second")
+        vm.onActionClick()
+
+        first.complete(Outcome.Error("Old error.", KeystoreFailure.DecryptFailure))
+        runCurrent()
+        assertTrue(vm.isLoading.value)
+        vm.assertNoResult("while the replacement is running")
+
+        second.complete(Outcome.Success("new plaintext"))
+        runCurrent()
+        assertFalse(vm.isLoading.value)
+        assertEquals("new plaintext", vm.outputData.value)
+    }
+
+    @Test
+    fun `a late share failure cannot restore an error after editing`() = runTest {
+        val shared = CompletableDeferred<Boolean>()
+        coEvery { shareFile.invoke(any()) } coAnswers { shared.await() }
+        coEvery { decrypt.invoke(any()) } returns Outcome.Success("/plain")
+        val vm = newVm()
+        vm.onTargetToggle(true)
+        vm.onFileSelectedChanged("/encrypted")
+        vm.onActionClick()
+        vm.onSaveOutputClick()
+        vm.onShareConfirmed()
+
+        vm.onFileSelectedChanged("/other")
+        shared.complete(false)
+        runCurrent()
+
+        coVerify(exactly = 1) { shareFile.invoke(any()) }
+        vm.assertNoResult("after an obsolete share failed")
+    }
+
+    @Test
+    fun `a late share failure cannot add an error to an unchanged input retry`() = runTest {
+        val shared = CompletableDeferred<Boolean>()
+        coEvery { shareFile.invoke(any()) } coAnswers { shared.await() }
+        coEvery { decrypt.invoke(any()) } returns Outcome.Success("/first")
+        val vm = fileVm(CryptAction.DECRYPT)
+        vm.onActionClick()
+        vm.onSaveOutputClick()
+        vm.onShareConfirmed()
+
+        coEvery { decrypt.invoke(any()) } returns Outcome.Success("/second")
+        vm.onActionClick()
+        assertEquals("/second", vm.outputFilePath.value)
+        shared.complete(false)
+        runCurrent()
+
+        coVerify(exactly = 1) { shareFile.invoke(match { it.filePath == "/first" }) }
+        assertEquals("/second", vm.outputData.value)
+        assertEquals("/second", vm.outputFilePath.value)
+        assertFalse(vm.isError.value)
+        assertNull(vm.errorMessage.value)
+    }
+
+    @Test
+    fun `plain verify still displays a negative verdict`() = runTest {
+        coEvery { verifySignatureKeystore.invoke(any()) } returns Outcome.Success(false)
+        val vm = newVm(CryptAction.VERIFY)
+        vm.onInputTextChanged("text")
+        vm.onInputSignatureChanged("signature")
+
+        vm.onActionClick()
+
+        assertEquals("Signature is not valid.", vm.outputData.value)
+        assertFalse(vm.isError.value)
+    }
+
+    private fun fileVm(action: CryptAction) = newVm(action).apply {
+        onTargetToggle(true)
+        onFileSelectedChanged("/input.bin")
+        onPasswordChanged("password")
+        onSaltIvChanged("salt")
+    }
+
+    @Test
+    fun `file encryption and signing share only the published result`() = runTest {
+        val request = EncryptAndSignFile.Request("/keys", "ster.p12", "signing", "password", "salt", "/input.bin")
+        val result = CompletableDeferred<SignedEncryptedFile>()
+        coEvery { encryptAndSignFile.invoke(request) } coAnswers { Outcome.Success(result.await()) }
+        val vm = fileVm(CryptAction.ENCRYPT_AND_SIGN)
+
+        vm.onActionClick()
+        vm.onSaveOutputClick()
+        vm.assertNoResult("before signing completes")
+        result.complete(SignedEncryptedFile(EncryptedData("/encrypted", "nonce"), "signature"))
+        runCurrent()
+
+        coVerify(exactly = 1) { encryptAndSignFile.invoke(request) }
+        coVerify(exactly = 0) { encrypt.invoke(any()) }
+        coVerify(exactly = 0) { sign.invoke(any()) }
+        assertEquals("encrypted:\n/encrypted\n\nsigned:\nsignature", vm.outputData.value)
+        assertEquals("/encrypted", vm.outputFilePath.value)
+        vm.onSaveOutputClick()
+        assertEquals("/encrypted", vm.pendingShare.value?.filePath)
+
+        coEvery { encryptAndSignFile.invoke(request) } returns Outcome.Error("Signing failed.", KeystoreFailure.SignFailure)
+        vm.onActionClick()
+        vm.onSaveOutputClick()
+        assertEquals("", vm.outputData.value)
+        assertNull(vm.outputFilePath.value)
+        assertNull(vm.pendingShare.value)
+        assertTrue(vm.isError.value)
+        assertEquals("Signing failed.", vm.errorMessage.value)
+    }
+
+    @Test
+    fun `file decryption and verification share only the verified result`() = runTest {
+        val request = DecryptAndVerifyFile.Request(
+            "/keys", "ster.p12", "signing", "password", "salt", "/input.bin", "signature",
+        )
+        val result = CompletableDeferred<String>()
+        coEvery { decryptAndVerifyFile.invoke(request) } coAnswers { Outcome.Success(result.await()) }
+        val vm = fileVm(CryptAction.DECRYPT_AND_VERIFY)
+        vm.onInputSignatureChanged("signature")
+
+        vm.onActionClick()
+        vm.onSaveOutputClick()
+        vm.assertNoResult("before verification completes")
+        result.complete("/decrypted")
+        runCurrent()
+
+        coVerify(exactly = 1) { decryptAndVerifyFile.invoke(request) }
+        coVerify(exactly = 0) { decrypt.invoke(any()) }
+        coVerify(exactly = 0) { verifySignatureKeystore.invoke(any()) }
+        assertEquals("decrypted:\n/decrypted\n\nverified:\ntrue", vm.outputData.value)
+        assertEquals("/decrypted", vm.outputFilePath.value)
+        vm.onSaveOutputClick()
+        assertEquals("/decrypted", vm.pendingShare.value?.filePath)
+
+        val error = Outcome.Error("Invalid signature.", KeystoreFailure.SignatureNotValid)
+        coEvery { decryptAndVerifyFile.invoke(request) } returns error
+        vm.onActionClick()
+        vm.onSaveOutputClick()
+        assertEquals("", vm.outputData.value)
+        assertNull(vm.outputFilePath.value)
+        assertNull(vm.pendingShare.value)
+        assertTrue(vm.isError.value)
+        assertEquals(error.message, vm.errorMessage.value)
+    }
+
+    @Test
+    fun `changing the signature discards a late combined file result`() = runTest {
+        val result = CompletableDeferred<String>()
+        coEvery { decryptAndVerifyFile.invoke(any()) } coAnswers { Outcome.Success(result.awaitProviderResult()) }
+        val vm = fileVm(CryptAction.DECRYPT_AND_VERIFY)
+        vm.onInputSignatureChanged("original")
+        vm.onActionClick()
+
+        vm.onInputSignatureChanged("replacement")
+        result.complete("/stale")
+        runCurrent()
+        vm.onSaveOutputClick()
+
+        coVerify(exactly = 1) { decryptAndVerifyFile.invoke(match { it.signature == "original" }) }
+        vm.assertNoResult("after editing a file signature")
+        assertFalse(vm.isLoading.value)
     }
 
     @Test

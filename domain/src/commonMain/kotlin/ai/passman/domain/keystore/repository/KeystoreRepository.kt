@@ -4,10 +4,13 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.crypto.model.EncryptedData
 import ai.passman.domain.keystore.CreateKeyStore
+import ai.passman.domain.keystore.DecryptAndVerifyFile
+import ai.passman.domain.keystore.EncryptAndSignFile
 import ai.passman.domain.keystore.model.KeyStoreInfo
 import ai.passman.domain.keystore.model.KeystoreKey
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
 import ai.passman.domain.keystore.model.KeystoreLookup
+import ai.passman.domain.keystore.model.SignedEncryptedFile
 
 interface KeystoreRepository {
     suspend fun createKeyStore(request: CreateKeyStore.CreateRequest): Outcome<KeyStoreInfo>
@@ -59,6 +62,8 @@ interface KeystoreRepository {
     suspend fun signFile(filePath: String, keystorePath: String, keystoreName: String, keyAlias: String, password: String): Outcome<String>
     suspend fun verifySignature(keystorePath: String, keystoreName: String, keyAlias: String, data: String, signature: String): Outcome<Boolean>
     suspend fun verifySignatureFile(keystorePath: String, keystoreName: String, keyAlias: String, dataPath: String, signature: String): Outcome<Boolean>
+    suspend fun encryptAndSignFile(request: EncryptAndSignFile.Request): Outcome<SignedEncryptedFile>
+    suspend fun decryptAndVerifyFile(request: DecryptAndVerifyFile.Request): Outcome<String>
     suspend fun getPublicKeyBytes(): ByteArray
 
     /**

@@ -15,7 +15,10 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.random.Random
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalEncodingApi::class)
@@ -30,6 +33,8 @@ open class KeystoreCryptViewModel(
     private val decrypt: Decrypt,
     private val sign: SignWithKey,
     private val verifySignatureKeystore: VerifySignatureKeystore,
+    private val encryptAndSignFile: EncryptAndSignFile,
+    private val decryptAndVerifyFile: DecryptAndVerifyFile,
     private val copyToClipboard: CopyToClipboard,
     private val shareFile: ShareFile,
 ) : BaseViewModel() {
@@ -72,95 +77,102 @@ open class KeystoreCryptViewModel(
         }
     }
 
+    // An edit followed by an undo must still invalidate the earlier operation.
+    private var generation = 0L
+    private var activeJob: Job? = null
+
+    private class CryptRun(
+        val id: Long,
+        val operation: CryptAction,
+        val fileTarget: Boolean,
+        val input: String,
+        val signature: String,
+        val password: String,
+        val salt: String,
+    )
+
     fun onFileSelectedChanged(file: String) {
-        viewModelScope.launch {
-            selectedFilePath.emit(file)
-        }
+        invalidateOutput()
+        selectedFilePath.value = file
     }
 
     fun onPasswordChanged(password: String) {
-        viewModelScope.launch {
-            isError.emit(false)
-            errorMessage.emit(null)
-            this@KeystoreCryptViewModel.aliasPassword.emit(password)
-        }
+        invalidateOutput()
+        aliasPassword.value = password
     }
 
     fun onInputTextChanged(inputText: String) {
-        viewModelScope.launch {
-            isError.emit(false)
-            errorMessage.emit(null)
-            this@KeystoreCryptViewModel.inputText.emit(inputText)
-            outputData.emit("")
-        }
+        invalidateOutput()
+        this.inputText.value = inputText
     }
 
     fun onActionSelected(selectedAction: CryptAction) {
-        viewModelScope.launch {
-            action.emit(selectedAction)
-            clearOutputAndError()
-        }
+        invalidateOutput()
+        inputText.value = ""
+        inputSignatureData.value = ""
+        action.value = selectedAction
     }
 
     fun onTargetToggle(file: Boolean) {
-        viewModelScope.launch {
-            isFileTarget.emit(file)
-            clearOutputAndError()
-        }
+        invalidateOutput()
+        inputText.value = ""
+        inputSignatureData.value = ""
+        isFileTarget.value = file
     }
 
     fun onInputSignatureChanged(inputSignature: String) {
-        viewModelScope.launch {
-            inputSignatureData.emit(inputSignature)
-        }
+        invalidateOutput()
+        inputSignatureData.value = inputSignature
     }
 
     fun regenSalt() {
-        viewModelScope.launch {
-            val salt = Random.nextBytes(KEY_LENGTH)
-            saltIv.emit(Base64.encode(salt))
-        }
+        invalidateOutput()
+        saltIv.value = Base64.encode(Random.nextBytes(KEY_LENGTH))
     }
 
     fun onSaltIvChecked(checked: Boolean) {
-        viewModelScope.launch {
-            useSalt.emit(checked)
-        }
+        invalidateOutput()
+        useSalt.value = checked
     }
 
     fun onSaltIvChanged(salt: String) {
-        viewModelScope.launch {
-            saltIv.emit(salt)
-        }
+        invalidateOutput()
+        saltIv.value = salt
     }
 
     fun onActionClick() {
         val selected = action.value
-        if (selected !in availableActions.value || isLoading.value) return
+        if (selected !in availableActions.value || activeJob != null) return
 
-        viewModelScope.launch {
-            if (!isLoading.compareAndSet(expect = false, update = true)) return@launch
+        invalidateOutput()
+        val fileTarget = isFileTarget.value
+        val run = CryptRun(
+            id = generation,
+            operation = selected,
+            fileTarget = fileTarget,
+            input = if (fileTarget) selectedFilePath.value else inputText.value,
+            signature = inputSignatureData.value,
+            password = aliasPassword.value,
+            salt = saltIv.value,
+        )
+        // Register the job before it can finish synchronously on the main dispatcher.
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                isError.value = false
-                errorMessage.value = null
-                outputFilePath.value = null
-
-                when (selected) {
-                    CryptAction.ENCRYPT -> doEncrypt()
-                    CryptAction.DECRYPT -> doDecrypt()
-                    CryptAction.SIGN -> doClearSign()
-                    CryptAction.VERIFY -> doVerify()
-                    CryptAction.ENCRYPT_AND_SIGN -> encryptAndSign()
-                    CryptAction.DECRYPT_AND_VERIFY -> decryptAndVerify()
-                }
+                run.execute()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                reportError(selected.failureMessage())
+                if (run.id == generation) reportError(selected.failureMessage())
             } finally {
-                isLoading.value = false
+                if (activeJob === coroutineContext.job) {
+                    activeJob = null
+                    isLoading.value = false
+                }
             }
         }
+        activeJob = job
+        isLoading.value = true
+        job.start()
     }
 
     private fun CryptAction.failureMessage(): String = when (this) {
@@ -189,199 +201,137 @@ open class KeystoreCryptViewModel(
      * Assigned rather than emitted: the scope is already cancelled by the time this runs.
      */
     override fun onCleared() {
+        invalidateOutput()
         aliasPassword.value = ""
         super.onCleared()
     }
 
-    private suspend fun encryptData(inputData: String): String? {
-        val request = if (isFileTarget.value) {
+    private fun <T : Any> CryptRun.result(outcome: Outcome<T>, step: CryptAction = operation): T? {
+        if (id != generation) return null
+        return when (outcome) {
+            is Outcome.Success -> outcome.value
+            is Outcome.Error -> {
+                reportError(outcome.message.ifBlank { step.failureMessage() })
+                null
+            }
+        }
+    }
+
+    private fun CryptRun.showOutput(output: String, file: String? = null) {
+        if (id != generation) return
+        outputFilePath.value = file.takeIf { fileTarget }
+        outputData.value = output
+    }
+
+    private suspend fun CryptRun.execute() {
+        when (operation) {
+            CryptAction.ENCRYPT -> encryptData()?.let { showOutput(it, it) }
+            CryptAction.DECRYPT -> decryptData()?.let { showOutput(it, it) }
+            CryptAction.SIGN -> signData(input)?.let { showOutput(it) }
+            CryptAction.VERIFY -> verifyData()?.let { verified ->
+                showOutput(if (verified) "Signature is valid." else "Signature is not valid.")
+            }
+            CryptAction.ENCRYPT_AND_SIGN -> encryptAndSign()
+            CryptAction.DECRYPT_AND_VERIFY -> decryptAndVerify()
+        }
+    }
+
+    private suspend fun CryptRun.encryptData(): String? {
+        val request = if (fileTarget) {
             Encrypt.EncryptKeystoreData.EncryptFile(
-                keystorePath = keystorePath, keystoreName = keystoreName, keyAlias = keyAlias, keyPassword = aliasPassword.value, filePath = inputData, salt = saltIv.value,
+                keystorePath, keystoreName, keyAlias, password, salt, filePath = input,
             )
         } else {
             Encrypt.EncryptKeystoreData.EncryptText(
-                keystorePath = keystorePath, keystoreName = keystoreName, keyAlias = keyAlias, keyPassword = aliasPassword.value, plaintext = inputData, salt = saltIv.value,
+                keystorePath, keystoreName, keyAlias, password, salt, plaintext = input,
             )
         }
-        return when (val encryptOutcome = encrypt(request)) {
-            is Outcome.Success -> encryptOutcome.value.ciphertextOrPath
-            is Outcome.Error -> {
-                reportError(encryptOutcome.message.ifBlank { CryptAction.ENCRYPT.failureMessage() })
-                null
-            }
-        }
+        return result(encrypt(request), CryptAction.ENCRYPT)?.ciphertextOrPath
     }
 
-    private suspend fun decryptData(inputData: String): String? {
-        val request = if (isFileTarget.value) {
+    private suspend fun CryptRun.decryptData(): String? {
+        val request = if (fileTarget) {
             Decrypt.DecryptKeystoreData.DecryptFile(
-                keystorePath = keystorePath,
-                keystoreName = keystoreName,
-                keyAlias = keyAlias,
-                keyPassword = aliasPassword.value,
-                cipherSalt = saltIv.value,
-                encryptedFilePath = inputData,
+                keystorePath, keystoreName, keyAlias, password, salt, encryptedFilePath = input,
             )
         } else {
             Decrypt.DecryptKeystoreData.DecryptText(
-                keystorePath = keystorePath,
-                keystoreName = keystoreName,
-                keyAlias = keyAlias,
-                keyPassword = aliasPassword.value,
-                cipherSalt = saltIv.value,
-                cipherText = inputData,
+                keystorePath, keystoreName, keyAlias, password, salt, cipherText = input,
             )
         }
-
-        return when (val decrypted = decrypt(request)) {
-            is Outcome.Success -> {
-                decrypted.value
-            }
-            is Outcome.Error -> {
-                reportError(decrypted.message.ifBlank { CryptAction.DECRYPT.failureMessage() })
-                null
-            }
-        }
+        return result(decrypt(request), CryptAction.DECRYPT)
     }
 
-    private suspend fun signData(dataToSign: String): String? {
-        val request = if (isFileTarget.value) {
-            SignWithKey.SignFile(
-                filePath = dataToSign,
-                keystorePath = keystorePath,
-                keystoreName = keystoreName,
-                keyAlias = keyAlias,
-                keyPassword = aliasPassword.value,
-            )
+    private suspend fun CryptRun.signData(data: String): String? {
+        val request = if (fileTarget) {
+            SignWithKey.SignFile(data, keystorePath, keystoreName, keyAlias, password)
         } else {
-            SignWithKey.SignText(
-                keystorePath = keystorePath,
-                keystoreName = keystoreName,
-                keyAlias = keyAlias,
-                dataToSign = dataToSign,
-                keyPassword = aliasPassword.value,
-            )
+            SignWithKey.SignText(data, keystorePath, keystoreName, keyAlias, password)
         }
-
-        return when (val signed = sign(request)) {
-            is Outcome.Success -> {
-                signed.value
-            }
-            is Outcome.Error -> {
-                reportError(signed.message.ifBlank { CryptAction.SIGN.failureMessage() })
-                null
-            }
-        }
+        return result(sign(request), CryptAction.SIGN)
     }
 
-    private suspend fun verifyData(inputData: String, inputSignature: String): Boolean? {
-        val request = if (isFileTarget.value) {
-            VerifySignatureKeystore.VerifySignFile(
-                selectedFilePath.value,
-                keystorePath = keystorePath,
-                keystoreName = keystoreName,
-                signature = inputSignature,
-                keyAlias = keyAlias,
-            )
+    private suspend fun CryptRun.verifyData(): Boolean? {
+        val request = if (fileTarget) {
+            VerifySignatureKeystore.VerifySignFile(input, keystorePath, keystoreName, signature, keyAlias)
         } else {
-            VerifySignatureKeystore.VerifySignText(
-                signature =  inputSignature,
-                keystorePath = keystorePath,
-                keystoreName = keystoreName,
-                data = inputText.value,
-                keyAlias = keyAlias,
-            )
+            VerifySignatureKeystore.VerifySignText(keystorePath, keystoreName, keyAlias, input, signature)
         }
-        return when (val outcome = verifySignatureKeystore(request)) {
-            is Outcome.Error -> {
-                reportError(outcome.message.ifBlank { CryptAction.VERIFY.failureMessage() })
-                null
-            }
-            is Outcome.Success -> outcome.value
-        }
+        return result(verifySignatureKeystore(request), CryptAction.VERIFY)
     }
 
-    private suspend fun doEncrypt() {
-        val encryptedText = encryptData(if (isFileTarget.value) selectedFilePath.value else inputText.value)
-        if (encryptedText != null) {
-            outputData.emit(encryptedText)
-            rememberOutputFile(encryptedText)
-        }
-    }
-
-    private suspend fun doDecrypt() {
-        val decryptedText = decryptData(if (isFileTarget.value) selectedFilePath.value else inputText.value)
-        if (decryptedText != null) {
-            outputData.emit(decryptedText)
-            rememberOutputFile(decryptedText)
-        }
-    }
-
-    private suspend fun doClearSign() {
-        val signed = signData(if (isFileTarget.value) selectedFilePath.value else inputText.value)
-        if (signed != null) {
-            outputData.emit(signed)
-        }
-    }
-
-    private suspend fun doVerify() {
-        val verified = verifyData(inputText.value, inputSignatureData.value)
-        if (verified != null) {
-            outputData.emit(if (verified) "Signature is valid." else "Signature is not valid.")
-        }
-    }
-
-    private suspend fun encryptAndSign() {
-        val input = if (isFileTarget.value) {
-            selectedFilePath.value
+    private suspend fun CryptRun.encryptAndSign() {
+        val encrypted: String
+        val signed: String
+        if (fileTarget) {
+            val request = EncryptAndSignFile.Request(keystorePath, keystoreName, keyAlias, password, salt, input)
+            val file = result(encryptAndSignFile(request)) ?: return
+            encrypted = file.encryptedData.ciphertextOrPath
+            signed = file.signature
         } else {
-            inputText.value
+            encrypted = encryptData() ?: return
+            signed = signData(encrypted) ?: return
         }
-        val encryptedText = encryptData(input)
-        if (encryptedText != null) {
-            rememberOutputFile(encryptedText)
-            val signature = signData(encryptedText)
-            if (signature != null) {
-                val output = """
+        showOutput(
+            output =
+                """
                     encrypted:
-                    $encryptedText
+                    $encrypted
 
                     signed:
-                    $signature
-                """.trimIndent()
-
-                outputData.emit(output)
-            }
-        }
+                    $signed
+                """.trimIndent(),
+            file = encrypted,
+        )
     }
 
-    private suspend fun decryptAndVerify() {
-        val decryptData = if (isFileTarget.value) {
-            selectedFilePath.value
+    private suspend fun CryptRun.decryptAndVerify() {
+        val decrypted = if (fileTarget) {
+            val request = DecryptAndVerifyFile.Request(
+                keystorePath, keystoreName, keyAlias, password, salt, input, signature,
+            )
+            result(decryptAndVerifyFile(request)) ?: return
         } else {
-            inputText.value
+            val plaintext = decryptData() ?: return
+            // The signature covers the submitted ciphertext, even after decryption succeeds.
+            val verified = verifyData() ?: return
+            if (!verified) {
+                reportError("Signature is not valid. The decrypted output was not kept.")
+                return
+            }
+            plaintext
         }
-
-        val decryptedData = decryptData(decryptData)
-        if (decryptedData != null) {
-            rememberOutputFile(decryptedData)
-            val isVerified = verifyData(decryptedData, inputSignatureData.value)
-            if (isVerified != null) {
-                val output = """
+        showOutput(
+            output =
+                """
                     decrypted:
-                    $decryptedData
+                    $decrypted
 
                     verified:
-                    $isVerified
-                """.trimIndent()
-
-                outputData.emit(output)
-            }
-        }
-    }
-
-    private fun rememberOutputFile(path: String) {
-        outputFilePath.value = if (isFileTarget.value) path else null
+                    true
+                """.trimIndent(),
+            file = decrypted,
+        )
     }
 
     fun onSaveOutputClick() {
@@ -396,8 +346,10 @@ open class KeystoreCryptViewModel(
     fun onShareConfirmed() {
         val request = pendingShare.value ?: return
         pendingShare.value = null
+        val id = generation
         viewModelScope.launch {
-            if (!shareFile(request)) {
+            val shared = catchingCancellable { shareFile(request) }.getOrDefault(false)
+            if (!shared && id == generation) {
                 reportError("Could not offer ${request.displayName} to save.")
             }
         }
@@ -407,21 +359,24 @@ open class KeystoreCryptViewModel(
         pendingShare.value = null
     }
 
-    private suspend fun clearOutputAndError() {
-        inputText.emit("")
-        inputSignatureData.emit("")
-        outputData.emit("")
+    private fun invalidateOutput() {
+        generation++
+        activeJob?.cancel()
+        activeJob = null
+        isLoading.value = false
+        outputData.value = ""
         outputFilePath.value = null
-        isError.emit(false)
-        errorMessage.emit(null)
+        pendingShare.value = null
+        isError.value = false
+        errorMessage.value = null
     }
 
-    private suspend fun reportError(message: String) {
-        isError.emit(true)
-        errorMessage.emit(message)
+    private fun reportError(message: String) {
+        isError.value = true
+        errorMessage.value = message
     }
 
     companion object {
-        private const val KEY_LENGTH = 2048 // 1024 //256
+        private const val KEY_LENGTH = 2048
     }
 }

@@ -14,6 +14,7 @@ import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.platform.transfer.KeystoreTransferService
 import ai.passman.repo.Platform
 import ai.passman.repo.withOutputFile
+import ai.passman.repo.withStagedOutputFile
 import ai.passman.repo.di.KEYSTORE_CACHE
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY_HANDLE
@@ -28,12 +29,15 @@ import ai.passman.domain.base.model.isSuccessful
 import ai.passman.domain.crypto.model.CryptAction
 import ai.passman.domain.crypto.model.EncryptedData
 import ai.passman.domain.keystore.CreateKeyStore
+import ai.passman.domain.keystore.DecryptAndVerifyFile
+import ai.passman.domain.keystore.EncryptAndSignFile
 import ai.passman.domain.keystore.exception.KeystoreFailure
 import ai.passman.domain.keystore.model.KeyStoreInfo
 import ai.passman.domain.keystore.model.KeyStoreType
 import ai.passman.domain.keystore.model.KeystoreKey
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
 import ai.passman.domain.keystore.model.KeystoreLookup
+import ai.passman.domain.keystore.model.SignedEncryptedFile
 import ai.passman.domain.keystore.repository.KeystoreRepository
 import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.settings.exception.TransferFailure
@@ -51,7 +55,11 @@ import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.SignatureException
 import java.util.*
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.koin.core.qualifier.named
 import org.koin.mp.KoinPlatform
@@ -633,28 +641,48 @@ class LocalKeystoreRepository(
         input: String,
         isFile: Boolean,
     ): Outcome<String> = signatureOperation(signing = true, isFile = isFile) { cache ->
-        val unsupported = Outcome.Error("This key cannot sign data.", KeystoreFailure.UnsupportedKeyOperation)
-        // A store that is no longer loaded says nothing about the key; unwrapping reports that case.
-        val store = cache.keyStore
-        if (store != null && CryptAction.SIGN !in supportedActions(store, alias)) return@signatureOperation unsupported
-
-        val key = when (val result = unwrapPrivateKey(cache, alias, password)) {
+        val key = when (val result = rsaPrivateKey(cache, alias, password, CryptAction.SIGN)) {
             is Outcome.Error -> return@signatureOperation result
             is Outcome.Success -> result.value
         }
-        if (key !is PrivateKey || key.algorithm != "RSA") return@signatureOperation unsupported
 
         val signature = if (isFile) {
             keyStoreClient.signFile(input, key, password)
         } else {
             keyStoreClient.sign(key, input, password)
         }
+        signatureResult(signature)
+    }
+
+    private fun rsaPrivateKey(
+        cache: KeyCacheManager,
+        alias: String,
+        password: String,
+        action: CryptAction,
+    ): Outcome<PrivateKey> {
+        val message = if (action == CryptAction.SIGN) {
+            "This key cannot sign data."
+        } else {
+            "This key cannot perform this operation."
+        }
+        val unsupported = Outcome.Error(message, KeystoreFailure.UnsupportedKeyOperation)
+        // A store that is no longer loaded says nothing about the key. Unwrapping reports that case.
+        val store = cache.keyStore
+        if (store != null && action !in supportedActions(store, alias)) return unsupported
+        val key = when (val result = unwrapPrivateKey(cache, alias, password)) {
+            is Outcome.Error -> return result
+            is Outcome.Success -> result.value
+        }
+        if (key !is PrivateKey || key.algorithm != "RSA") return unsupported
+        return Outcome.Success(key)
+    }
+
+    private fun signatureResult(signature: String?): Outcome<String> =
         if (signature.isNullOrEmpty()) {
             Outcome.Error("Signing failed.", KeystoreFailure.SignFailure)
         } else {
             Outcome.Success(signature)
         }
-    }
 
     override suspend fun verifySignature(
         keystorePath: String,
@@ -689,7 +717,7 @@ class LocalKeystoreRepository(
     private suspend fun <T : Any> signatureOperation(
         signing: Boolean,
         isFile: Boolean,
-        operation: (KeyCacheManager) -> Outcome<T>,
+        operation: suspend (KeyCacheManager) -> Outcome<T>,
     ): Outcome<T> = catchingCancellable {
         withContext(coroutinesContextFacade.io) {
             keystoreCacheScope(keystoreSession) { scope ->
@@ -704,6 +732,98 @@ class LocalKeystoreRepository(
                 Outcome.Error("The signature is malformed.", KeystoreFailure.MalformedSignature)
             signing -> Outcome.Error("Signing failed.", KeystoreFailure.SignFailure)
             else -> Outcome.Error("Signature verification failed.", KeystoreFailure.VerifyFailure)
+        }
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    override suspend fun encryptAndSignFile(request: EncryptAndSignFile.Request): Outcome<SignedEncryptedFile> =
+        combinedFile(
+            request.keystorePath, request.keystoreName, request.keyAlias, request.keyPassword, request.filePath,
+            action = CryptAction.ENCRYPT_AND_SIGN,
+            published = { result, file ->
+                result.copy(encryptedData = result.encryptedData.copy(ciphertextOrPath = file.absolutePath))
+            },
+        ) { publicKey, privateKey, input, staging ->
+            val encrypted = catchingCancellable {
+                keyStoreClient.encryptBytes(publicKey, input, request.cipherSalt.encodeToByteArray())
+            }.getOrElse {
+                return@combinedFile Outcome.Error("Encryption failed.", KeystoreFailure.EncryptFailure)
+            }
+            staging.writeBytes(encrypted.bytes)
+            when (val signed = signatureResult(keyStoreClient.signBytes(privateKey, encrypted.bytes))) {
+                is Outcome.Error -> signed
+                is Outcome.Success -> {
+                    val data = EncryptedData(staging.absolutePath, Base64.encode(encrypted.nonce))
+                    Outcome.Success(SignedEncryptedFile(data, signed.value))
+                }
+            }
+        }
+
+    override suspend fun decryptAndVerifyFile(request: DecryptAndVerifyFile.Request): Outcome<String> =
+        combinedFile(
+            request.keystorePath, request.keystoreName, request.keyAlias, request.keyPassword, request.filePath,
+            action = CryptAction.DECRYPT_AND_VERIFY,
+            published = { _, file -> file.absolutePath },
+        ) { publicKey, privateKey, input, staging ->
+            val plaintext = catchingCancellable {
+                keyStoreClient.decryptBytes(privateKey, input, request.cipherSalt.encodeToByteArray())
+            }.getOrElse {
+                return@combinedFile Outcome.Error("Decryption failed.", KeystoreFailure.DecryptFailure)
+            }
+            if (keyStoreClient.verify(publicKey, input, request.signature)) {
+                staging.writeBytes(plaintext)
+                Outcome.Success(staging.absolutePath)
+            } else {
+                Outcome.Error(
+                    "Signature is not valid. The decrypted output was not kept.",
+                    KeystoreFailure.SignatureNotValid,
+                )
+            }
+        }
+
+    private suspend fun <T : Any> combinedFile(
+        path: String,
+        name: String,
+        alias: String,
+        password: String,
+        filePath: String,
+        action: CryptAction,
+        published: (T, File) -> T,
+        block: (Key, PrivateKey, ByteArray, File) -> Outcome<T>,
+    ): Outcome<T> {
+        val signing = action == CryptAction.ENCRYPT_AND_SIGN
+        return signatureOperation(signing, isFile = true) { cache ->
+            val cached = cache.getKey(alias, name, path)
+                ?: return@signatureOperation Outcome.Error("Could not find the key.", KeystoreFailure.KeyNotFound)
+            val privateKey = when (val result = rsaPrivateKey(cache, alias, password, action)) {
+                is Outcome.Error -> return@signatureOperation result
+                is Outcome.Success -> result.value
+            }
+            val publicKey = cached.publicKey
+                ?: return@signatureOperation Outcome.Error("Could not find the public key.", KeystoreFailure.KeyNotFound)
+            // Staging checks the path too late to prevent a blocking read from a pipe or device.
+            val input = catchingCancellable {
+                val source = File(filePath)
+                if (source.isFile) source.readBytes() else null
+            }.getOrNull() ?: return@signatureOperation Outcome.Error(
+                "Could not read the selected file.", KeystoreFailure.FileUnavailable,
+            )
+            val run = currentCoroutineContext()
+            catchingCancellable {
+                withStagedOutputFile(
+                    filePath,
+                    File(platform.cryptOutputPath(filePath)),
+                    if (signing) "encrypted" else "decrypted",
+                    isCurrent = { run.isActive },
+                    published = published,
+                ) { staging -> block(publicKey, privateKey, input, staging) }
+            }.getOrElse { failure ->
+                if (failure !is IOException && failure !is SecurityException) throw failure
+                Outcome.Error(
+                    "Could not write the output file.",
+                    if (signing) KeystoreFailure.EncryptFailure else KeystoreFailure.DecryptFailure,
+                )
+            }
         }
     }
 

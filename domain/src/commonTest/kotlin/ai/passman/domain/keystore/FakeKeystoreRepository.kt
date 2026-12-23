@@ -7,6 +7,7 @@ import ai.passman.domain.keystore.model.KeyStoreInfo
 import ai.passman.domain.keystore.model.KeystoreKey
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
 import ai.passman.domain.keystore.model.KeystoreLookup
+import ai.passman.domain.keystore.model.SignedEncryptedFile
 import ai.passman.domain.keystore.repository.KeystoreRepository
 
 /**
@@ -26,6 +27,10 @@ class FakeKeystoreRepository(
     private val update: (newKeyAlias: String?) -> Outcome<Unit> = { unsupported("updateKeystore") },
     private val push: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pushKeystores") },
     private val pull: suspend (TrustedDevice) -> Outcome<Unit> = { unsupported("pullKeystores") },
+    private val encryptAndSign: (EncryptAndSignFile.Request) -> Outcome<SignedEncryptedFile> =
+        { unsupported("encryptAndSignFile") },
+    private val decryptAndVerify: (DecryptAndVerifyFile.Request) -> Outcome<String> =
+        { unsupported("decryptAndVerifyFile") },
 ) : KeystoreRepository {
 
     val createRequests = mutableListOf<CreateKeyStore.CreateRequest>()
@@ -135,6 +140,10 @@ class FakeKeystoreRepository(
         dataPath: String,
         signature: String,
     ): Outcome<Boolean> = unsupported("verifySignatureFile")
+    override suspend fun encryptAndSignFile(request: EncryptAndSignFile.Request): Outcome<SignedEncryptedFile> =
+        encryptAndSign(request)
+    override suspend fun decryptAndVerifyFile(request: DecryptAndVerifyFile.Request): Outcome<String> =
+        decryptAndVerify(request)
     override suspend fun getPublicKeyBytes(): ByteArray = unsupported("getPublicKeyBytes")
     override suspend fun transferKeystores(device: TrustedDevice): Outcome<Unit> = unsupported("transferKeystores")
     override suspend fun pushKeystores(device: TrustedDevice): Outcome<Unit> = push(device)

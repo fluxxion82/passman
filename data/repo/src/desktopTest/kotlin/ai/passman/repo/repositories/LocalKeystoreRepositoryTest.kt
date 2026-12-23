@@ -4,6 +4,7 @@ import ai.passman.cache.KeyCacheManager
 import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.crypto.model.CryptAction
+import ai.passman.keystore.EncryptedBytes
 import ai.passman.keystore.JvmKeyStoreClient
 import ai.passman.keystore.KeystoreClient
 import ai.passman.keystore.model.Keystore
@@ -14,11 +15,14 @@ import ai.passman.repo.di.KEYSTORE_CACHE
 import ai.passman.domain.base.DefaultContextFacade
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
+import ai.passman.domain.keystore.DecryptAndVerifyFile
+import ai.passman.domain.keystore.EncryptAndSignFile
 import ai.passman.domain.keystore.exception.KeystoreFailure
 import ai.passman.domain.keystore.model.KeyStoreType
 import ai.passman.domain.keystore.model.KeystoreKey
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
 import ai.passman.domain.keystore.model.KeystoreLookup
+import ai.passman.domain.keystore.model.SignedEncryptedFile
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
@@ -29,6 +33,7 @@ import java.security.Key
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.SignatureException
+import java.util.Base64
 import java.util.Date
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.AfterTest
@@ -41,6 +46,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -752,6 +759,239 @@ class LocalKeystoreRepositoryTest {
     }
 
     @Test
+    fun encryptAndSignFile_publishesSignedEnvelopeWithItsNonce() = runBlocking {
+        loadAliases()
+        val original = byteArrayOf(0, -1, 42, 10, -128)
+        val source = File(localDir, "message.bin").apply { writeBytes(original) }
+
+        val result = repository.encryptAndSignFile(encryptRequest(source))
+
+        val signed = assertIs<Outcome.Success<SignedEncryptedFile>>(result).value
+        val published = File(signed.encryptedData.ciphertextOrPath)
+        assertEquals(listOf("message_encrypted.bin"), outputNames())
+        assertEquals(File(outputDir, "message_encrypted.bin").canonicalPath, published.absolutePath)
+        val envelope = published.readBytes()
+        // The two bytes after the magic, version and key type hold the big-endian wrapped key length.
+        val wrappedLength = ((envelope[6].toInt() and 0xff) shl 8) or (envelope[7].toInt() and 0xff)
+        val nonceStart = 8 + wrappedLength
+        assertContentEquals(
+            envelope.copyOfRange(nonceStart, nonceStart + 12),
+            Base64.getDecoder().decode(assertNotNull(signed.encryptedData.cipherIv)),
+        )
+        val verified = repository.verifySignatureFile(
+            keystoreDir.absolutePath, keystoreName, rsaAlias, published.absolutePath, signed.signature,
+        )
+        assertEquals(Outcome.Success(true), verified)
+        val decrypted = repository.decryptFile(
+            keystoreDir.absolutePath, keystoreName, rsaAlias, rsaPassword, "salt", published.absolutePath,
+        )
+        assertContentEquals(original, File(assertIs<Outcome.Success<String>>(decrypted).value).readBytes())
+    }
+
+    @Test
+    fun combinedFileOperations_rejectInputThatIsNotARegularFile() = runBlocking {
+        loadAliases()
+        // A device reads without error, so only the regular-file check refuses it.
+        val device = File("/dev/null").takeIf { it.exists() }
+        for (source in listOfNotNull(localDir, File(localDir, "missing.bin"), device)) {
+            val encrypted = repository.encryptAndSignFile(encryptRequest(source))
+            val decrypted = repository.decryptAndVerifyFile(decryptRequest(source, "signature"))
+
+            val expected = Outcome.Error("Could not read the selected file.", KeystoreFailure.FileUnavailable)
+            assertEquals(expected, encrypted, source.name)
+            assertEquals(expected, decrypted, source.name)
+        }
+        assertEquals(emptyList(), outputNames())
+    }
+
+    @Test
+    fun combinedFileOperations_reportBlockedOutputDirectory() = runBlocking {
+        loadAliases()
+        val source = encryptedInput()
+        val signature = signRsaFile(source.absolutePath)
+        outputDir.writeText("existing file")
+        val before = assertNotNull(localDir.list()).toSet()
+
+        val encrypted = repository.encryptAndSignFile(encryptRequest(source))
+        val decrypted = repository.decryptAndVerifyFile(decryptRequest(source, signature))
+
+        val message = "Could not write the output file."
+        assertEquals(Outcome.Error(message, KeystoreFailure.EncryptFailure), encrypted)
+        assertEquals(Outcome.Error(message, KeystoreFailure.DecryptFailure), decrypted)
+        assertEquals("existing file", outputDir.readText())
+        assertEquals(before, assertNotNull(localDir.list()).toSet())
+    }
+
+    @Test
+    fun combinedFileOperations_rejectAesWithoutPublishing() = runBlocking {
+        loadAliases()
+        val source = File(localDir, "message.bin").apply { writeText("private") }
+        val encrypt = encryptRequest(source).copy(keyAlias = aesAlias, keyPassword = aesPassword)
+        val decrypt = decryptRequest(source, "signature").copy(keyAlias = aesAlias, keyPassword = aesPassword)
+
+        val signed = repository.encryptAndSignFile(encrypt)
+        val verified = repository.decryptAndVerifyFile(decrypt)
+
+        assertEquals(KeystoreFailure.UnsupportedKeyOperation, assertIs<Outcome.Error>(signed).cause)
+        assertEquals(KeystoreFailure.UnsupportedKeyOperation, assertIs<Outcome.Error>(verified).cause)
+        assertEquals(emptyList(), outputNames())
+    }
+
+    @Test
+    fun encryptAndSignFile_signingFailureLeavesNoOutput() = runBlocking {
+        var duringSigning = emptyList<String>()
+        repository = repositoryWith(object : KeystoreClient by JvmKeyStoreClient() {
+            override fun signBytes(privateKey: Key, data: ByteArray): String {
+                duringSigning = outputNames()
+                throw SignatureException("signing failed")
+            }
+        })
+        loadAliases()
+        val source = File(localDir, "message.txt").apply { writeText("private") }
+
+        val result = repository.encryptAndSignFile(encryptRequest(source))
+
+        assertEquals(KeystoreFailure.SignFailure, assertIs<Outcome.Error>(result).cause)
+        assertTrue(duringSigning.single().endsWith(".partial"))
+        assertEquals(emptyList(), outputNames())
+    }
+
+    @Test
+    fun decryptAndVerifyFile_publishesOnlyVerifiedPlaintext() = runBlocking {
+        loadAliases()
+        val source = encryptedInput()
+        val signature = signRsaFile(source.absolutePath)
+
+        val result = repository.decryptAndVerifyFile(decryptRequest(source, signature))
+
+        val published = File(assertIs<Outcome.Success<String>>(result).value)
+        assertEquals(listOf("message_decrypted.bin"), outputNames())
+        assertEquals(File(outputDir, "message_decrypted.bin").canonicalPath, published.absolutePath)
+        assertEquals("private text", published.readText())
+    }
+
+    @Test
+    fun decryptAndVerifyFile_mismatchedSignatureLeavesNoOutput() = runBlocking {
+        loadAliases()
+        val source = encryptedInput()
+        val otherSignature = signRsaFile(signatureInputPath())
+
+        val result = repository.decryptAndVerifyFile(decryptRequest(source, otherSignature))
+
+        assertEquals(KeystoreFailure.SignatureNotValid, assertIs<Outcome.Error>(result).cause)
+        assertEquals(emptyList(), outputNames())
+    }
+
+    @Test
+    fun decryptAndVerifyFile_malformedSignatureLeavesNoOutput() = runBlocking {
+        loadAliases()
+        val source = encryptedInput()
+
+        val result = repository.decryptAndVerifyFile(decryptRequest(source, "%%%"))
+
+        assertEquals(KeystoreFailure.MalformedSignature, assertIs<Outcome.Error>(result).cause)
+        assertEquals(emptyList(), outputNames())
+    }
+
+    @Test
+    fun decryptAndVerifyFile_verifiesTheBytesDecryptedBeforeSourceReplacement() = runBlocking {
+        val delegate = JvmKeyStoreClient()
+        val source = File(localDir, "message.bin")
+        var unwraps = 0
+        repository = repositoryWith(object : KeystoreClient by delegate {
+            override fun unwrapKey(keyStore: KeyStore, alias: String, password: CharArray): Key? {
+                unwraps++
+                return delegate.unwrapKey(keyStore, alias, password)
+            }
+
+            override fun decryptBytes(key: Key, ciphertext: ByteArray, aad: ByteArray): ByteArray =
+                delegate.decryptBytes(key, ciphertext, aad).also { source.writeText("replacement") }
+        })
+        loadAliases()
+        encryptedInput(source)
+        val signature = signRsaFile(source.absolutePath)
+        unwraps = 0
+
+        val result = repository.decryptAndVerifyFile(decryptRequest(source, signature))
+
+        assertEquals(1, unwraps)
+        assertEquals("replacement", source.readText())
+        assertEquals("private text", File(assertIs<Outcome.Success<String>>(result).value).readText())
+    }
+
+    @Test
+    fun encryptAndSignFile_signsTheEnvelopeAfterSourceReplacement() = runBlocking {
+        val delegate = JvmKeyStoreClient()
+        val source = File(localDir, "message.txt").apply { writeText("original") }
+        repository = repositoryWith(object : KeystoreClient by delegate {
+            override fun encryptBytes(key: Key, plaintext: ByteArray, aad: ByteArray): EncryptedBytes =
+                delegate.encryptBytes(key, plaintext, aad).also { source.writeText("replacement") }
+        })
+        loadAliases()
+
+        val result = repository.encryptAndSignFile(encryptRequest(source))
+
+        assertEquals("replacement", source.readText())
+        val signed = assertIs<Outcome.Success<SignedEncryptedFile>>(result).value
+        val path = signed.encryptedData.ciphertextOrPath
+        val verified = repository.verifySignatureFile(keystoreDir.absolutePath, keystoreName, rsaAlias, path, signed.signature)
+        assertEquals(Outcome.Success(true), verified)
+        val decrypted = repository.decryptFile(keystoreDir.absolutePath, keystoreName, rsaAlias, rsaPassword, "salt", path)
+        assertEquals("original", File(assertIs<Outcome.Success<String>>(decrypted).value).readText())
+    }
+
+    @Test
+    fun encryptAndSignFile_cancellationDuringSigningLeavesNoOutput() = runBlocking {
+        val delegate = JvmKeyStoreClient()
+        val source = File(localDir, "message.txt").apply { writeText("original") }
+        var signed = false
+
+        assertFailsWith<CancellationException> {
+            coroutineScope {
+                val operation = coroutineContext.job
+                repository = repositoryWith(object : KeystoreClient by delegate {
+                    override fun signBytes(privateKey: Key, data: ByteArray): String =
+                        delegate.signBytes(privateKey, data).also {
+                            signed = true
+                            operation.cancel()
+                        }
+                })
+                loadAliases()
+                repository.encryptAndSignFile(encryptRequest(source))
+            }
+        }
+
+        assertTrue(signed)
+        assertEquals(emptyList(), outputNames())
+    }
+
+    @Test
+    fun decryptAndVerifyFile_cancellationDuringVerificationLeavesNoOutput() = runBlocking {
+        val delegate = JvmKeyStoreClient()
+        var verified = false
+
+        assertFailsWith<CancellationException> {
+            coroutineScope {
+                val operation = coroutineContext.job
+                repository = repositoryWith(object : KeystoreClient by delegate {
+                    override fun verify(publicKey: Key, data: ByteArray, signature: String): Boolean =
+                        delegate.verify(publicKey, data, signature).also {
+                            verified = it
+                            operation.cancel()
+                        }
+                })
+                loadAliases()
+                val source = encryptedInput()
+                val signature = signRsaFile(source.absolutePath)
+                repository.decryptAndVerifyFile(decryptRequest(source, signature))
+            }
+        }
+
+        assertTrue(verified)
+        assertEquals(emptyList(), outputNames())
+    }
+
+    @Test
     fun encryptFile_writesWhereThePlatformSaysNotBesideTheSource() = runBlocking<Unit> {
         loadAliases()
         val sourceDir = File(localDir, "elsewhere").apply { mkdirs() }
@@ -1236,6 +1476,24 @@ class LocalKeystoreRepositoryTest {
         } finally {
             keystoreDir.setReadable(true, true)
         }
+    }
+
+    private val outputDir: File get() = File(localDir, Platform.CRYPT_OUTPUT_DIR)
+
+    private fun outputNames(): List<String> =
+        if (outputDir.exists()) assertNotNull(outputDir.list()).toList() else emptyList()
+
+    private fun encryptRequest(source: File) = EncryptAndSignFile.Request(
+        keystoreDir.absolutePath, keystoreName, rsaAlias, rsaPassword, "salt", source.absolutePath,
+    )
+
+    private fun decryptRequest(source: File, signature: String) = DecryptAndVerifyFile.Request(
+        keystoreDir.absolutePath, keystoreName, rsaAlias, rsaPassword, "salt", source.absolutePath, signature,
+    )
+
+    private suspend fun encryptedInput(source: File = File(localDir, "message.bin")): File {
+        val envelope = Base64.getDecoder().decode(encryptRsa("private text"))
+        return source.apply { writeBytes(envelope) }
     }
 
     private fun editFixtureStore(edit: (KeyStore) -> Unit) {
