@@ -16,14 +16,18 @@ import ai.passman.domain.user.ChangeUserPassword
 import ai.passman.domain.user.GetBiometricUnlockState
 import ai.passman.domain.user.SetBiometricUnlock
 import ai.passman.domain.user.VerifyMasterPassword
+import ai.passman.domain.user.lock.ObserveSessionLock
 import ai.passman.domain.user.models.BiometricAvailability
 import ai.passman.domain.user.models.BiometricUnlockState
 import ai.passman.domain.base.model.Outcome
 import ai.passman.viewmodel.base.BaseViewModel
 import ai.passman.viewvo.navigation.SettingsNavigation
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 open class SettingsViewModel(
@@ -36,6 +40,7 @@ open class SettingsViewModel(
     private val setBiometricUnlock: SetBiometricUnlock,
     private val getAppVersion: GetAppVersion,
     private val verifyMasterPassword: VerifyMasterPassword,
+    private val observeSessionLock: ObserveSessionLock,
     private val getPortableVaultAccess: GetPortableVaultAccess? = null,
     private val copyToClipboard: CopyToClipboard? = null,
     private val upgradePortableVaultRecovery: UpgradePortableVaultRecovery? = null,
@@ -92,9 +97,12 @@ open class SettingsViewModel(
     val portableVaultAccess = MutableStateFlow<PortableVaultAccess?>(null)
     val portableVaultDialogVisible = MutableStateFlow(false)
 
-    /** True while the reveal is waiting on the master-password prompt. */
+    /** True while the master-password prompt is up, which is until the recovery material is read. */
     val pendingRecoveryReveal = MutableStateFlow(false)
     val recoveryPasswordError = MutableStateFlow<String?>(null)
+    private var revealGeneration = 0L
+    private var revealJob: Job? = null
+    private var upgradeJob: Job? = null
 
     /**
      * Enrolment state for the signed-in account.
@@ -136,6 +144,10 @@ open class SettingsViewModel(
     private var biometricChangedByUser = false
 
     init {
+        // Consume any replayed lock before the first prompt can open.
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            observeSessionLock().collect { invalidateReveal() }
+        }
         viewModelScope.launch {
             val stored = getClipboardExpiry()
             // Stale by the time it arrived: the user has since said what they want, and their
@@ -320,17 +332,25 @@ open class SettingsViewModel(
      * one displaced file, this hands out the phrase that opens the whole vault on any device.
      */
     fun onPortableVaultAccessClicked() {
+        invalidateReveal()
         if (getPortableVaultAccess == null) {
             viewModelScope.launch { userMessages.send("Portable vault recovery is unavailable") }
             return
         }
-        recoveryPasswordError.value = null
         pendingRecoveryReveal.value = true
     }
 
-    fun onRecoveryPasswordDismissed() {
+    fun onRecoveryPasswordDismissed() = invalidateReveal()
+
+    private fun invalidateReveal() {
+        // Key derivation can still return after cancellation.
+        revealGeneration++
+        revealJob?.cancel()
+        revealJob = null
         pendingRecoveryReveal.value = false
         recoveryPasswordError.value = null
+        portableVaultDialogVisible.value = false
+        portableVaultAccess.value = null
     }
 
     /**
@@ -338,16 +358,24 @@ open class SettingsViewModel(
      * learns nothing — not even whether this profile has any.
      */
     fun onRecoveryPasswordEntered(password: String) {
-        if (!pendingRecoveryReveal.value) return
+        if (!pendingRecoveryReveal.value || revealJob?.isActive == true) return
         val access = getPortableVaultAccess ?: return
-        viewModelScope.launch {
-            if (!verifyMasterPassword(password)) {
+        val generation = revealGeneration
+        revealJob = viewModelScope.launch {
+            val verified = verifyMasterPassword(password)
+            if (generation != revealGeneration || !isActive) return@launch
+            if (!verified) {
                 recoveryPasswordError.value = "That is not your master password."
                 return@launch
             }
-            pendingRecoveryReveal.value = false
             recoveryPasswordError.value = null
-            when (val outcome = access()) {
+            // An upgrade can outlive its dialog and replace the password we would read.
+            upgradeJob?.join()
+            if (generation != revealGeneration || !isActive) return@launch
+            val outcome = access()
+            if (generation != revealGeneration || !isActive) return@launch
+            pendingRecoveryReveal.value = false
+            when (outcome) {
                 is Outcome.Success -> {
                     portableVaultAccess.value = outcome.value
                     portableVaultDialogVisible.value = true
@@ -357,10 +385,7 @@ open class SettingsViewModel(
         }
     }
 
-    fun onPortableVaultDialogDismissed() {
-        portableVaultDialogVisible.value = false
-        portableVaultAccess.value = null
-    }
+    fun onPortableVaultDialogDismissed() = invalidateReveal()
 
     fun onPortableVaultRecoveryCopyClicked() {
         val recoveryPassword = portableVaultAccess.value?.recoveryPassword ?: return
@@ -376,16 +401,29 @@ open class SettingsViewModel(
 
     /** This is only available for legacy records and is never run while Settings is opened. */
     fun onPortableVaultRecoveryUpgradeClicked() {
+        if (!portableVaultDialogVisible.value || upgradeJob?.isActive == true) return
         val current = portableVaultAccess.value ?: return
         if (current.recoveryFormat != ai.passman.domain.settings.model.PortableVaultRecoveryFormat.LegacyBase64Url) return
         val upgrade = upgradePortableVaultRecovery ?: run {
             viewModelScope.launch { userMessages.send("Recovery phrase upgrade is unavailable") }
             return
         }
-        viewModelScope.launch {
-            when (val outcome = upgrade()) {
-                is Outcome.Success -> portableVaultAccess.value = outcome.value
-                is Outcome.Error -> userMessages.send(outcome.message)
+        val generation = revealGeneration
+        // Not cancelled with the dialog: the upgrade replaces the password on disk, so it has to
+        // finish and the user has to hear that it did.
+        upgradeJob = viewModelScope.launch {
+            val outcome = upgrade()
+            val stillOpen = generation == revealGeneration && portableVaultDialogVisible.value
+            when (outcome) {
+                is Outcome.Success -> if (stillOpen) {
+                    portableVaultAccess.value = outcome.value
+                } else {
+                    userMessages.send(
+                        "Recovery phrase upgraded. Open Portable Vault Recovery to save the new phrase; " +
+                            "the old password no longer works.",
+                    )
+                }
+                is Outcome.Error -> if (stillOpen) userMessages.send(outcome.message)
             }
         }
     }

@@ -10,10 +10,14 @@ import ai.passman.domain.settings.model.PreservedCopy
 import ai.passman.domain.settings.model.ShareFileKind
 import ai.passman.domain.settings.model.ShareFileRequest
 import ai.passman.domain.user.VerifyMasterPassword
+import ai.passman.domain.user.lock.ObserveSessionLock
 import ai.passman.viewmodel.base.BaseViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -42,6 +46,7 @@ class PreservedCopiesViewModel(
     private val getPreservedCopyPath: GetPreservedCopyPath,
     private val shareFile: ShareFile,
     private val verifyMasterPassword: VerifyMasterPassword,
+    private val observeSessionLock: ObserveSessionLock,
 ) : BaseViewModel() {
 
     val copies = MutableStateFlow<List<PreservedCopy>>(emptyList())
@@ -58,7 +63,8 @@ class PreservedCopiesViewModel(
     val pendingShare = MutableStateFlow<ShareFileRequest?>(null)
 
     /**
-     * The copy whose export is waiting on the master password; null when none is pending.
+     * The copy whose export is waiting on the master password; null when none is pending. Stays set
+     * through the path lookup, so the user can cancel for as long as the export is still running.
      *
      * Export is re-authenticated because it is the one action here that puts key material somewhere
      * Passman no longer controls, and the app already refuses to export a live private key without
@@ -69,8 +75,14 @@ class PreservedCopiesViewModel(
 
     /** Message under the password field after a wrong entry; null while nothing is wrong. */
     val exportPasswordError = MutableStateFlow<String?>(null)
+    private var exportGeneration = 0L
+    private var exportJob: Job? = null
 
     init {
+        // Consume any replayed lock before the first prompt can open.
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            observeSessionLock().collect { invalidateExport() }
+        }
         reload()
     }
 
@@ -126,13 +138,20 @@ class PreservedCopiesViewModel(
      */
     fun onExportClicked(copy: PreservedCopy) {
         if (aDialogIsOpen()) return
-        exportPasswordError.value = null
+        invalidateExport()
         pendingExportPassword.value = copy
     }
 
-    fun onExportPasswordDismissed() {
+    fun onExportPasswordDismissed() = invalidateExport()
+
+    private fun invalidateExport() {
+        // Key derivation can still return after cancellation.
+        exportGeneration++
+        exportJob?.cancel()
+        exportJob = null
         pendingExportPassword.value = null
         exportPasswordError.value = null
+        pendingShare.value = null
     }
 
     /**
@@ -143,17 +162,25 @@ class PreservedCopiesViewModel(
      */
     fun onExportPasswordEntered(password: String) {
         val copy = pendingExportPassword.value ?: return
-        viewModelScope.launch {
-            if (!verifyMasterPassword(password)) {
+        if (exportJob?.isActive == true) return
+        val generation = exportGeneration
+        exportJob = viewModelScope.launch {
+            val verified = verifyMasterPassword(password)
+            if (generation != exportGeneration || !isActive) return@launch
+            if (!verified) {
                 exportPasswordError.value = "That is not your master password."
                 return@launch
             }
-            pendingExportPassword.value = null
             exportPasswordError.value = null
             val path = getPreservedCopyPath(copy)
+            if (generation != exportGeneration || !isActive) return@launch
+            pendingExportPassword.value = null
             if (path == null) {
                 userMessages.send("Couldn't export ${copy.originalName} — it may already be gone")
-                copies.value = getPreservedCopies()
+                if (generation != exportGeneration || !isActive) return@launch
+                val refreshed = getPreservedCopies()
+                if (generation != exportGeneration || !isActive) return@launch
+                copies.value = refreshed
             } else {
                 pendingShare.value = ShareFileRequest(
                     filePath = path,

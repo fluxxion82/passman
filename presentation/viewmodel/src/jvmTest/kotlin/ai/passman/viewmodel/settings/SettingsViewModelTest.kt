@@ -15,6 +15,7 @@ import ai.passman.domain.settings.model.PortableVaultAccess
 import ai.passman.domain.settings.model.PortableVaultRecoveryFormat
 import ai.passman.domain.settings.model.ThemeMode
 import ai.passman.domain.settings.repository.ClipboardPreferences
+import ai.passman.domain.settings.repository.PortableVaultRepository
 import ai.passman.domain.settings.repository.ThemePreferences
 import ai.passman.domain.user.ChangeUserPassword
 import ai.passman.domain.user.GetBiometricUnlockState
@@ -26,6 +27,8 @@ import ai.passman.domain.user.SetBiometricUnlock
 import ai.passman.domain.user.VerifyMasterPassword
 import ai.passman.domain.user.ValidateSignUpCredentials
 import ai.passman.domain.user.exception.AuthFailure
+import ai.passman.domain.user.lock.InMemorySessionLockPersistence
+import ai.passman.domain.user.lock.ObserveSessionLock
 import ai.passman.domain.user.models.BiometricAvailability
 import ai.passman.domain.user.models.BiometricUnlockState
 import ai.passman.domain.user.repository.BiometricUnlockRepository
@@ -44,11 +47,17 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
@@ -64,6 +73,9 @@ class SettingsViewModelTest {
     private val preferences = FakeClipboardPreferences(ClipboardExpiry(enabled = true, duration = 30.seconds))
     private val themePreferences = FakeThemePreferences(ThemeMode.System)
     private val biometricUnlock = FakeBiometricUnlockRepository()
+    private val sessionLock = InMemorySessionLockPersistence()
+    private val vault = GatedPortableVaultRepository()
+    private val verifier = GatedVerifier()
 
     @BeforeTest
     fun setup() {
@@ -93,6 +105,7 @@ class SettingsViewModelTest {
         setBiometricUnlock = SetBiometricUnlock(biometrics, RecordingUserPreferences),
         getAppVersion = GetAppVersion(TEST_APP_INFORMATION),
         verifyMasterPassword = VerifyMasterPassword(userRepository, RecordingUserPreferences),
+        observeSessionLock = ObserveSessionLock(sessionLock),
         getPortableVaultAccess = getPortableVaultAccess,
         copyToClipboard = copyToClipboard,
         upgradePortableVaultRecovery = upgradePortableVaultRecovery,
@@ -432,6 +445,315 @@ class SettingsViewModelTest {
         coVerify(exactly = 0) { getAccess.invoke() }
     }
 
+    private fun recoveryVm(userRepository: UserRepository = AcceptingUserRepository) = newVm(
+        userRepository = userRepository,
+        getPortableVaultAccess = GetPortableVaultAccess(vault),
+        upgradePortableVaultRecovery = UpgradePortableVaultRecovery(vault),
+    )
+
+    private fun TestScope.startVerification(password: String = MASTER_PASSWORD): SettingsViewModel {
+        val vm = recoveryVm(verifier)
+        vm.onPortableVaultAccessClicked()
+        vm.onRecoveryPasswordEntered(password)
+        runCurrent()
+        assertEquals(1, verifier.calls)
+        return vm
+    }
+
+    @Test
+    fun `dismissing during verification prevents a late recovery read`() = runTest {
+        val vm = startVerification()
+        vm.onRecoveryPasswordDismissed()
+        assertTrue(verifier.job.isCancelled)
+        verifier.release()
+        runCurrent()
+
+        assertEquals(0, vault.reads)
+        assertNull(vm.portableVaultAccess.value)
+        assertFalse(vm.portableVaultDialogVisible.value)
+        assertFalse(vm.pendingRecoveryReveal.value)
+    }
+
+    @Test
+    fun `the recovery prompt ignores a second submit and can still dismiss a pending read`() = runTest {
+        val read = vault.gateNextRead()
+        val vm = startVerification()
+        verifier.release()
+        runCurrent()
+        assertEquals(1, vault.reads)
+        assertTrue(vm.pendingRecoveryReveal.value)
+
+        vm.onRecoveryPasswordEntered(MASTER_PASSWORD)
+        runCurrent()
+        assertEquals(1, verifier.calls)
+        assertEquals(1, vault.reads)
+
+        vm.onRecoveryPasswordDismissed()
+        read.complete(Outcome.Success(phraseAccess()))
+        runCurrent()
+
+        assertFalse(vm.pendingRecoveryReveal.value)
+        assertNull(vm.portableVaultAccess.value)
+        assertFalse(vm.portableVaultDialogVisible.value)
+    }
+
+    @Test
+    fun `reopening the prompt discards the old read and allows a fresh reveal`() = runTest {
+        val read = vault.gateNextRead()
+        val vm = recoveryVm()
+        vm.revealRecovery()
+        runCurrent()
+        assertEquals(1, vault.reads)
+        assertTrue(vm.pendingRecoveryReveal.value)
+
+        vm.onRecoveryPasswordDismissed()
+        vm.onPortableVaultAccessClicked()
+        read.complete(Outcome.Success(phraseAccess()))
+        runCurrent()
+
+        assertTrue(vm.pendingRecoveryReveal.value)
+        assertNull(vm.portableVaultAccess.value)
+        assertFalse(vm.portableVaultDialogVisible.value)
+
+        vm.onRecoveryPasswordEntered(MASTER_PASSWORD)
+        runCurrent()
+        assertEquals(2, vault.reads)
+        assertEquals(legacyAccess(), vm.portableVaultAccess.value)
+        assertTrue(vm.portableVaultDialogVisible.value)
+        assertFalse(vm.pendingRecoveryReveal.value)
+    }
+
+    @Test
+    fun `a late wrong password leaves the reopened recovery prompt free of errors`() = runTest {
+        val vm = startVerification("wrong")
+        vm.onRecoveryPasswordDismissed()
+        vm.onPortableVaultAccessClicked()
+        verifier.release()
+        runCurrent()
+
+        assertTrue(vm.pendingRecoveryReveal.value)
+        assertNull(vm.recoveryPasswordError.value)
+        assertEquals(0, vault.reads)
+    }
+
+    @Test
+    fun `a replaced recovery read fails silently`() = runTest {
+        val read = vault.gateNextRead()
+        val vm = recoveryVm()
+        vm.revealRecovery()
+        runCurrent()
+        assertEquals(1, vault.reads)
+        assertTrue(vm.pendingRecoveryReveal.value)
+
+        vm.onRecoveryPasswordDismissed()
+        vm.onPortableVaultAccessClicked()
+        read.complete(Outcome.Error("Read failed", TestFailure))
+        runCurrent()
+
+        assertTrue(vm.pendingRecoveryReveal.value)
+        assertNull(vm.userMessages.tryReceive().getOrNull())
+        vm.onRecoveryPasswordEntered(MASTER_PASSWORD)
+        runCurrent()
+        assertEquals(legacyAccess(), vm.portableVaultAccess.value)
+        assertTrue(vm.portableVaultDialogVisible.value)
+        assertFalse(vm.pendingRecoveryReveal.value)
+    }
+
+    @Test
+    fun `submitting twice during recovery verification reveals once`() = runTest {
+        val vm = startVerification()
+        vm.onRecoveryPasswordEntered(MASTER_PASSWORD)
+        runCurrent()
+        verifier.release()
+        runCurrent()
+
+        assertEquals(1, verifier.calls)
+        assertEquals(1, vault.reads)
+        assertEquals(legacyAccess(), vm.portableVaultAccess.value)
+        assertTrue(vm.portableVaultDialogVisible.value)
+    }
+
+    @Test
+    fun `a wrong recovery password can be retried in the same prompt`() = runTest {
+        val read = vault.gateNextRead()
+        val vm = recoveryVm()
+        vm.onPortableVaultAccessClicked()
+        vm.onRecoveryPasswordEntered("wrong")
+        runCurrent()
+        assertEquals("That is not your master password.", vm.recoveryPasswordError.value)
+        assertEquals(0, vault.reads)
+
+        vm.onRecoveryPasswordEntered(MASTER_PASSWORD)
+        runCurrent()
+
+        assertNull(vm.recoveryPasswordError.value)
+        assertTrue(vm.pendingRecoveryReveal.value)
+        read.complete(Outcome.Success(legacyAccess()))
+        runCurrent()
+        assertFalse(vm.pendingRecoveryReveal.value)
+        assertTrue(vm.portableVaultDialogVisible.value)
+        assertEquals(legacyAccess(), vm.portableVaultAccess.value)
+    }
+
+    @Test
+    fun `an idle lock during verification prevents a late recovery read`() = runTest {
+        val vm = startVerification()
+        sessionLock.update()
+        runCurrent()
+        val promptAfterLock = vm.pendingRecoveryReveal.value
+        verifier.release()
+        runCurrent()
+
+        assertEquals(0, vault.reads)
+        assertFalse(promptAfterLock)
+        assertNull(vm.portableVaultAccess.value)
+        assertFalse(vm.portableVaultDialogVisible.value)
+    }
+
+    @Test
+    fun `an idle lock discards a recovery read in progress`() = runTest {
+        val read = vault.gateNextRead()
+        val vm = recoveryVm()
+        vm.revealRecovery()
+        runCurrent()
+        assertEquals(1, vault.reads)
+
+        sessionLock.update()
+        runCurrent()
+        read.complete(Outcome.Success(phraseAccess()))
+        runCurrent()
+
+        assertNull(vm.portableVaultAccess.value)
+        assertFalse(vm.portableVaultDialogVisible.value)
+        assertFalse(vm.pendingRecoveryReveal.value)
+    }
+
+    @Test
+    fun `an idle lock closes the recovery dialog and clears the secret`() = runTest {
+        val vm = recoveryVm()
+        vm.revealRecovery()
+        runCurrent()
+        assertTrue(vm.portableVaultDialogVisible.value)
+        assertEquals(legacyAccess(), vm.portableVaultAccess.value)
+
+        sessionLock.update()
+        runCurrent()
+
+        assertFalse(vm.portableVaultDialogVisible.value)
+        assertNull(vm.portableVaultAccess.value)
+        assertFalse(vm.pendingRecoveryReveal.value)
+    }
+
+    private fun TestScope.startUpgrade(): SettingsViewModel {
+        val vm = recoveryVm()
+        vm.revealRecovery()
+        runCurrent()
+        assertTrue(vm.portableVaultDialogVisible.value)
+        assertEquals(legacyAccess(), vm.portableVaultAccess.value)
+        vm.onPortableVaultRecoveryUpgradeClicked()
+        runCurrent()
+        assertEquals(1, vault.upgrades)
+        return vm
+    }
+
+    private fun TestScope.finishUpgradeAfterClose(vm: SettingsViewModel) {
+        val visibleBeforeCompletion = vm.portableVaultDialogVisible.value
+        val accessBeforeCompletion = vm.portableVaultAccess.value
+        vault.upgrade.complete(Outcome.Success(phraseAccess()))
+        runCurrent()
+
+        assertEquals(phraseAccess(), vault.stored)
+        assertFalse(visibleBeforeCompletion)
+        assertNull(accessBeforeCompletion)
+        assertNull(vm.portableVaultAccess.value)
+        assertFalse(vm.portableVaultDialogVisible.value)
+        assertEquals(
+            "Recovery phrase upgraded. Open Portable Vault Recovery to save the new phrase; the old password no longer works.",
+            vm.userMessages.tryReceive().getOrNull(),
+        )
+    }
+
+    @Test
+    fun `a dismissed upgrade finishes and announces the change without revealing the phrase`() = runTest {
+        val vm = startUpgrade()
+        vm.onPortableVaultDialogDismissed()
+        runCurrent()
+        finishUpgradeAfterClose(vm)
+    }
+
+    private fun TestScope.failUpgradeAfterClose(vm: SettingsViewModel) {
+        vault.upgrade.complete(Outcome.Error("Upgrade failed", TestFailure))
+        runCurrent()
+
+        assertTrue(vault.upgradeFinished)
+        assertNull(vm.userMessages.tryReceive().getOrNull())
+        assertNull(vm.portableVaultAccess.value)
+        assertFalse(vm.portableVaultDialogVisible.value)
+    }
+
+    @Test
+    fun `an upgrade failure after dismissal is silent`() = runTest {
+        val vm = startUpgrade()
+        vm.onPortableVaultDialogDismissed()
+        runCurrent()
+        failUpgradeAfterClose(vm)
+    }
+
+    @Test
+    fun `an idle lock lets the upgrade finish and announce the change without revealing the phrase`() = runTest {
+        val vm = startUpgrade()
+        sessionLock.update()
+        runCurrent()
+        finishUpgradeAfterClose(vm)
+    }
+
+    @Test
+    fun `an upgrade failure after an idle lock is silent`() = runTest {
+        val vm = startUpgrade()
+        sessionLock.update()
+        runCurrent()
+        failUpgradeAfterClose(vm)
+    }
+
+    @Test
+    fun `a fresh reveal waits for the upgrade before reading the secret`() = runTest {
+        val vm = startUpgrade()
+        vm.onPortableVaultDialogDismissed()
+        val read = vault.gateNextRead()
+        vm.revealRecovery()
+        runCurrent()
+
+        assertEquals(1, vault.reads, "only the original reveal may have read the legacy password")
+        assertTrue(vm.pendingRecoveryReveal.value)
+        assertNull(vm.portableVaultAccess.value)
+        assertFalse(vm.portableVaultDialogVisible.value)
+
+        vault.upgrade.complete(Outcome.Success(phraseAccess()))
+        runCurrent()
+
+        assertEquals(2, vault.reads)
+        assertTrue(vm.pendingRecoveryReveal.value)
+        assertNull(vm.portableVaultAccess.value)
+        assertFalse(vm.portableVaultDialogVisible.value)
+        read.complete(Outcome.Success(vault.stored))
+        runCurrent()
+        assertEquals(phraseAccess(), vm.portableVaultAccess.value)
+        assertTrue(vm.portableVaultDialogVisible.value)
+        assertFalse(vm.pendingRecoveryReveal.value)
+    }
+
+    @Test
+    fun `a second tap during an upgrade starts no second upgrade`() = runTest {
+        val vm = startUpgrade()
+        vm.onPortableVaultRecoveryUpgradeClicked()
+        runCurrent()
+        vault.upgrade.complete(Outcome.Success(phraseAccess()))
+        runCurrent()
+
+        assertEquals(1, vault.upgrades)
+        assertEquals(phraseAccess(), vm.portableVaultAccess.value)
+    }
+
     // ---------------------------------------------------------- biometric unlock
 
     /**
@@ -600,6 +922,55 @@ private fun phraseAccess() = legacyAccess().copy(
     recoveryPassword = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
     recoveryFormat = PortableVaultRecoveryFormat.Bip39English24,
 )
+
+private class GatedVerifier : UserRepository by UnusedUserRepository {
+    private val gate = CompletableDeferred<Unit>()
+    lateinit var job: Job
+        private set
+    var calls = 0
+        private set
+
+    override suspend fun verifyMasterPassword(username: String, password: String): Boolean {
+        calls++
+        job = currentCoroutineContext().job
+        // Key derivation can finish even after the caller has cancelled verification.
+        withContext(NonCancellable) { gate.await() }
+        return password == MASTER_PASSWORD
+    }
+
+    fun release() = gate.complete(Unit)
+}
+
+private class GatedPortableVaultRepository : PortableVaultRepository {
+    private var nextRead: CompletableDeferred<Outcome<PortableVaultAccess>>? = null
+    val upgrade = CompletableDeferred<Outcome<PortableVaultAccess>>()
+    var stored = legacyAccess()
+        private set
+    var reads = 0
+        private set
+    var upgrades = 0
+        private set
+    var upgradeFinished = false
+        private set
+
+    fun gateNextRead() = CompletableDeferred<Outcome<PortableVaultAccess>>().also { nextRead = it }
+
+    override suspend fun getAccess(): Outcome<PortableVaultAccess> {
+        reads++
+        val read = nextRead ?: return Outcome.Success(stored)
+        nextRead = null
+        return withContext(NonCancellable) { read.await() }
+    }
+
+    override suspend fun upgradeToBip39Phrase(): Outcome<PortableVaultAccess> {
+        upgrades++
+        // Keep this wait cancellable so the test detects an interrupted write.
+        val result = upgrade.await()
+        if (result is Outcome.Success) stored = result.value
+        upgradeFinished = true
+        return result
+    }
+}
 
 private class FakeClipboardPreferences(var stored: ClipboardExpiry) : ClipboardPreferences {
     private var gate: CompletableDeferred<Unit>? = null
