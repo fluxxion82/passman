@@ -12,9 +12,8 @@ on:
         type: string
         required: true
 
-# Nothing here writes anything, and the default GITHUB_TOKEN grant is read/write.
-permissions:
-  contents: read
+# The default GITHUB_TOKEN can allow writes. These jobs only need to read the repository.
+permissions: {}
 
 concurrency:
   # A called workflow sees the caller's ref. A release dispatched from main must neither
@@ -25,9 +24,11 @@ concurrency:
 jobs:
   build:
     name: Build and test
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
           # k2k is a submodule; the build's configuration phase fails without it.
@@ -35,14 +36,14 @@ jobs:
 
       # Verifies gradle-wrapper.jar against the published checksums. A tampered wrapper runs
       # arbitrary code on every contributor's machine, so it is worth checking on a security tool.
-      - uses: gradle/actions/wrapper-validation@v6
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v6
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Install Android SDK platform for Compose
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2"'
@@ -76,7 +77,7 @@ jobs:
       # if-no-files-found: R8 writes missing_rules.txt only when rules are missing.
       - name: Upload R8 diagnostics
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: r8-release-diagnostics
           path: apps/droid/build/outputs/mapping/release/
@@ -93,7 +94,7 @@ jobs:
 
       - name: Upload test reports
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-reports
           path: '**/build/reports/tests/**'
@@ -101,19 +102,21 @@ jobs:
 
   gpg-interop:
     name: GnuPG interoperability
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
           submodules: recursive
-      - uses: gradle/actions/wrapper-validation@v6
-      - uses: actions/setup-java@v6
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v6
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       - name: Install Android SDK platform for Compose
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2"'
       - name: Check GnuPG tools

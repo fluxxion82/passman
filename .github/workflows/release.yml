@@ -15,8 +15,7 @@ on:
         default: true
 
 # Only publish requests write access to create the draft release.
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: release-${{ github.event.inputs.tag || github.ref_name }}
@@ -28,6 +27,8 @@ env:
 jobs:
   resolve:
     name: Resolve release tag
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -35,7 +36,7 @@ jobs:
     steps:
       # A manual run trusts the workflow on the dispatch branch. Take the scripts from
       # that same revision in every job, since an older tag may not even have them.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           sparse-checkout: .github/scripts
@@ -66,6 +67,8 @@ jobs:
   sign:
     name: Sign Android App Bundle
     needs: [resolve, verify]
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     env:
       BUNDLE: apps/droid/build/outputs/bundle/release/droid-release.aab
@@ -74,20 +77,20 @@ jobs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       sha256: ${{ steps.digest.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.resolve.outputs.sha }}
           # k2k is a submodule; the build's configuration phase fails without it.
           submodules: recursive
 
-      - uses: gradle/actions/wrapper-validation@v6
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v6
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
         with:
           # Build the signed bundle without restoring state written by another run.
           cache-disabled: true
@@ -132,7 +135,7 @@ jobs:
 
       - name: Upload R8 diagnostics
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: r8-release-diagnostics
           path: apps/droid/build/outputs/mapping/release/
@@ -147,7 +150,7 @@ jobs:
 
       - name: Upload signed bundle
         id: upload
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed-bundle
           path: ${{ env.BUNDLE }}
@@ -162,22 +165,24 @@ jobs:
   check:
     name: Check signed bundle
     needs: [resolve, sign]
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       sha256: ${{ steps.check.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           sparse-checkout: .github/scripts
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.sign.outputs.artifact_id }}
           path: bundle
@@ -204,12 +209,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
           sparse-checkout: .github/scripts
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.sign.outputs.artifact_id }}
           path: bundle
