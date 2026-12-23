@@ -367,46 +367,48 @@ private fun PortableVaultAccessDialog(
         Surface(shape = MaterialTheme.shapes.large) {
             Column(modifier = Modifier.padding(24.dp)) {
                 Text("Portable Vault Recovery", style = MaterialTheme.typography.titleLarge)
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    if (legacy) {
-                        "Save this legacy recovery password outside Passman. It opens the recovery P12 for command-line access."
-                    } else {
-                        "Save this 24-word recovery phrase outside Passman. It is the password for the recovery P12 and opens it with standard command-line tools."
-                    },
-                )
-                Spacer(Modifier.height(12.dp))
-                Text(access.recoveryPassword, style = MaterialTheme.typography.bodyMedium)
-                if (filesAreAppPrivate) {
-                    val secret = if (legacy) "password" else "phrase"
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "On Android, the files listed below are private to Passman and are not backed up. " +
-                            "If this phone is lost or reset, or Passman is uninstalled, they are gone and " +
-                            "this $secret alone recovers nothing.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                Spacer(Modifier.height(12.dp))
-                PassmanPrimaryButton(
-                    text = if (legacy) "Copy recovery password" else "Copy recovery phrase",
-                    onClick = onCopy,
-                )
-                if (legacy) {
+                Column(modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        "Upgrade to a 24-word phrase to make the recovery secret easier to record. " +
-                            "The old recovery password will stop opening this P12.",
-                        style = MaterialTheme.typography.bodySmall,
+                        if (legacy) {
+                            "Save this legacy recovery password outside Passman. It opens the recovery P12 for command-line access."
+                        } else {
+                            "Save this 24-word recovery phrase outside Passman. It is the password for the recovery P12 and opens it with standard command-line tools."
+                        },
                     )
-                    Spacer(Modifier.height(8.dp))
-                    PassmanPrimaryButton(text = "Upgrade to 24-word phrase", onClick = onUpgrade)
+                    Spacer(Modifier.height(12.dp))
+                    Text(access.recoveryPassword, style = MaterialTheme.typography.bodyMedium)
+                    if (filesAreAppPrivate) {
+                        val secret = if (legacy) "password" else "phrase"
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "On Android, the files listed below are private to Passman and are not backed up. " +
+                                "If this phone is lost or reset, or Passman is uninstalled, they are gone and " +
+                                "this $secret alone recovers nothing.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    PassmanPrimaryButton(
+                        text = if (legacy) "Copy recovery password" else "Copy recovery phrase",
+                        onClick = onCopy,
+                    )
+                    if (legacy) {
+                        Spacer(Modifier.height(12.dp))
+                        Text(
+                            "Upgrade to a 24-word phrase to make the recovery secret easier to record. " +
+                                "The old recovery password will stop opening this P12.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        PassmanPrimaryButton(text = "Upgrade to 24-word phrase", onClick = onUpgrade)
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text("P12: ${access.pkcs12Path}", style = MaterialTheme.typography.bodySmall)
+                    Text("Certificate: ${access.certificatePath}", style = MaterialTheme.typography.bodySmall)
+                    Text("Vault: ${access.vaultPath}", style = MaterialTheme.typography.bodySmall)
+                    Spacer(Modifier.height(16.dp))
                 }
-                Spacer(Modifier.height(12.dp))
-                Text("P12: ${access.pkcs12Path}", style = MaterialTheme.typography.bodySmall)
-                Text("Certificate: ${access.certificatePath}", style = MaterialTheme.typography.bodySmall)
-                Text("Vault: ${access.vaultPath}", style = MaterialTheme.typography.bodySmall)
-                Spacer(Modifier.height(16.dp))
                 PassmanPrimaryButton(text = "Done", onClick = onDismiss, modifier = Modifier.align(Alignment.End))
             }
         }

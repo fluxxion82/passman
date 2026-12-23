@@ -3,6 +3,7 @@ package ai.passman.design.login
 import ai.passman.design.biometric.BiometricEnrolmentOfferDialog
 import ai.passman.design.core.BiometricUnlockAction
 import ai.passman.design.core.PasswordVisibilityToggle
+import ai.passman.design.core.authFormPadding
 import ai.passman.design.core.formKeyboardNavigation
 import ai.passman.design.core.passmanButtonColors
 
@@ -14,8 +15,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
@@ -34,6 +37,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -98,9 +103,7 @@ fun LoginContent(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.primary)
-            // 100dp matches the welcome screen's DuelOptionContent so the title doesn't
-            // jump when navigating; the back bar floats over this screen without insetting it.
-            .padding(top = 100.dp)
+            .authFormPadding()
             // Root-first preview Tab beats the expanded menu anchor's own Tab consume, so Tab
             // always walks username → password → Login; Enter submits from either field. The
             // explicit suggestionsRequested clear is belt-and-braces against the trailing Enter
@@ -115,7 +118,8 @@ fun LoginContent(
                         false
                     }
                 },
-            ),
+            )
+            .verticalScroll(rememberScrollState()),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
@@ -136,6 +140,12 @@ fun LoginContent(
                 modifier = Modifier
                     .padding(0.dp, 50.dp, 0.dp, 0.dp)
                     .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryEditable)
+                    .onGloballyPositioned { anchor ->
+                        // The keyboard can scroll a still-visible field into view while its menu opens.
+                        if (suggestionsRequested && anchor.boundsInWindow().isEmpty) {
+                            suggestionsRequested = false
+                        }
+                    }
                     .focusRequester(usernameFocusRequester)
                     // Closes on blur, but does not open on focus. Focus is not a request to see
                     // other accounts — it is where typing goes, and on desktop it happens by

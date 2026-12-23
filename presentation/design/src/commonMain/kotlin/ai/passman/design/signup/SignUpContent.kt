@@ -1,6 +1,7 @@
 package ai.passman.design.signup
 
 import ai.passman.design.core.PasswordVisibilityToggle
+import ai.passman.design.core.authFormPadding
 import ai.passman.design.core.formKeyboardNavigation
 import ai.passman.design.core.passmanButtonColors
 
@@ -11,9 +12,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material3.Button
@@ -64,12 +67,11 @@ fun SignUpContent(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.primary)
-            // 100dp matches the welcome screen's DuelOptionContent so the title doesn't
-            // jump when navigating; the back bar floats over this screen without insetting it.
-            .padding(top = 100.dp)
+            .authFormPadding()
             .formKeyboardNavigation(
                 onSubmit = { if (!isLoading) { onSignup(); true } else false },
-            ),
+            )
+            .verticalScroll(rememberScrollState()),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         var passwordVisibility by remember { mutableStateOf(false) }
