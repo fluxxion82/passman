@@ -1,0 +1,111 @@
+package ai.passman.pgp
+
+import ai.passman.domain.base.model.Outcome
+import ai.passman.domain.pgp.exception.PgpFailure
+import ai.passman.domain.pgp.model.PgpDecryption
+import ai.passman.domain.pgp.model.PgpKeyRef
+import ai.passman.domain.pgp.model.PgpSignatureStatus
+import ai.passman.domain.pgp.model.PgpVerifiedText
+import ai.passman.pgp.service.PgpClient
+import ai.passman.pgp.utils.PgpKeyRingSupport
+import ai.passman.pgp.utils.inspectKeyRingSupport
+import java.io.File
+import java.nio.file.Files
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+
+class HistoricalKeyInputTest {
+    private val client = PgpClient()
+    private val password = "historical-passphrase"
+    private val text = "Historical message"
+    private lateinit var directory: File
+
+    @BeforeTest
+    fun setUp() {
+        directory = Files.createTempDirectory("pgp-historical").toFile()
+    }
+
+    @AfterTest
+    fun cleanup() {
+        directory.deleteRecursively()
+    }
+
+    @Test
+    fun dsaElGamal_existingKeysRemainUsable() {
+        assertUsable("dsa-elgamal", "10F5EACD5A88CE96EE556E72D979C521CE8203F7")
+    }
+
+    @Test
+    fun rsa2048_existingKeysRemainUsable() {
+        assertUsable("rsa2048", "F38F91976A88F7182A552E8A8E14ED38ED57292D")
+    }
+
+    private fun assertUsable(name: String, fingerprint: String) {
+        fun fixture(kind: String): ByteArray {
+            val path = "/historical/$name-$kind.asc"
+            return assertNotNull(javaClass.getResourceAsStream(path), "The frozen GnuPG input $path must exist")
+                .use { it.readBytes() }
+        }
+
+        fun keyFile(kind: String): File {
+            val bytes = fixture(kind)
+            assertEquals(PgpKeyRingSupport.Supported, inspectKeyRingSupport(bytes), "$name $kind must remain supported")
+            return File(directory, "$name-$kind.asc").apply { writeBytes(bytes) }
+        }
+
+        val public = keyFile("public")
+        val secret = keyFile("secret")
+        val publicRef = PgpKeyRef(public.path, fingerprint)
+        val secretRef = PgpKeyRef(secret.path, fingerprint)
+        val encrypted = fixture("message").decodeToString()
+        val clear = fixture("clear").decodeToString()
+
+        fun decrypt(message: String, passphrase: String) =
+            client.verifyAndDecrypt(message, secretRef, passphrase, listOf(public.path))
+
+        fun assertVerified(message: String, passphrase: String, expected: String) {
+            val result = assertIs<Outcome.Success<PgpDecryption>>(
+                decrypt(message, passphrase), "$name must decrypt and verify the signed message",
+            ).value
+            assertEquals(expected, result.output, "$name must recover the original plaintext")
+            val verified = assertIs<PgpSignatureStatus.Verified>(result.signature, "$name must verify the signer")
+            assertEquals(fingerprint, verified.primaryFingerprint, "$name must identify the signing certificate")
+        }
+
+        fun assertWrongPassword(passphrase: String) {
+            val error = assertIs<Outcome.Error>(decrypt(encrypted, passphrase), "$name must reject a wrong passphrase")
+            assertEquals(PgpFailure.WrongPassword, error.cause, "$name must fail while unlocking the key")
+        }
+
+        assertVerified(encrypted, password, text)
+        assertWrongPassword("wrong-passphrase")
+
+        val verified = assertIs<Outcome.Success<PgpVerifiedText>>(
+            client.verifyClearSignature(clear, publicRef), "$name must verify the GnuPG clear signature",
+        ).value
+        assertEquals(text, verified.text, "$name must return the signed text without the armor separator")
+        assertEquals(fingerprint, verified.signature.primaryFingerprint, "$name must identify the clear signer")
+
+        val altered = clear.replaceFirst(text, "Historical messagE")
+        val error = assertIs<Outcome.Error>(
+            client.verifyClearSignature(altered, publicRef), "$name must reject a one-character edit to signed text",
+        )
+        assertEquals(PgpFailure.SignatureMismatch, error.cause, "$name must detect the signature mismatch")
+
+        val newPassword = "changed-passphrase"
+        client.changePassword(testKeyPair(public, secret), password, newPassword)
+        assertVerified(encrypted, newPassword, text)
+        assertWrongPassword(password)
+
+        val original = "New message for $name"
+        val signed = assertIs<Outcome.Success<String>>(
+            client.signAndEncrypt(original, publicRef, secretRef, newPassword),
+            "$name must still sign and encrypt new messages after the password change",
+        ).value
+        assertVerified(signed, newPassword, original)
+    }
+}

@@ -28,8 +28,8 @@ class PgpAddKeyViewModel(
     val emailState = MutableStateFlow("")
     val currentAlgorithm = MutableStateFlow(PgpKeyAlgorithm.RSA_ENCRYPT)
     val dateState = MutableStateFlow("")
-    val lengthOptions = MutableStateFlow(listOf("4096", "3072", "2048"))
-    val lengthState = MutableStateFlow("4096")
+    val lengthOptions = MutableStateFlow(rsaLengths)
+    val lengthState = MutableStateFlow(rsaLengths.first())
     val isLoading = MutableStateFlow(false)
 
     val isExpirationChecked = MutableStateFlow(false)
@@ -75,8 +75,6 @@ class PgpAddKeyViewModel(
         viewModelScope.launch {
             currentAlgorithm.emit(algorithm)
             when(algorithm) {
-                PgpKeyAlgorithm.DSA_SIGN -> lengthOptions.emit(dsaLengths) // can't be reached atm
-                PgpKeyAlgorithm.ELGAMAL_ENCRYPT -> lengthOptions.emit(dsaLengths)
                 PgpKeyAlgorithm.RSA_SIGN,
                 PgpKeyAlgorithm.RSA_ENCRYPT -> lengthOptions.emit(rsaLengths)
                 PgpKeyAlgorithm.ED25519 -> lengthOptions.emit(listOf("256"))

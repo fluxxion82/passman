@@ -14,7 +14,6 @@ import ai.passman.keys.model.*
 import ai.passman.logging.KLogger
 import ai.passman.pgp.utils.PgpHelper.BOUNCY_PROVIDER
 import java.io.*
-import java.math.BigInteger
 import java.security.KeyPairGenerator
 import java.security.SecureRandom
 import java.security.Security
@@ -27,12 +26,9 @@ import org.bouncycastle.asn1.x9.ECNamedCurveTable
 import org.bouncycastle.bcpg.*
 import org.bouncycastle.bcpg.sig.Features
 import org.bouncycastle.bcpg.sig.KeyFlags
-import org.bouncycastle.crypto.digests.SHA512tDigest
 import org.bouncycastle.crypto.generators.RSAKeyPairGenerator
 import org.bouncycastle.crypto.params.RSAKeyGenerationParameters
 import org.bouncycastle.jce.provider.BouncyCastleProvider
-import org.bouncycastle.jce.spec.ElGamalParameterSpec
-import org.bouncycastle.math.Primes
 import org.bouncycastle.openpgp.*
 import org.bouncycastle.openpgp.operator.PBESecretKeyDecryptor
 import org.bouncycastle.openpgp.operator.PBESecretKeyEncryptor
@@ -51,7 +47,22 @@ internal fun PGPPublicKey.isRevocationOnly(): Boolean {
     return !isMasterKey && signatures.isNotEmpty() && signatures.all { it.signatureType == PGPSignature.SUBKEY_REVOCATION }
 }
 
+class PgpGenerationException internal constructor(override val message: String) : IllegalArgumentException(message)
+
 object PgpKeys {
+    private const val MIN_RSA_BITS = 3072
+
+    internal fun requireGenerationAllowed(algorithm: PGPKeyAlgo, length: Int) {
+        when (algorithm) {
+            RSA -> if (length < MIN_RSA_BITS) {
+                throw PgpGenerationException("RSA keys must have at least $MIN_RSA_BITS bits")
+            }
+            DSA -> throw PgpGenerationException("New DSA keys are not supported")
+            ELGAMAL -> throw PgpGenerationException("New ElGamal keys are not supported")
+            else -> Unit
+        }
+    }
+
     private const val SIG_HASH: Int = HashAlgorithmTags.SHA512
 
     /** Key-agreement algorithms: usable as an encryption subkey, never as a ring's primary. */
@@ -483,6 +494,8 @@ object PgpKeys {
         password: String,
         s2kCount: Int = 0xff,
     ): PGPKeyRingGenerator {
+        requireGenerationAllowed(algorithm, length)
+
         // bcpg only supports SHA-1 for the secret-key checksum; the S2K digest is SHA-256.
         val sha1Calc = BcPGPDigestCalculatorProvider()[HashAlgorithmTags.SHA1]
 
@@ -494,43 +507,12 @@ object PgpKeys {
             "$algorithm is an encryption algorithm and cannot be a ring's primary key"
         }
 
-        val primaryAlgo = when (algorithm) {
-            DSA -> DSA
-            ECDH -> ECDSA
-            ECDSA -> ECDSA
-            EDDSA -> EDDSA
-            ED25519 -> ED25519
-            ED448 -> ED448
-            ELGAMAL -> DSA
-            RSA -> RSA
-            X25519 -> X25519
-            X448 -> X448
-        }
-
-        val signAlgo = when (algorithm) {
-            DSA -> ELGAMAL
-            ECDH -> ECDSA
-            ECDSA -> ECDSA
-            EDDSA -> EDDSA
-            ED25519 -> ED25519
-            ED448 -> ED448
-            ELGAMAL -> ELGAMAL
-            RSA -> RSA
-            X25519 -> X25519
-            X448 -> X448
-        }
-
+        val primaryAlgo = if (algorithm == ECDH) ECDSA else algorithm
         val encryptAlgo = when (algorithm) {
-            DSA -> ELGAMAL
-            ECDH -> ECDH
-            ECDSA -> ECDH
-            EDDSA -> ECDH
+            ECDSA, EDDSA -> ECDH
             ED25519 -> X25519
             ED448 -> X448
-            ELGAMAL -> ELGAMAL // doesn't matter
-            RSA -> RSA
-            X25519 -> X25519
-            X448 -> X448
+            else -> algorithm
         }
 
         // NIST EC is the only family here whose size is still a choice, and the UI expresses that
@@ -544,17 +526,13 @@ object PgpKeys {
         // none of the work.
         val (primaryKey, encryptionKey, signingKey) = runBlocking {
             val primary = async(Dispatchers.Default) { createKeyPair(length, primaryAlgo, curve) }
-            val encryption = if (algorithm != DSA) {
-                async(Dispatchers.Default) { createKeyPair(length, encryptAlgo, curve) }
+            val encryption = async(Dispatchers.Default) { createKeyPair(length, encryptAlgo, curve) }
+            val signing = if (algorithm !in SELF_SIGNING_PRIMARIES) {
+                async(Dispatchers.Default) { createKeyPair(length, primaryAlgo, curve) }
             } else {
                 null
             }
-            val signing = if (algorithm != ELGAMAL && algorithm !in SELF_SIGNING_PRIMARIES) {
-                async(Dispatchers.Default) { createKeyPair(length, signAlgo, curve) }
-            } else {
-                null
-            }
-            Triple(primary.await(), encryption?.await(), signing?.await())
+            Triple(primary.await(), encryption.await(), signing?.await())
         }
         val primarySubpackets = PGPSignatureSubpacketGenerator()
         primarySubpackets.setKeyFlags(
@@ -584,12 +562,10 @@ object PgpKeys {
             secretKeyEncryptor,
         )
 
-        if (encryptionKey != null) {
-            val encryptionKeySubpackets = PGPSignatureSubpacketGenerator()
-            encryptionKeySubpackets.setKeyFlags(true, KeyFlags.ENCRYPT_COMMS or KeyFlags.ENCRYPT_STORAGE)
-            encryptionKeySubpackets.setIssuerFingerprint(false, primaryKey.publicKey)
-            gen.addSubKey(encryptionKey, encryptionKeySubpackets.generate(), null)
-        }
+        val encryptionKeySubpackets = PGPSignatureSubpacketGenerator()
+        encryptionKeySubpackets.setKeyFlags(true, KeyFlags.ENCRYPT_COMMS or KeyFlags.ENCRYPT_STORAGE)
+        encryptionKeySubpackets.setIssuerFingerprint(false, primaryKey.publicKey)
+        gen.addSubKey(encryptionKey, encryptionKeySubpackets.generate(), null)
 
         if (signingKey != null) {
             val signingKeySubpacket = PGPSignatureSubpacketGenerator()
@@ -667,7 +643,8 @@ object PgpKeys {
         }
     }
 
-    fun createKeyPair(keySize:Int, keyAlgorithm: PGPKeyAlgo, curve: ECCurve? = null): PGPKeyPair {
+    fun createKeyPair(keySize: Int, keyAlgorithm: PGPKeyAlgo, curve: ECCurve? = null): PGPKeyPair {
+        requireGenerationAllowed(keyAlgorithm, keySize)
         require(keyAlgorithm != ECDSA || curve != null) { "ECDSA needs a curve" }
 
         val algorithm: Int
@@ -680,30 +657,7 @@ object PgpKeys {
                 algorithm = PGPPublicKey.RSA_GENERAL
             }
 
-            DSA -> {
-                keyGen = KeyPairGenerator.getInstance(
-                    "DSA",
-                    BouncyCastleRegistry.provider
-                )
-                keyGen.initialize(keySize, SecureRandom())
-                algorithm = PGPPublicKey.DSA
-            }
-
-            ELGAMAL -> {
-                keyGen = KeyPairGenerator.getInstance(
-                    "ElGamal",
-                    BouncyCastleRegistry.provider
-                )
-                val p = Primes.generateSTRandomPrime(
-                    SHA512tDigest(256),
-                    keySize,
-                    SecureRandom().generateSeed(keySize/2)
-                ).prime
-                val g = BigInteger("2")
-                val elParams = ElGamalParameterSpec(p, g)
-                keyGen.initialize(elParams)
-                algorithm = PGPPublicKey.ELGAMAL_ENCRYPT
-            }
+            DSA, ELGAMAL -> error("Already rejected by requireGenerationAllowed")
 
             ECDSA -> {
                 val ecParamSpec = when (curve!!) {

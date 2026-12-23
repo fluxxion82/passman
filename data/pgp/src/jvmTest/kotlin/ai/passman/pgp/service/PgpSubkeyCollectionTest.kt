@@ -58,7 +58,7 @@ class PgpSubkeyCollectionTest {
 
     private fun PgpClient.run(operation: Operation, pair: PgpKeyPair, ring: PgpMessageFixtures.Ring, subkeyId: Long = ring.signingId) {
         when (operation) {
-            Operation.ADD -> addSubKey(pair, ring.password, "RSA", 2048, KeyFlags.ENCRYPT_COMMS, 0)
+            Operation.ADD -> addSubKey(pair, ring.password, "RSA", 3072, KeyFlags.ENCRYPT_COMMS, 0)
             Operation.REVOKE -> revokeSubkey(pair, ring.password, subkeyId.toString())
             Operation.REMOVE -> removeSubkey(pair, ring.password, subkeyId.toString())
         }

@@ -42,7 +42,7 @@ class EncryptionKeyGuardTest {
     fun `a readable ring still yields an encryption key`() {
         val file = File(dir, "good_public_ring.asc").apply {
             FileOutputStream(this).use { out ->
-                ArmoredOutputStream(out).use { it.write(ring().encoded) }
+                ArmoredOutputStream(out).use { it.write(ring.encoded) }
             }
         }
 
@@ -69,18 +69,16 @@ class EncryptionKeyGuardTest {
         )
     }
 
-    private fun ring(): PGPPublicKeyRing =
-        PgpKeys.createPgpKeyRingGenerator(
-            "Test <test@example.com>",
-            RSA,
-            2048,
-            0,
-            "password",
-        ).generatePublicKeyRing()
+    private companion object {
+        val ring by lazy {
+            PgpKeys.createPgpKeyRingGenerator("Test <test@example.com>", RSA, 3072, 0, "password")
+                .generatePublicKeyRing()
+        }
+    }
 
     /** The ring as binary packets, so a crafted packet can be appended where the dearmorer sees it. */
     private fun binaryRing(): ByteArray =
-        PGPUtil.getDecoderStream(ByteArrayInputStream(ring().encoded)).use { it.readBytes() }
+        PGPUtil.getDecoderStream(ByteArrayInputStream(ring.encoded)).use { it.readBytes() }
 }
 
 internal const val UNKNOWN_ALGORITHM_ID = 100

@@ -90,7 +90,7 @@ class PgpSelectedCertificateTest {
     fun `different primary fingerprints sharing a key id remain ambiguous with or without a selection`() {
         // V3 takes the id from the modulus alone. Vary the public exponent to obtain two
         // distinct public packets for lookup without searching for a fingerprint collision.
-        val key = PgpKeys.createKeyPair(2048, RSA).publicKey.publicKeyPacket.key as RSAPublicBCPGKey
+        val key = rsaKey
         val other = RSAPublicBCPGKey(key.modulus, BigInteger.valueOf(17))
         val file = File(dir, "ambiguous.pgp")
         file.writeBytes(v3Packet(key) + v3Packet(other))
@@ -172,7 +172,7 @@ class PgpSelectedCertificateTest {
 
     @Test
     fun `an elapsed v3 packet validity period rules out encryption`() {
-        val key = PgpKeys.createKeyPair(2048, RSA).publicKey.publicKeyPacket.key as RSAPublicBCPGKey
+        val key = rsaKey
         val file = File(dir, "v3.pgp")
         file.writeBytes(v3Packet(key, validDays = 1))
         val primary = PgpKeys.loadPublicKeyRing(file.path).publicKey
@@ -182,6 +182,8 @@ class PgpSelectedCertificateTest {
     }
 
     private companion object {
+        val rsaKey by lazy { PgpKeys.createKeyPair(3072, RSA).publicKey.publicKeyPacket.key as RSAPublicBCPGKey }
+
         // Around Kotlin's 8 KiB copy buffer, so one first block ends exactly at a buffer boundary.
         val BLOCK_SIZES = listOf(0, 8190, 8191, 8192, 8193, 8194)
     }

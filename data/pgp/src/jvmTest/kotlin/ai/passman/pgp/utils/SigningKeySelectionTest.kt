@@ -131,7 +131,7 @@ class SigningKeySelectionTest {
             .generateSecretKeyRing()
         val primary = ring.secretKey.publicKey
         val subkey = ring.secretKeys.asSequence().single { !it.isMasterKey }
-        val other = PgpKeys.createKeyPair(2048, RSA)
+        val other = thirdPartyKey
         val invalidBinding = PGPSignatureGenerator(fixtures.signerBuilder(other.publicKey), other.publicKey).apply {
             init(PGPSignature.SUBKEY_BINDING, other.privateKey)
             setHashedSubpackets(PGPSignatureSubpacketGenerator().apply {
@@ -205,7 +205,7 @@ class SigningKeySelectionTest {
         val ring = PgpKeys.loadSecretKeyRing(fixtures.historicalSigner().secretPath)
         val primary = ring.secretKey.publicKey
         val userId = primary.userIDs.asSequence().single()
-        val other = PgpKeys.createKeyPair(2048, RSA)
+        val other = thirdPartyKey
         val certification = PGPSignatureGenerator(fixtures.signerBuilder(other.publicKey), other.publicKey).apply {
             init(PGPSignature.POSITIVE_CERTIFICATION, other.privateKey)
             setHashedSubpackets(PGPSignatureSubpacketGenerator().apply {
@@ -326,6 +326,7 @@ class SigningKeySelectionTest {
     }
 
     private companion object {
+        val thirdPartyKey by lazy { PgpKeys.createKeyPair(3072, RSA) }
         const val PASSWORD = "sender-password"
         const val CANNOT_SIGN = "This key cannot sign."
         const val ENCRYPTION_FLAGS = KeyFlags.ENCRYPT_COMMS or KeyFlags.ENCRYPT_STORAGE

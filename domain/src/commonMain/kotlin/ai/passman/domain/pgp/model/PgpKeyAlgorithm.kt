@@ -9,9 +9,7 @@ package ai.passman.domain.pgp.model
  * an entry's TOTP seed and custom fields, and it is written down in the README's sync section.
  */
 enum class PgpKeyAlgorithm {
-    DSA_SIGN, // sign only // todo
     RSA_SIGN, // sign only
-    ELGAMAL_ENCRYPT, // encrypt only
     RSA_ENCRYPT, // encrypt only
 
     /** Ed25519 + Curve25519 under the pre-RFC-9580 codepoints. The oldest EC option here, and the most widely readable. */

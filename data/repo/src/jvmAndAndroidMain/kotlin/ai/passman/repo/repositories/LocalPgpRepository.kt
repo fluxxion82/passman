@@ -7,15 +7,14 @@ import ai.passman.crypto.io.ArtifactDirectoryLock
 import ai.passman.crypto.io.DurableFiles
 import ai.passman.crypto.io.DurableWriter
 import ai.passman.domain.connectivity.model.TrustedDevice
-import ai.passman.keys.model.DSA
 import ai.passman.keys.model.ECDSA
 import ai.passman.keys.model.ED25519
 import ai.passman.keys.model.ED448
 import ai.passman.keys.model.EDDSA
-import ai.passman.keys.model.ELGAMAL
 import ai.passman.keys.model.RSA
 import ai.passman.pgp.bundled.BundledDeveloperKey
 import ai.passman.pgp.service.PgpClient
+import ai.passman.pgp.utils.PgpGenerationException
 import ai.passman.pgp.utils.PgpKeyRingSupport
 import ai.passman.pgp.utils.PgpKeys
 import ai.passman.pgp.utils.inspectKeyRingSupport
@@ -26,7 +25,6 @@ import ai.passman.repo.withStagedOutputFile
 import ai.passman.repo.datamapper.toPgpKey
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY_HANDLE
-import ai.passman.repo.model.AlgorithmDetails
 import ai.passman.logging.KLogger
 import ai.passman.domain.base.CoroutinesContextFacade
 import ai.passman.domain.base.catchingCancellable
@@ -475,9 +473,7 @@ internal class LocalPgpRepository(
                 val directory = File("$pgpDir${user.userName}")
                 val base = allocateKeyBase(directory, name)
                 val algo = when (algorithm) {
-                    PgpKeyAlgorithm.DSA_SIGN -> DSA
                     PgpKeyAlgorithm.RSA_SIGN, PgpKeyAlgorithm.RSA_ENCRYPT -> RSA
-                    PgpKeyAlgorithm.ELGAMAL_ENCRYPT -> ELGAMAL
                     PgpKeyAlgorithm.ED25519 -> EDDSA
                     PgpKeyAlgorithm.ECDSA_ECDH -> ECDSA
                     PgpKeyAlgorithm.ED25519_X25519 -> ED25519
@@ -508,7 +504,8 @@ internal class LocalPgpRepository(
             }
         }.getOrElse {
             KLogger.e(it) { "failed to create new key" }
-            Outcome.Error("failed to create new key", PgpFailure.GeneralPgpError("failed to create new key"))
+            val message = (it as? PgpGenerationException)?.message ?: "failed to create new key"
+            Outcome.Error(message, PgpFailure.GeneralPgpError(message))
         }
     }
 
@@ -796,39 +793,9 @@ internal class LocalPgpRepository(
         expiration: Long
     ): Outcome<Unit> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
-            val algorithmDetails = when (algorithm) {
-                PgpKeyAlgorithm.DSA_SIGN -> {
-                    AlgorithmDetails(
-                        algorithm = "DSA",
-                        type = PGPPublicKey.DSA,
-                        flags = KeyFlags.SIGN_DATA
-                    )
-                }
-                PgpKeyAlgorithm.RSA_SIGN -> {
-                    AlgorithmDetails(
-                        algorithm = "RSA",
-                        type = PGPPublicKey.RSA_GENERAL,
-                        flags = KeyFlags.SIGN_DATA
-                    )
-                }
-                PgpKeyAlgorithm.ELGAMAL_ENCRYPT -> {
-                    AlgorithmDetails(
-                        algorithm = "ElGamal",
-                        type = PGPPublicKey.ELGAMAL_ENCRYPT,
-                        flags = KeyFlags.ENCRYPT_COMMS or KeyFlags.ENCRYPT_STORAGE
-                    )
-                }
-                PgpKeyAlgorithm.RSA_ENCRYPT -> {
-                    AlgorithmDetails(
-                        algorithm = "RSA",
-                        type = PGPPublicKey.RSA_GENERAL,
-                        flags = KeyFlags.ENCRYPT_COMMS or KeyFlags.ENCRYPT_STORAGE
-                    )
-                }
-                // Adding a subkey to an existing ring goes through PgpClient.addSubKey, which
-                // dispatches on an algorithm *string* and only knows RSA, DSA and ElGamal. Every
-                // curve option is refused here rather than silently falling back to RSA, which is
-                // what that method's own `else` branch would do.
+            val flags = when (algorithm) {
+                PgpKeyAlgorithm.RSA_SIGN -> KeyFlags.SIGN_DATA
+                PgpKeyAlgorithm.RSA_ENCRYPT -> KeyFlags.ENCRYPT_COMMS or KeyFlags.ENCRYPT_STORAGE
                 PgpKeyAlgorithm.ED25519 -> error("Ed25519 subkeys are not supported")
                 PgpKeyAlgorithm.ECDSA_ECDH -> error("ECDSA subkeys are not supported")
                 PgpKeyAlgorithm.ED25519_X25519 -> error("Ed25519/X25519 subkeys are not supported")
@@ -841,9 +808,9 @@ internal class LocalPgpRepository(
                 pgpClient.addSubKey(
                     keyPair = keyPair,
                     passphrase = password,
-                    algorithm = algorithmDetails.algorithm,
+                    algorithm = "RSA",
                     length = length,
-                    keyFlags = algorithmDetails.flags,
+                    keyFlags = flags,
                     expirationTimeInSeconds = expiration,
                 )
             }
@@ -851,7 +818,8 @@ internal class LocalPgpRepository(
             Outcome.Success(Unit)
         }.getOrElse {
             KLogger.e(it) { "failed to add sub key" }
-            it.toPgpOutcome("failed to add sub key", PgpFailure.AddSubKeyFailure)
+            val message = (it as? PgpGenerationException)?.message ?: "failed to add sub key"
+            it.toPgpOutcome(message, PgpFailure.AddSubKeyFailure)
         }
     }
 

@@ -14,6 +14,7 @@ import java.io.OutputStream
 import java.security.KeyPairGenerator
 import java.security.SecureRandom
 import java.util.Date
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.test.assertIs
 import org.bouncycastle.bcpg.AEADAlgorithmTags
 import org.bouncycastle.bcpg.AEADEncDataPacket
@@ -111,22 +112,27 @@ internal class PgpMessageFixtures(private val directory: File) {
 
     fun rsaRing(name: String): Ring {
         val password = "$name-password"
-        val generator = PgpKeys.createPgpKeyRingGenerator(
-            userId = "$name <${name.lowercase()}@example.com>",
-            algorithm = RSA,
-            length = 2048,
-            expirationInSeconds = 0,
-            password = password,
-            s2kCount = 0x60,
-        )
-        val certificate = generator.generatePublicKeyRing()
+        // Keep distinct identities for sender and recipient, and parse fresh copies for each test.
+        val (publicBytes, secretBytes) = rsaRings.computeIfAbsent(name) {
+            val generator = PgpKeys.createPgpKeyRingGenerator(
+                userId = "$name <${name.lowercase()}@example.com>",
+                algorithm = RSA,
+                length = 3072,
+                expirationInSeconds = 0,
+                password = password,
+                s2kCount = 0x60,
+            )
+            generator.generatePublicKeyRing().encoded to generator.generateSecretKeyRing().encoded
+        }
+        val certificate = PGPPublicKeyRing(publicBytes, BcKeyFingerprintCalculator())
+        val secret = PGPSecretKeyRing(secretBytes, BcKeyFingerprintCalculator())
         val signingSubkey = certificate.publicKeys.asSequence().single { key ->
             !key.isMasterKey && key.getSignaturesOfType(PGPSignature.SUBKEY_BINDING).asSequence().any { binding ->
                 val flags = binding.hashedSubPackets?.keyFlags ?: 0
                 flags and KeyFlags.SIGN_DATA != 0 && verifiesBinding(binding, certificate.publicKey, key)
             }
         }
-        return saveRing(name, password, generator, signingSubkey.keyID)
+        return saveRing(name, password, certificate, secret, signingSubkey.keyID)
     }
 
     fun rsaRingWithUsage(
@@ -136,8 +142,8 @@ internal class PgpMessageFixtures(private val directory: File) {
         unhashedPrimaryFlags: Int? = null,
         backSignature: Boolean = true,
     ): PGPKeyRingGenerator {
-        val primary = PgpKeys.createKeyPair(2048, RSA)
-        val subkey = PgpKeys.createKeyPair(2048, RSA)
+        val primary = rsaPrimary
+        val subkey = rsaSubkey
         val generator = PGPKeyRingGenerator(
             PGPSignature.POSITIVE_CERTIFICATION, primary, "Sender <sender@example.com>",
             BcPGPDigestCalculatorProvider()[HashAlgorithmTags.SHA1],
@@ -228,9 +234,16 @@ internal class PgpMessageFixtures(private val directory: File) {
         return saveRing("historical", password, generator, signingSubkey?.keyID)
     }
 
-    private fun saveRing(name: String, password: String, generator: PGPKeyRingGenerator, subkeyId: Long?): Ring {
-        val certificate = generator.generatePublicKeyRing()
-        val secret = generator.generateSecretKeyRing()
+    private fun saveRing(name: String, password: String, generator: PGPKeyRingGenerator, subkeyId: Long?): Ring =
+        saveRing(name, password, generator.generatePublicKeyRing(), generator.generateSecretKeyRing(), subkeyId)
+
+    private fun saveRing(
+        name: String,
+        password: String,
+        certificate: PGPPublicKeyRing,
+        secret: PGPSecretKeyRing,
+        subkeyId: Long?,
+    ): Ring {
         val publicPath = File(directory, "$name-public.asc").absolutePath
         val secretPath = File(directory, "$name-secret.asc").absolutePath
         PgpKeys.savePublicKeyRingToFile(certificate, publicPath)
@@ -543,5 +556,8 @@ internal class PgpMessageFixtures(private val directory: File) {
 
     companion object {
         const val DAY = 86_400L
+        private val rsaRings = ConcurrentHashMap<String, Pair<ByteArray, ByteArray>>()
+        private val rsaPrimary by lazy { PgpKeys.createKeyPair(3072, RSA) }
+        private val rsaSubkey by lazy { PgpKeys.createKeyPair(3072, RSA) }
     }
 }

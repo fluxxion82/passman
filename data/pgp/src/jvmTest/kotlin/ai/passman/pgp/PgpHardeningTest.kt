@@ -83,7 +83,7 @@ class PgpHardeningTest {
 
     @Test
     fun `plain encryption writes AES-256 integrity-protected packet and roundtrips`() {
-        val (secretRing, _) = generateKeyRings()
+        val (secretRing, _) = rsaRings
         val encryptionKey = requireNotNull(PgpKeys.getPublicEncryptKeyFromRing(secretRing))
         val plaintext = "plain encryption hardening".encodeToByteArray()
         val plainFile = Files.createTempFile("pgp-hardening", ".txt").toFile().apply { writeBytes(plaintext) }
@@ -111,7 +111,7 @@ class PgpHardeningTest {
 
     @Test
     fun `adding a subkey encrypts its secret packet with AES-256`() {
-        val (secretRing, publicRing) = generateKeyRings()
+        val (secretRing, publicRing) = rsaRings
         val keyFiles = writeKeyFiles(secretRing, publicRing)
 
         try {
@@ -119,7 +119,7 @@ class PgpHardeningTest {
                 keyPair = keyFiles.keyPair,
                 passphrase = "password",
                 algorithm = "RSA",
-                length = 2048,
+                length = 3072,
                 keyFlags = KeyFlags.ENCRYPT_COMMS,
                 expirationTimeInSeconds = 0,
             )
@@ -133,7 +133,7 @@ class PgpHardeningTest {
 
     @Test
     fun `changing a password re-encrypts secret packets with AES-256`() {
-        val (secretRing, publicRing) = generateKeyRings()
+        val (secretRing, publicRing) = rsaRings
         val keyFiles = writeKeyFiles(secretRing, publicRing)
 
         try {
@@ -185,7 +185,7 @@ class PgpHardeningTest {
 
     @Test
     fun `a failed addSubKey leaves the previous secret ring loadable and unchanged`() {
-        val (secretRing, publicRing) = generateKeyRings()
+        val (secretRing, publicRing) = rsaRings
         val keyFiles = writeKeyFiles(secretRing, publicRing)
         val before = PgpKeys.loadSecretKeyRing(keyFiles.secretFile.absolutePath).secretKeys.asSequence().count()
 
@@ -195,7 +195,7 @@ class PgpHardeningTest {
                     keyPair = keyFiles.keyPair,
                     passphrase = "password",
                     algorithm = "RSA",
-                    length = 2048,
+                    length = 3072,
                     keyFlags = KeyFlags.ENCRYPT_COMMS,
                     expirationTimeInSeconds = 0,
                 )
@@ -214,7 +214,7 @@ class PgpHardeningTest {
      */
     @Test
     fun `a failed changePassword leaves the old passphrase working`() {
-        val (secretRing, publicRing) = generateKeyRings()
+        val (secretRing, publicRing) = rsaRings
         val keyFiles = writeKeyFiles(secretRing, publicRing)
 
         try {
@@ -239,7 +239,7 @@ class PgpHardeningTest {
      */
     @Test
     fun `the secret ring is written before the public one`() {
-        val (secretRing, publicRing) = generateKeyRings()
+        val (secretRing, publicRing) = rsaRings
         val keyFiles = writeKeyFiles(secretRing, publicRing)
         // This relies on the writer failing every write from the second onward, including the secret restore.
         val writer = ThrowsAfterWriting(failOnCall = 2)
@@ -250,7 +250,7 @@ class PgpHardeningTest {
                     keyPair = keyFiles.keyPair,
                     passphrase = "password",
                     algorithm = "RSA",
-                    length = 2048,
+                    length = 3072,
                     keyFlags = KeyFlags.ENCRYPT_COMMS,
                     expirationTimeInSeconds = 0,
                 )
@@ -275,7 +275,7 @@ class PgpHardeningTest {
     /** The footer only appears on the armored stream's close; without it the ring will not parse. */
     @Test
     fun `a written ring keeps its armor footer and still parses`() {
-        val (secretRing, publicRing) = generateKeyRings()
+        val (secretRing, publicRing) = rsaRings
         val keyFiles = writeKeyFiles(secretRing, publicRing)
 
         try {
@@ -283,7 +283,7 @@ class PgpHardeningTest {
                 keyPair = keyFiles.keyPair,
                 passphrase = "password",
                 algorithm = "RSA",
-                length = 2048,
+                length = 3072,
                 keyFlags = KeyFlags.ENCRYPT_COMMS,
                 expirationTimeInSeconds = 0,
             )
@@ -307,9 +307,11 @@ class PgpHardeningTest {
         return (factory.nextObject() as PGPEncryptedDataList).encryptedDataObjects.next() as PGPPublicKeyEncryptedData
     }
 
-    private fun generateKeyRings(): Pair<PGPSecretKeyRing, org.bouncycastle.openpgp.PGPPublicKeyRing> {
-        val generator = PgpKeys.createPgpKeyRingGenerator("Test <test@example.com>", RSA, 2048, 0, "password")
-        return generator.generateSecretKeyRing() to generator.generatePublicKeyRing()
+    private companion object {
+        val rsaRings by lazy {
+            val generator = PgpKeys.createPgpKeyRingGenerator("Test <test@example.com>", RSA, 3072, 0, "password")
+            generator.generateSecretKeyRing() to generator.generatePublicKeyRing()
+        }
     }
 
     private fun writeKeyFiles(
@@ -330,7 +332,7 @@ class PgpHardeningTest {
             expirationTime = null,
             isRevoked = false,
             algorithm = "RSA",
-            bitStrength = 2048,
+            bitStrength = publicRing.publicKey.bitStrength,
             userIds = emptyList(),
             fingerprint = "",
             isMaster = true,

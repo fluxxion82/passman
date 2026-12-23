@@ -1,14 +1,13 @@
 package ai.passman.pgp.service
 
 import ai.passman.crypto.jca.BouncyCastleRegistry
-import ai.passman.keys.model.DSA
-import ai.passman.keys.model.ELGAMAL
 import ai.passman.keys.model.RSA
 import ai.passman.pgp.SelectedKeyUnavailableException
 import ai.passman.pgp.toPgpOutcome
 import ai.passman.pgp.unlocking
 import ai.passman.domain.base.catchingCancellable
 import ai.passman.pgp.utils.KeyRingSlot
+import ai.passman.pgp.utils.PgpGenerationException
 import ai.passman.pgp.utils.PgpHelper
 import ai.passman.pgp.utils.UNSAFE_KEY_EDIT
 import ai.passman.pgp.utils.changeSecretKeyPassword
@@ -34,7 +33,6 @@ import org.bouncycastle.bcpg.HashAlgorithmTags
 import org.bouncycastle.bcpg.sig.KeyFlags
 import org.bouncycastle.bcpg.sig.RevocationReasonTags
 import org.bouncycastle.openpgp.*
-import org.bouncycastle.openpgp.operator.PGPContentSignerBuilder
 import org.bouncycastle.openpgp.operator.bc.BcPBESecretKeyDecryptorBuilder
 import org.bouncycastle.openpgp.operator.bc.BcPGPContentSignerBuilder
 import org.bouncycastle.openpgp.operator.bc.BcPGPDigestCalculatorProvider
@@ -552,16 +550,12 @@ class PgpClient(
         keyFlags: Int,
         expirationTimeInSeconds: Long,
     ) {
+        if (algorithm != "RSA") throw PgpGenerationException("New $algorithm subkeys are not supported")
+        PgpKeys.requireGenerationAllowed(RSA, length)
+
         val files = KeyFiles(keyPair)
         val secretKey = files.secret.secretKey
         val publicKey = files.public.publicKey
-
-        val algo = when (algorithm) {
-            "RSA" -> RSA
-            "DSA" -> DSA
-            "ElGamal" -> ELGAMAL
-            else -> RSA
-        }
         val provider = BcPGPDigestCalculatorProvider()
 
         // Checked before a key is generated, as loading the ring used to check it.
@@ -571,18 +565,8 @@ class PgpClient(
             )
         }
 
-        val newKeyPair = PgpKeys.createKeyPair(length, algo)
-        val contentSignerBuilder: PGPContentSignerBuilder =
-            BcPGPContentSignerBuilder(
-                publicKey.algorithm,
-                HashAlgorithmTags.SHA512,
-//                when (algorithm) {
-//                    "RSA" -> PublicKeyAlgorithmTags.RSA_GENERAL
-//                    // "DSA" -> PublicKeyAlgorithmTags.DSA
-//                    else -> PublicKeyAlgorithmTags.RSA_GENERAL
-//                },
-//                HashAlgorithmTags.SHA512,
-            )
+        val newKeyPair = PgpKeys.createKeyPair(length, RSA)
+        val contentSignerBuilder = BcPGPContentSignerBuilder(publicKey.algorithm, HashAlgorithmTags.SHA512)
 
         val subPacketGenerator = PGPSignatureSubpacketGenerator()
         subPacketGenerator.setKeyFlags(false, keyFlags)

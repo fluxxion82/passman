@@ -20,9 +20,7 @@ import kotlinx.datetime.TimeZone
 import kotlinx.datetime.number
 import kotlinx.datetime.toLocalDateTime
 
-val rsaLengths = listOf("4096", "3072", "2048")
-val dsaLengths = listOf("3072", "2048", "1024")
-val elgamalLengths = listOf("256", "3072",)
+val rsaLengths = listOf("4096", "3072")
 
 class PgpAddSubKeyViewModel(
     private val keyId: Long,
@@ -32,8 +30,8 @@ class PgpAddSubKeyViewModel(
     val navigation = Channel<PgpAddSubkeyNavigation>()
     val currentAlgorithm = MutableStateFlow(PgpKeyAlgorithm.RSA_ENCRYPT)
     val dateState = MutableStateFlow("")
-    val lengthOptions = MutableStateFlow(listOf("4096", "3072", "2048"))
-    val lengthState = MutableStateFlow("4096")
+    val lengthOptions = MutableStateFlow(rsaLengths)
+    val lengthState = MutableStateFlow(rsaLengths.first())
     val passwordState = MutableStateFlow("")
     val isLoading = MutableStateFlow(false)
     val pgpKey = MutableStateFlow<PgpKeyPair?>(null)
@@ -81,8 +79,6 @@ class PgpAddSubKeyViewModel(
         viewModelScope.launch {
             currentAlgorithm.emit(algorithm)
             when(algorithm) {
-                PgpKeyAlgorithm.DSA_SIGN -> lengthOptions.emit(dsaLengths)
-                PgpKeyAlgorithm.ELGAMAL_ENCRYPT -> lengthOptions.emit(rsaLengths)
                 PgpKeyAlgorithm.RSA_SIGN,
                 PgpKeyAlgorithm.RSA_ENCRYPT -> lengthOptions.emit(rsaLengths)
                 // The curve families are not offered on this screen at all — addSubKey cannot

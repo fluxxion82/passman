@@ -38,7 +38,13 @@ fun AddPgpKeyScreen(navController: NavController, snackbarHostState: SnackbarHos
     val isLoading by presenter.isLoading.collectAsState()
 
     AddPgpKeyContent(
-        algorithmItems = PgpKeyAlgorithm.entries.minus(PgpKeyAlgorithm.RSA_SIGN),
+        algorithmItems = listOf(
+            PgpKeyAlgorithm.RSA_ENCRYPT,
+            PgpKeyAlgorithm.ED25519,
+            PgpKeyAlgorithm.ECDSA_ECDH,
+            PgpKeyAlgorithm.ED25519_X25519,
+            PgpKeyAlgorithm.ED448_X448,
+        ),
         currentAlgorithm = currentAlgorithm,
         lengthItems = lengthOptions,
         currentLength = currentLength,

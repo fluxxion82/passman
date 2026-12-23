@@ -319,7 +319,7 @@ class PgpUserIdCollectionTest {
 
                 val userId = assertRefused { client.modifyUserId(pair, added, ring.password, UserIdAction.ADD) }
                 assertEquals(UNSAFE_KEY_EDIT, userId.message)
-                val subkey = assertRefused { client.addSubKey(pair, ring.password, "RSA", 2048, KeyFlags.ENCRYPT_COMMS, 0) }
+                val subkey = assertRefused { client.addSubKey(pair, ring.password, "RSA", 3072, KeyFlags.ENCRYPT_COMMS, 0) }
                 assertEquals(UNSAFE_KEY_EDIT, subkey.message)
                 if (file == files.secretFile) {
                     assertRefused { client.changePassword(pair, ring.password, "new-password") }

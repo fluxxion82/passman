@@ -330,6 +330,24 @@ class LocalPgpRepositoryTest {
         }
     }
 
+    @Test
+    fun createPgpKey_refusesRsa2048WithoutCreatingFiles() = runBlocking<Unit> {
+        val before = pgpUserDir.list()!!.toSet()
+
+        val outcome = repository.createPgpKey(
+            name = "fresh",
+            email = "someone@example.com",
+            password = "test-password",
+            algorithm = PgpKeyAlgorithm.RSA_ENCRYPT,
+            length = 2048,
+            expiration = 0,
+        )
+
+        val error = assertIs<Outcome.Error>(outcome, "Creating an RSA-2048 key must fail")
+        assertEquals("RSA keys must have at least 3072 bits", error.message, "Creation must explain the RSA minimum")
+        assertEquals(before, pgpUserDir.list()!!.toSet(), "Refusing RSA-2048 must leave the key directory unchanged")
+    }
+
     /**
      * Creation writes through PgpKeys directly. A failure outcome alone would also pass if a
      * truncating secret write succeeded and only the subsequent public write used the writer.
@@ -353,7 +371,7 @@ class LocalPgpRepositoryTest {
             email = "someone@example.com",
             password = "test-password",
             algorithm = PgpKeyAlgorithm.RSA_SIGN,
-            length = 2048,
+            length = 3072,
             expiration = 0,
         )
 
@@ -1407,6 +1425,20 @@ class LocalPgpRepositoryTest {
         assertEquals(listOf(COMMENTED_USER_ID), ringUserIds())
     }
 
+    @Test
+    fun addSubKey_refusesRsa2048WithoutChangingEitherFile() = runBlocking<Unit> {
+        val pair = repository.getKeys().single()
+        val publicBefore = publicRingFile.readBytes()
+        val secretBefore = secretRingFile.readBytes()
+
+        val outcome = repository.addSubKey(pair, "test-password", PgpKeyAlgorithm.RSA_SIGN, 2048, 0)
+
+        val error = assertIs<Outcome.Error>(outcome, "Adding an RSA-2048 signing subkey must fail")
+        assertEquals("RSA keys must have at least 3072 bits", error.message, "Adding a subkey must explain the RSA minimum")
+        assertContentEquals(publicBefore, publicRingFile.readBytes(), "Refusal must preserve the public ring")
+        assertContentEquals(secretBefore, secretRingFile.readBytes(), "Refusal must preserve the secret ring")
+    }
+
     // The four mutating paths test the passphrase at PgpKeys.getSecretKeyRing, before any write.
     @Test
     fun changeKeyPassword_refusesAWrongOldPassphrase() = runBlocking<Unit> {
@@ -1421,7 +1453,7 @@ class LocalPgpRepositoryTest {
     fun addSubKey_refusesAWrongPassphrase() = runBlocking<Unit> {
         val pair = repository.getKeys().single()
 
-        val outcome = repository.addSubKey(pair, "not-the-password", PgpKeyAlgorithm.RSA_SIGN, 2048, 0)
+        val outcome = repository.addSubKey(pair, "not-the-password", PgpKeyAlgorithm.RSA_SIGN, 3072, 0)
 
         assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(outcome).cause)
     }
@@ -1712,7 +1744,7 @@ class LocalPgpRepositoryTest {
                 pair,
                 "test-password",
                 ai.passman.domain.pgp.model.PgpKeyAlgorithm.RSA_SIGN,
-                2048,
+                3072,
                 0,
             )
         }
