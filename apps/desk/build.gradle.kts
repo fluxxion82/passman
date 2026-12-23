@@ -191,6 +191,8 @@ dependencies {
     testImplementation(libs.bundles.test.jvm)
     // View models reach this module on the runtime classpath only; a test that holds one needs this to compile.
     testImplementation(libs.androidx.lifecycle.viewmodel)
+    // Tests that unlock a keystore must bind a vault session first.
+    testImplementation(project(":data:crypto"))
 }
 
 tasks.test {

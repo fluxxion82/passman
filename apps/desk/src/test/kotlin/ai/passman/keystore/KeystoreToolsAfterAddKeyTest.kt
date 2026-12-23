@@ -1,5 +1,7 @@
 package ai.passman.keystore
 
+import ai.passman.crypto.vault.VaultCipher
+import ai.passman.crypto.vault.VaultSession
 import ai.passman.domain.base.CoroutinesContextFacade
 import ai.passman.domain.base.DefaultContextFacade
 import ai.passman.domain.base.model.Outcome
@@ -106,15 +108,9 @@ abstract class KeystoreDetailsTestFixture {
         store = assertIs<Outcome.Success<KeyStoreInfo>>(repository.createKeyStore(request)).value
     }
 
-    // The desktop app only sees the vault classes at runtime, so resolve the toolsModule bindings by class.
     private fun bindVaultSession() {
-        val cipherType = Class.forName("ai.passman.crypto.vault.VaultCipher")
-        val cipher = sessionScope.get<Any>(cipherType.kotlin)
-        val created = cipherType.getMethod("createSession", String::class.java).invoke(cipher, "desktop-test")
-        val key = created.javaClass.getMethod("getSessionKey").invoke(created)
-        val sessionType = Class.forName("ai.passman.crypto.vault.VaultSession")
-        val session = sessionScope.get<Any>(sessionType.kotlin, named(VAULT_SESSION_HANDLE))
-        sessionType.getMethod("bind", key.javaClass).invoke(session, key)
+        val created = sessionScope.get<VaultCipher>().createSession("desktop-test")
+        sessionScope.get<VaultSession>(named(VAULT_SESSION_HANDLE)).bind(created.sessionKey)
     }
 
     @AfterTest
