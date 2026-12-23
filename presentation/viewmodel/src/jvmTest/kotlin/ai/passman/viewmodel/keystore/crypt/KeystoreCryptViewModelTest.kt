@@ -253,6 +253,8 @@ class KeystoreCryptViewModelTest {
         testEdit("salt checkbox") { onSaltIvChecked(true) }
         testEdit("salt text") { onSaltIvChanged("replacement salt") }
         testEdit("salt regeneration") { regenSalt() }
+        testEdit("recovery salt checkbox") { onRecoverySaltChecked(true) }
+        testEdit("recovery salt text") { onRecoverySaltChanged("earlier salt") }
     }
 
     private fun KeystoreCryptViewModel.assertNoResult(reason: String) {
@@ -602,10 +604,232 @@ class KeystoreCryptViewModelTest {
         assertFalse(vm.isError.value)
     }
 
+    private val originalSalt = "  café 雪  "
+    private val earlierSalt = "  cafe\u0301 雪  "
+    private val expectedSalts = listOf(originalSalt, "", originalSalt)
+    private val expectedRecoverySalts = listOf(originalSalt, earlierSalt, originalSalt)
+
+    private fun submitWithSaltToggled(
+        action: CryptAction,
+        fileTarget: Boolean = false,
+        recovery: Boolean = false,
+    ) {
+        val entry = if (action == CryptAction.ENCRYPT || action == CryptAction.DECRYPT) {
+            key(KeystoreKeyAlgorithm.AES, setOf(CryptAction.ENCRYPT, CryptAction.DECRYPT))
+        } else {
+            key(KeystoreKeyAlgorithm.RSA, CryptAction.entries.toSet())
+        }
+        coEvery { getKeystoreKey.invoke(any()) } returns entry
+        val vm = newVm(action)
+        if (fileTarget) {
+            vm.onTargetToggle(true)
+            vm.onFileSelectedChanged("/input.bin")
+        } else {
+            vm.onInputTextChanged("input")
+        }
+        vm.onPasswordChanged("password")
+        if (action == CryptAction.DECRYPT_AND_VERIFY) vm.onInputSignatureChanged("signature")
+        assertFalse(vm.useRecoverySalt.value)
+        assertEquals("", vm.recoverySalt.value)
+
+        vm.onSaltIvChecked(true)
+        vm.onSaltIvChanged(originalSalt)
+        vm.onActionClick()
+        vm.onSaltIvChecked(false)
+        if (recovery) {
+            vm.onRecoverySaltChecked(true)
+            vm.onRecoverySaltChanged(earlierSalt)
+        }
+        vm.onActionClick()
+        vm.onSaltIvChecked(true)
+        assertEquals(originalSalt, vm.saltIv.value)
+        vm.onActionClick()
+    }
+
+    @Test
+    fun `text encryption sends the exact salt only while checked`() = runTest {
+        val requests = mutableListOf<Encrypt.EncryptKeystoreData.EncryptText>()
+        coEvery { encrypt.invoke(capture(requests)) } returns Outcome.Success(EncryptedData("ciphertext"))
+
+        submitWithSaltToggled(CryptAction.ENCRYPT)
+
+        assertEquals(expectedSalts, requests.map { it.salt })
+    }
+
+    @Test
+    fun `text decryption sends the exact salt only while checked`() = runTest {
+        val requests = mutableListOf<Decrypt.DecryptKeystoreData.DecryptText>()
+        coEvery { decrypt.invoke(capture(requests)) } returns Outcome.Success("plaintext")
+
+        submitWithSaltToggled(CryptAction.DECRYPT)
+
+        assertEquals(expectedSalts, requests.map { it.cipherSalt })
+    }
+
+    @Test
+    fun `file encryption sends the exact salt only while checked`() = runTest {
+        val requests = mutableListOf<Encrypt.EncryptKeystoreData.EncryptFile>()
+        coEvery { encrypt.invoke(capture(requests)) } returns Outcome.Success(EncryptedData("/encrypted"))
+
+        submitWithSaltToggled(CryptAction.ENCRYPT, fileTarget = true)
+
+        assertEquals(expectedSalts, requests.map { it.salt })
+    }
+
+    @Test
+    fun `file decryption sends the exact salt only while checked`() = runTest {
+        val requests = mutableListOf<Decrypt.DecryptKeystoreData.DecryptFile>()
+        coEvery { decrypt.invoke(capture(requests)) } returns Outcome.Success("/decrypted")
+
+        submitWithSaltToggled(CryptAction.DECRYPT, fileTarget = true)
+
+        assertEquals(expectedSalts, requests.map { it.cipherSalt })
+    }
+
+    @Test
+    fun `text encrypt and sign sends the exact salt only while checked`() = runTest {
+        val requests = mutableListOf<Encrypt.EncryptKeystoreData.EncryptText>()
+        coEvery { encrypt.invoke(capture(requests)) } returns Outcome.Success(EncryptedData("ciphertext"))
+        coEvery { sign.invoke(any()) } returns Outcome.Success("signature")
+
+        submitWithSaltToggled(CryptAction.ENCRYPT_AND_SIGN)
+
+        assertEquals(expectedSalts, requests.map { it.salt })
+    }
+
+    @Test
+    fun `text decrypt and verify sends the exact salt only while checked`() = runTest {
+        val requests = mutableListOf<Decrypt.DecryptKeystoreData.DecryptText>()
+        coEvery { decrypt.invoke(capture(requests)) } returns Outcome.Success("plaintext")
+        coEvery { verifySignatureKeystore.invoke(any()) } returns Outcome.Success(true)
+
+        submitWithSaltToggled(CryptAction.DECRYPT_AND_VERIFY)
+
+        assertEquals(expectedSalts, requests.map { it.cipherSalt })
+    }
+
+    @Test
+    fun `text decryption uses the exact recovery salt only when cipher salt is off`() = runTest {
+        val requests = mutableListOf<Decrypt.DecryptKeystoreData.DecryptText>()
+        coEvery { decrypt.invoke(capture(requests)) } returns Outcome.Success("plaintext")
+
+        submitWithSaltToggled(CryptAction.DECRYPT, recovery = true)
+
+        assertEquals(expectedRecoverySalts, requests.map { it.cipherSalt })
+    }
+
+    @Test
+    fun `file decryption uses the exact recovery salt only when cipher salt is off`() = runTest {
+        val requests = mutableListOf<Decrypt.DecryptKeystoreData.DecryptFile>()
+        coEvery { decrypt.invoke(capture(requests)) } returns Outcome.Success("/decrypted")
+
+        submitWithSaltToggled(CryptAction.DECRYPT, fileTarget = true, recovery = true)
+
+        assertEquals(expectedRecoverySalts, requests.map { it.cipherSalt })
+    }
+
+    @Test
+    fun `text decrypt and verify uses the exact recovery salt only when cipher salt is off`() = runTest {
+        val requests = mutableListOf<Decrypt.DecryptKeystoreData.DecryptText>()
+        coEvery { decrypt.invoke(capture(requests)) } returns Outcome.Success("plaintext")
+        coEvery { verifySignatureKeystore.invoke(any()) } returns Outcome.Success(true)
+
+        submitWithSaltToggled(CryptAction.DECRYPT_AND_VERIFY, recovery = true)
+
+        assertEquals(expectedRecoverySalts, requests.map { it.cipherSalt })
+    }
+
+    @Test
+    fun `file decrypt and verify uses the exact recovery salt only when cipher salt is off`() = runTest {
+        val requests = mutableListOf<DecryptAndVerifyFile.Request>()
+        coEvery { decryptAndVerifyFile.invoke(capture(requests)) } returns Outcome.Success("/decrypted")
+
+        submitWithSaltToggled(CryptAction.DECRYPT_AND_VERIFY, fileTarget = true, recovery = true)
+
+        assertEquals(expectedRecoverySalts, requests.map { it.cipherSalt })
+    }
+
+    @Test
+    fun `encryption never sends the recovery salt`() = runTest {
+        val requests = mutableListOf<Encrypt.EncryptKeystoreData>()
+        val combinedFiles = mutableListOf<EncryptAndSignFile.Request>()
+        coEvery { encrypt.invoke(capture(requests)) } returns Outcome.Success(EncryptedData("encrypted"))
+        coEvery { sign.invoke(any()) } returns Outcome.Success("signature")
+        val signed = SignedEncryptedFile(EncryptedData("/encrypted", "nonce"), "signature")
+        coEvery { encryptAndSignFile.invoke(capture(combinedFiles)) } returns Outcome.Success(signed)
+
+        for ((action, file) in listOf(
+            CryptAction.ENCRYPT to false,
+            CryptAction.ENCRYPT to true,
+            CryptAction.ENCRYPT_AND_SIGN to false,
+        )) {
+            requests.clear()
+            submitWithSaltToggled(action, fileTarget = file, recovery = true)
+            val salts = requests.map {
+                when (it) {
+                    is Encrypt.EncryptKeystoreData.EncryptText -> it.salt
+                    is Encrypt.EncryptKeystoreData.EncryptFile -> it.salt
+                }
+            }
+            assertEquals(expectedSalts, salts, "$action with fileTarget=$file")
+        }
+
+        submitWithSaltToggled(CryptAction.ENCRYPT_AND_SIGN, fileTarget = true, recovery = true)
+        assertEquals(expectedSalts, combinedFiles.map { it.cipherSalt })
+    }
+
+    @Test
+    fun `editing or disabling recovery clears the previous result immediately`() = runTest {
+        val requests = mutableListOf<Decrypt.DecryptKeystoreData.DecryptText>()
+        coEvery { decrypt.invoke(capture(requests)) } returns Outcome.Success("plaintext")
+        coEvery { getKeystoreKey.invoke(any()) } returns
+            key(KeystoreKeyAlgorithm.AES, setOf(CryptAction.ENCRYPT, CryptAction.DECRYPT))
+        val vm = newVm(CryptAction.DECRYPT)
+        vm.onInputTextChanged("ciphertext")
+        vm.onRecoverySaltChecked(true)
+        vm.onRecoverySaltChanged(earlierSalt)
+        vm.onActionClick()
+        assertEquals("plaintext", vm.outputData.value)
+
+        vm.onRecoverySaltChanged("replacement")
+        vm.assertNoResult("after editing the original salt")
+        vm.onActionClick()
+        assertEquals("plaintext", vm.outputData.value)
+
+        vm.onRecoverySaltChecked(false)
+        vm.assertNoResult("after disabling recovery")
+        vm.onActionClick()
+        assertEquals(listOf(earlierSalt, "replacement", ""), requests.map { it.cipherSalt })
+    }
+
+    @Test
+    fun `failed recovery reports the error without retrying another salt`() = runTest {
+        val requests = mutableListOf<Decrypt.DecryptKeystoreData.DecryptText>()
+        val error = Outcome.Error("Could not decrypt this message.", KeystoreFailure.DecryptFailure)
+        coEvery { decrypt.invoke(capture(requests)) } returns error
+        coEvery { getKeystoreKey.invoke(any()) } returns
+            key(KeystoreKeyAlgorithm.AES, setOf(CryptAction.ENCRYPT, CryptAction.DECRYPT))
+        val vm = newVm(CryptAction.DECRYPT)
+        vm.onInputTextChanged("ciphertext")
+        vm.onSaltIvChanged(originalSalt)
+        vm.onRecoverySaltChecked(true)
+        vm.onRecoverySaltChanged(earlierSalt)
+
+        vm.onActionClick()
+        runCurrent()
+
+        coVerify(exactly = 1) { decrypt.invoke(any()) }
+        assertEquals(earlierSalt, requests.single().cipherSalt)
+        assertTrue(vm.isError.value)
+        assertEquals(error.message, vm.errorMessage.value)
+        assertEquals("", vm.outputData.value)
+    }
+
     private fun fileVm(action: CryptAction) = newVm(action).apply {
         onTargetToggle(true)
         onFileSelectedChanged("/input.bin")
         onPasswordChanged("password")
+        onSaltIvChecked(true)
         onSaltIvChanged("salt")
     }
 

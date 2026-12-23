@@ -115,6 +115,10 @@ fun CryptoToolContent(
     onSigningKeySelected: (Int) -> Unit = {},
     /** Enables both the action button and keyboard submission when the tool is idle. */
     actionEnabled: Boolean = true,
+    useRecoverySalt: Boolean = false,
+    recoverySalt: String = "",
+    onRecoverySaltChecked: ((Boolean) -> Unit)? = null,
+    onRecoverySaltChanged: (String) -> Unit = {},
 ) {
     val signing = toolSet == ToolSet.PGP && action == CryptAction.ENCRYPT_AND_SIGN
     var passwordVisibility by remember(action, keyFingerprint, selectedSignerFingerprint.takeIf { signing }) {
@@ -255,6 +259,16 @@ fun CryptoToolContent(
                     onSaltIvChanged = onSaltIvChanged,
                     regenSalt = regenSalt,
                 )
+                if (useSalt && saltIv.isNotEmpty() && selectedBaseAction == CryptAction.ENCRYPT) {
+                    Text(
+                        text = "Keep this salt. It is needed to decrypt and is not stored with the output.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (!useSalt && selectedBaseAction == CryptAction.DECRYPT && onRecoverySaltChecked != null) {
+                    RecoverySaltRow(useRecoverySalt, recoverySalt, onRecoverySaltChecked, onRecoverySaltChanged)
+                }
             }
 
             if (signing && !showSigner) {
@@ -502,6 +516,40 @@ private fun SaltRow(
                 },
             )
         }
+    }
+}
+
+@Composable
+private fun RecoverySaltRow(
+    checked: Boolean,
+    salt: String,
+    onCheckedChange: (Boolean) -> Unit,
+    onSaltChanged: (String) -> Unit,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Checkbox(checked = checked, onCheckedChange = onCheckedChange)
+        Text(text = "Use a salt from an earlier version", style = MaterialTheme.typography.bodyMedium)
+    }
+    if (checked) {
+        OutlinedTextField(
+            value = salt,
+            onValueChange = onSaltChanged,
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Original salt") },
+            singleLine = true,
+            colors = passmanTextFieldColors(),
+            textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+            supportingText = {
+                Text(
+                    "Earlier versions kept applying a salt after Cipher salt was turned off. " +
+                        "Enter that exact salt to open such output. If it is lost, passman cannot reconstruct it.",
+                )
+            },
+        )
     }
 }
 

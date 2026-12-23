@@ -54,6 +54,8 @@ open class KeystoreCryptViewModel(
 
     val useSalt = MutableStateFlow(false)
     val saltIv = MutableStateFlow("")
+    val useRecoverySalt = MutableStateFlow(false)
+    val recoverySalt = MutableStateFlow("")
     val isLoading = MutableStateFlow(false)
     val isError = MutableStateFlow(false)
     val errorMessage = MutableStateFlow<String?>(null)
@@ -140,12 +142,23 @@ open class KeystoreCryptViewModel(
         saltIv.value = salt
     }
 
+    fun onRecoverySaltChecked(checked: Boolean) {
+        invalidateOutput()
+        useRecoverySalt.value = checked
+    }
+
+    fun onRecoverySaltChanged(salt: String) {
+        invalidateOutput()
+        recoverySalt.value = salt
+    }
+
     fun onActionClick() {
         val selected = action.value
         if (selected !in availableActions.value || activeJob != null) return
 
         invalidateOutput()
         val fileTarget = isFileTarget.value
+        val decrypting = selected == CryptAction.DECRYPT || selected == CryptAction.DECRYPT_AND_VERIFY
         val run = CryptRun(
             id = generation,
             operation = selected,
@@ -153,7 +166,11 @@ open class KeystoreCryptViewModel(
             input = if (fileTarget) selectedFilePath.value else inputText.value,
             signature = inputSignatureData.value,
             password = aliasPassword.value,
-            salt = saltIv.value,
+            salt = when {
+                useSalt.value -> saltIv.value
+                decrypting && useRecoverySalt.value -> recoverySalt.value
+                else -> ""
+            },
         )
         // Register the job before it can finish synchronously on the main dispatcher.
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {

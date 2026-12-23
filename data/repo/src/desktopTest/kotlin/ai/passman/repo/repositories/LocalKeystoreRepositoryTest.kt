@@ -4,6 +4,7 @@ import ai.passman.cache.KeyCacheManager
 import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.crypto.model.CryptAction
+import ai.passman.domain.crypto.model.EncryptedData
 import ai.passman.keystore.EncryptedBytes
 import ai.passman.keystore.JvmKeyStoreClient
 import ai.passman.keystore.KeystoreClient
@@ -1027,6 +1028,55 @@ class LocalKeystoreRepositoryTest {
         )
 
         assertIs<Outcome.Error>(result)
+    }
+
+    @Test
+    fun aesText_requiresTheExactOriginalSaltAndRoundTripsWithoutSalt() = runBlocking {
+        loadAliases()
+        val path = keystoreDir.absolutePath
+        val salt = "  café 雪  "
+        suspend fun encrypt(salt: String): String = assertIs<Outcome.Success<EncryptedData>>(
+            repository.encryptText(path, keystoreName, aesAlias, aesPassword, salt, "plain text"),
+        ).value.ciphertextOrPath
+
+        val encrypted = encrypt(salt)
+        // A decomposed accent looks the same but changes the authenticated UTF-8 bytes.
+        for (wrongSalt in listOf("", salt.trim(), "  cafe\u0301 雪  ")) {
+            val result = repository.decryptText(path, keystoreName, aesAlias, aesPassword, wrongSalt, encrypted)
+            assertIs<Outcome.Error>(result)
+        }
+        val decrypted = repository.decryptText(path, keystoreName, aesAlias, aesPassword, salt, encrypted)
+        assertEquals(Outcome.Success("plain text"), decrypted)
+
+        val unsalted = encrypt("")
+        val recovered = repository.decryptText(path, keystoreName, aesAlias, aesPassword, "", unsalted)
+        assertEquals(Outcome.Success("plain text"), recovered)
+    }
+
+    @Test
+    fun aesFile_requiresTheExactOriginalSaltAndLeavesNoOutputOnFailure() = runBlocking {
+        loadAliases()
+        val path = keystoreDir.absolutePath
+        val salt = "  café 雪  "
+        val original = byteArrayOf(0, -1, 42, 10, -128)
+        val source = File(localDir, "message.bin").apply { writeBytes(original) }
+        suspend fun encrypt(salt: String): String = assertIs<Outcome.Success<EncryptedData>>(
+            repository.encryptFile(path, keystoreName, aesAlias, aesPassword, salt, source.absolutePath),
+        ).value.ciphertextOrPath
+
+        val encrypted = encrypt(salt)
+        val before = outputNames().toSet()
+        for (wrongSalt in listOf("", salt.trim(), "  cafe\u0301 雪  ")) {
+            val result = repository.decryptFile(path, keystoreName, aesAlias, aesPassword, wrongSalt, encrypted)
+            assertIs<Outcome.Error>(result)
+            assertEquals(before, outputNames().toSet())
+        }
+        val decrypted = repository.decryptFile(path, keystoreName, aesAlias, aesPassword, salt, encrypted)
+        assertContentEquals(original, File(assertIs<Outcome.Success<String>>(decrypted).value).readBytes())
+
+        val unsalted = encrypt("")
+        val recovered = repository.decryptFile(path, keystoreName, aesAlias, aesPassword, "", unsalted)
+        assertContentEquals(original, File(assertIs<Outcome.Success<String>>(recovered).value).readBytes())
     }
 
     @Test

@@ -26,6 +26,8 @@ fun KeystoreCryptScreen(navController: NavController, snackbarHostState: Snackba
     val inputSignatureData by presenter.inputSignatureData.collectAsState()
     val salt by presenter.saltIv.collectAsState()
     val useSalt by presenter.useSalt.collectAsState()
+    val useRecoverySalt by presenter.useRecoverySalt.collectAsState()
+    val recoverySalt by presenter.recoverySalt.collectAsState()
     val outputData by presenter.outputData.collectAsState()
     val action by presenter.action.collectAsState()
     val availableActions by presenter.availableActions.collectAsState()
@@ -67,6 +69,8 @@ fun KeystoreCryptScreen(navController: NavController, snackbarHostState: Snackba
         filePath = selectedFilePath,
         saltIv = salt,
         useSalt = useSalt,
+        useRecoverySalt = useRecoverySalt,
+        recoverySalt = recoverySalt,
         inputData = inputText,
         inputSignatureData = inputSignatureData,
         outputData = outputData,
@@ -82,6 +86,8 @@ fun KeystoreCryptScreen(navController: NavController, snackbarHostState: Snackba
         onUseSavedPassword = openSavedPasswordPicker,
         onSaltIvChanged = presenter::onSaltIvChanged,
         onSaltIvChecked = presenter::onSaltIvChecked,
+        onRecoverySaltChecked = presenter::onRecoverySaltChecked,
+        onRecoverySaltChanged = presenter::onRecoverySaltChanged,
         onActionSelected = presenter::onActionSelected,
         onTargetToggle = presenter::onTargetToggle,
         onExecuteAction = presenter::onActionClick,
