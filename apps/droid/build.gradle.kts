@@ -31,20 +31,26 @@ plugins {
 // the key can still build.
 val releaseStoreFile = providers.gradleProperty("passmanReleaseStoreFile")
     .orElse(providers.environmentVariable("PASSMAN_RELEASE_STORE_FILE"))
-val releaseStorePassword = providers.gradleProperty("passmanReleaseStorePassword")
-    .orElse(providers.environmentVariable("PASSMAN_RELEASE_STORE_PASSWORD"))
 val releaseKeyAlias = providers.gradleProperty("passmanReleaseKeyAlias")
     .orElse(providers.environmentVariable("PASSMAN_RELEASE_KEY_ALIAS"))
-val releaseKeyPassword = providers.gradleProperty("passmanReleaseKeyPassword")
-    .orElse(providers.environmentVariable("PASSMAN_RELEASE_KEY_PASSWORD"))
 
-// trim(): gradle.properties preserves trailing whitespace, which silently becomes part of
-// the value. An untrimmed path fails with a confusing "Keystore file '<path>        ' not
-// found", and an untrimmed password fails as a wrong password.
+// Stray whitespace makes path and alias errors confusing, but it can be part of a password.
+fun releasePassword(property: String, env: String): String? {
+    val password = providers.gradleProperty(property).orElse(providers.environmentVariable(env))
+        .orNull?.takeUnless { it.isBlank() } ?: return null
+    if (password.first().isWhitespace() || password.last().isWhitespace()) {
+        logger.warn(
+            "$property ($env) starts or ends with whitespace and is used as is. " +
+                "gradle.properties keeps trailing whitespace."
+        )
+    }
+    return password
+}
+
 val releaseStoreFileValue = releaseStoreFile.orNull?.trim()?.takeIf { it.isNotEmpty() }
-val releaseStorePasswordValue = releaseStorePassword.orNull?.trim()?.takeIf { it.isNotEmpty() }
+val releaseStorePasswordValue = releasePassword("passmanReleaseStorePassword", "PASSMAN_RELEASE_STORE_PASSWORD")
 val releaseKeyAliasValue = releaseKeyAlias.orNull?.trim()?.takeIf { it.isNotEmpty() }
-val releaseKeyPasswordValue = releaseKeyPassword.orNull?.trim()?.takeIf { it.isNotEmpty() }
+val releaseKeyPasswordValue = releasePassword("passmanReleaseKeyPassword", "PASSMAN_RELEASE_KEY_PASSWORD")
 
 val hasReleaseSigning = releaseStoreFileValue != null &&
     releaseStorePasswordValue != null &&

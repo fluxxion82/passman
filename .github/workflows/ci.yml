@@ -5,14 +5,22 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit SHA to verify
+        type: string
+        required: true
 
 # Nothing here writes anything, and the default GITHUB_TOKEN grant is read/write.
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A called workflow sees the caller's ref. A release dispatched from main must neither
+  # cancel ordinary CI on main nor be cancelled by it.
+  group: ci-${{ inputs.ref && format('release-{0}-{1}', inputs.ref, github.run_id) || github.ref }}
+  cancel-in-progress: ${{ !inputs.ref }}
 
 jobs:
   build:
@@ -21,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref }}
           # k2k is a submodule; the build's configuration phase fails without it.
           submodules: recursive
 
@@ -97,6 +106,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref }}
           submodules: recursive
       - uses: gradle/actions/wrapper-validation@v6
       - uses: actions/setup-java@v6

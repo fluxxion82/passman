@@ -7,27 +7,76 @@ on:
     inputs:
       tag:
         description: 'Existing tag to build (e.g. v1.0.5)'
+        type: string
         required: true
+      dry_run:
+        description: Run everything except creating the draft release
+        type: boolean
+        default: true
 
-# Creating the release is the only write this needs.
+# Only publish requests write access to create the draft release.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
+env:
+  TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+
 jobs:
-  aab:
-    name: Android App Bundle
+  resolve:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      # A manual run trusts the workflow on the dispatch branch. Take the scripts from
+      # that same revision in every job, since an older tag may not even have them.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/scripts
+
+      - name: Resolve tag and record the trusted workflow
+        id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) != 'false' }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          sha=$(.github/scripts/resolve-release-tag.sh "$TAG")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          summary="Tag $TAG ($EVENT, dry run: $DRY_RUN). Build tree from resolved commit $sha."
+          summary="$summary Trusting $WORKFLOW_REF at $WORKFLOW_SHA for the verification workflow and scripts."
+          echo "$summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::$summary"
+
+  verify:
+    needs: resolve
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  sign:
+    name: Sign Android App Bundle
+    needs: [resolve, verify]
     runs-on: ubuntu-latest
     env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      BUNDLE: apps/droid/build/outputs/bundle/release/droid-release.aab
+    # GitHub can suppress a job output if a path or name contains a signing secret.
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.digest.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v7
         with:
-          # refs/tags/ so a dispatch input naming a branch cannot pass as the tag.
-          ref: refs/tags/${{ github.event.inputs.tag || github.ref_name }}
+          ref: ${{ needs.resolve.outputs.sha }}
           # k2k is a submodule; the build's configuration phase fails without it.
           submodules: recursive
 
@@ -39,28 +88,16 @@ jobs:
           java-version: '17'
 
       - uses: gradle/actions/setup-gradle@v6
+        with:
+          # Build the signed bundle without restoring state written by another run.
+          cache-disabled: true
 
       - name: Install Android SDK platform for Compose
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2"'
 
-      # The tag has to exist on the remote and be the commit we built, and the release page must not
-      # name a version the bundle does not report.
-      - name: Tag is real and matches VERSION_NAME
-        run: |
-          git fetch --no-tags --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG"
-          if [ "$(git rev-parse "refs/tags/$TAG^{commit}")" != "$(git rev-parse HEAD)" ]; then
-            echo "::error::$TAG does not resolve to the commit being built"
-            exit 1
-          fi
-          version=$(grep -E '^VERSION_NAME=' gradle.properties | cut -d= -f2 | tr -d '[:space:]')
-          if [ "$TAG" != "v$version" ]; then
-            echo "::error::tag $TAG does not match VERSION_NAME=$version in gradle.properties"
-            exit 1
-          fi
-
       # apps/droid/build.gradle.kts builds unsigned, with only a warning, when any one of the four is
       # missing — which would put an unsigned bundle on the release page.
-      - name: Decode signing keystore
+      - name: Check signing secrets and decode keystore
         env:
           KEYSTORE_BASE64: ${{ secrets.PASSMAN_RELEASE_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.PASSMAN_RELEASE_STORE_PASSWORD }}
@@ -69,30 +106,29 @@ jobs:
         run: |
           for name in KEYSTORE_BASE64 STORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
             value="${!name}"
-            if [ -z "${value//[[:space:]]/}" ]; then
+            if [[ -z "${value//[[:space:]]/}" ]]; then
               echo "::error::secret PASSMAN_RELEASE_$name is unset or blank"
               exit 1
             fi
+            if [[ "$value" == [[:space:]]* || "$value" == *[[:space:]] ]]; then
+              echo "::error::secret PASSMAN_RELEASE_$name starts or ends with whitespace. Store it again without it."
+              exit 1
+            fi
           done
-          printf '%s' "$KEYSTORE_BASE64" | base64 -d > release.keystore
-          echo "PASSMAN_RELEASE_STORE_FILE=$GITHUB_WORKSPACE/release.keystore" >> "$GITHUB_ENV"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
 
       - name: Build release bundle
         env:
+          PASSMAN_RELEASE_STORE_FILE: ${{ runner.temp }}/release.keystore
           PASSMAN_RELEASE_STORE_PASSWORD: ${{ secrets.PASSMAN_RELEASE_STORE_PASSWORD }}
           PASSMAN_RELEASE_KEY_ALIAS: ${{ secrets.PASSMAN_RELEASE_KEY_ALIAS }}
           PASSMAN_RELEASE_KEY_PASSWORD: ${{ secrets.PASSMAN_RELEASE_KEY_PASSWORD }}
         run: ./gradlew :apps:droid:bundleRelease --no-daemon
 
-      # A bundle is JAR-signed, so the signature is a META-INF block. Cheaper than trusting that the
-      # secrets above reached the signing config.
-      - name: Bundle is signed
-        run: |
-          aab=apps/droid/build/outputs/bundle/release/droid-release.aab
-          unzip -Z1 "$aab" | grep -qE '^META-INF/[^/]+\.(RSA|EC|DSA)$' || {
-            echo "::error::$aab carries no signature"
-            exit 1
-          }
+      # GitHub-hosted runners are destroyed anyway; this is for the day one is self-hosted.
+      - name: Remove signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
 
       - name: Upload R8 diagnostics
         if: failure()
@@ -103,20 +139,102 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      # GitHub-hosted runners are destroyed anyway; this is for the day one is self-hosted.
-      - name: Remove signing material
-        if: always()
-        run: rm -f release.keystore
+      - name: Hash signed bundle
+        id: digest
+        run: |
+          digest=$(sha256sum "$BUNDLE")
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload signed bundle
+        id: upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: signed-bundle
+          path: ${{ env.BUNDLE }}
+          if-no-files-found: error
+          # Re-running all jobs replaces the earlier attempt's artifact. Consumers use its ID.
+          overwrite: true
+          # On a public repository anyone signed in can download this bundle before
+          # the draft is approved, even from a dry run.
+          retention-days: 1
+
+  # Nothing from the tree being built has run on the machine checking its signature.
+  check:
+    name: Check signed bundle
+    needs: [resolve, sign]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha256: ${{ steps.check.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/scripts
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact_id }}
+          path: bundle
+          merge-multiple: true
+
+      - name: Check digest and signature
+        id: check
+        env:
+          SHA256: ${{ needs.sign.outputs.sha256 }}
+          # Public — every signed bundle carries this certificate. It changes only if Play's upload key is reset.
+          UPLOAD_CERT_SHA256: 'AA:48:BF:3C:0D:67:12:64:9C:98:26:07:5A:04:62:0E:E6:3C:5A:5B:72:D5:D4:B2:8A:59:BB:A1:5E:29:11:E1'
+        run: |
+          bundle=bundle/droid-release.aab
+          printf '%s  %s\n' "$SHA256" "$bundle" | sha256sum --check --strict
+          .github/scripts/check-bundle-signature.sh "$bundle" "$UPLOAD_CERT_SHA256"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish draft release
+    needs: [resolve, verify, sign, check]
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) == 'false')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/scripts
+
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact_id }}
+          path: bundle
+          merge-multiple: true
 
       # Draft, so a human decides whether a build Play has not accepted becomes public. mapping.txt
       # is not attached separately, but that withholds nothing — the AAB embeds the same map under
       # BUNDLE-METADATA. Accepted knowingly; see src/release/.../BuildTypeModule.kt.
-      - name: Publish draft release
+      - name: Re-check bundle and tag, then create draft
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ needs.resolve.outputs.sha }}
+          SHA256: ${{ needs.check.outputs.sha256 }}
         run: |
+          bundle=bundle/droid-release.aab
+          printf '%s  %s\n' "$SHA256" "$bundle" | sha256sum --check --strict
+          current=$(.github/scripts/resolve-release-tag.sh "$TAG")
+          if [[ "$current" != "$COMMIT" ]]; then
+            echo "::error::$TAG moved from $COMMIT to $current"
+            exit 1
+          fi
           gh release create "$TAG" \
+            --verify-tag \
             --draft \
             --generate-notes \
-            --notes "Signed Android App Bundle for $TAG." \
-            apps/droid/build/outputs/bundle/release/droid-release.aab
+            --notes "Signed Android App Bundle for $TAG. Commit: $COMMIT. Bundle SHA-256: $SHA256." \
+            "$bundle"
