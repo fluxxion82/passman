@@ -47,11 +47,13 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.AccessDeniedException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import kotlin.io.path.ExperimentalPathApi
 import kotlin.io.path.deleteRecursively
 import kotlinx.coroutines.currentCoroutineContext
@@ -1092,6 +1094,25 @@ internal class LocalPgpRepository(
 
     private fun File.deletionName(directory: File) = relativeTo(directory).invariantSeparatorsPath
 
+    // A sibling lock or a device identity can reveal an account missing from the known list.
+    private fun hasAccountMarker(parent: File, name: String): Boolean {
+        if (parent.resolve("$name.lock").isFile) return true
+        if (name.isEmpty() || name == "." || name == "..") return false
+        val relative = parent.resolve(name).relativeTo(File(pgpDir))
+        val keystore = File(platform.getLocalPath(), "keystore").resolve(relative).toPath()
+        // A regular file in the path rules out an identity, but access denial leaves it unknown.
+        fun hasIdentityFile(fileName: String): Boolean = try {
+            Files.readAttributes(keystore.resolve(fileName), BasicFileAttributes::class.java).isRegularFile
+        } catch (_: AccessDeniedException) {
+            true
+        } catch (_: IOException) {
+            false
+        }
+        return hasIdentityFile(DirectoryBundler.KEYRING_FILE_NAME) ||
+            hasIdentityFile(DirectoryBundler.HYBRID_KEY_FILE_NAME) ||
+            hasIdentityFile(DirectoryBundler.ML_DSA_KEY_FILE_NAME)
+    }
+
     private fun deletionRefusal(directory: File, targets: List<File>, secrets: List<File>): Outcome.Error? {
         if (targets.none { it.parentFile == directory }) return deleteFailure("key not found")
         if (secrets.isNotEmpty() && secrets.none { it.parentFile == directory }) {
@@ -1105,9 +1126,10 @@ internal class LocalPgpRepository(
                 }
                 // a.conflicts can be the account itself or the conflict store for a.
                 val name = parent.name
-                val owner = name.removeSuffix(".conflicts")
-                if (parent.resolveSibling("$name.lock").isFile ||
-                    (owner != name && parent.resolveSibling("$owner.lock").isFile)
+                val suffix = ".conflicts"
+                val owner = if (name.endsWith(suffix, ignoreCase = true)) name.dropLast(suffix.length) else name
+                if (hasAccountMarker(parent.parentFile, name) ||
+                    (owner != name && hasAccountMarker(parent.parentFile, owner))
                 ) {
                     return deleteFailure("${file.deletionName(directory)} belongs to another account.")
                 }
@@ -1117,8 +1139,22 @@ internal class LocalPgpRepository(
         return null
     }
 
-    private fun deletionInventory(directory: File, keyId: Long, beforeDelete: Boolean): Outcome<List<File>> {
+    private fun deletionInventory(
+        directory: File,
+        keyId: Long,
+        otherUsernames: List<String>,
+        beforeDelete: Boolean,
+    ): Outcome<List<File>> {
         val files = catchingCancellable {
+            // Exclude only known accounts and conflict stores strictly below this account.
+            val current = directory.toPath().toRealPath()
+            val excluded = otherUsernames.flatMap { name ->
+                val account = File("$pgpDir$name")
+                listOf(account, DirectoryBundler.conflictStore(account))
+            }.filter { it.isDirectory }
+                .map { it.toPath().toRealPath() }
+                .filter { it != current && it.startsWith(current) }
+
             val entries = checkNotNull(directory.listFiles())
             buildList<File> {
                 // As in the key list, an unresolved top-level link is skipped.
@@ -1128,7 +1164,13 @@ internal class LocalPgpRepository(
                         entry.isDirectory -> DirectoryBundler.walkFiles(entry) { add(it) }
                     }
                 }
-            }.filterNot { it.name.endsWith(DirectoryBundler.TEMP_FILE_SUFFIX) }.sortedBy { it.path }
+            }.filterNot { it.name.endsWith(DirectoryBundler.TEMP_FILE_SUFFIX) }
+                .filterNot { file ->
+                    if (excluded.isEmpty()) return@filterNot false
+                    // A listed file link belongs to the account containing the link.
+                    val parent = file.parentFile.toPath().toRealPath()
+                    excluded.any { parent.startsWith(it) }
+                }.sortedBy { it.path }
         }.getOrElse {
             return deleteFailure("Could not list the key directory.")
         }
@@ -1165,9 +1207,11 @@ internal class LocalPgpRepository(
     override suspend fun deletePgpKey(keyId: Long): Outcome<Unit> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
             val user = userPreferences.getUser() as AppUser.LoggedIn
+            // Our own conflict store may link back into this account's key directory.
+            val otherUsernames = userPreferences.getKnownUsernames().filterNot { it == user.userName }
             inKeyDirectory(user.userName) {
                 val directory = File("$pgpDir${user.userName}")
-                val inventory = deletionInventory(directory, keyId, beforeDelete = true)
+                val inventory = deletionInventory(directory, keyId, otherUsernames, beforeDelete = true)
                 if (!inventory.isSuccessful()) return@inKeyDirectory inventory
                 val targets = inventory.value
 
@@ -1181,7 +1225,7 @@ internal class LocalPgpRepository(
                     deleted++
                 }
 
-                val rescan = deletionInventory(directory, keyId, beforeDelete = false)
+                val rescan = deletionInventory(directory, keyId, otherUsernames, beforeDelete = false)
                 if (rescan.isSuccessful() && rescan.value.isEmpty()) return@inKeyDirectory Outcome.Success(Unit)
                 if (deleted == 0) {
                     return@inKeyDirectory deleteFailure("Could not delete ${targets.first().deletionName(directory)}.")
