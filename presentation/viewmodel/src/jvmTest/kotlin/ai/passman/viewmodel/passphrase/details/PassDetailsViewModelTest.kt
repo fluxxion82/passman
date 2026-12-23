@@ -8,6 +8,7 @@ import ai.passman.domain.password.UpdatePassword
 import ai.passman.domain.password.model.CustomField
 import ai.passman.domain.password.model.EntryActivity
 import ai.passman.domain.password.model.PasswordEntry
+import ai.passman.domain.password.repository.PasswordRepository
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.viewvo.passphrase.Back
 import ai.passman.viewvo.passphrase.Copied
@@ -246,6 +247,145 @@ class PassDetailsViewModelTest {
         val saved = slot<PasswordEntry>()
         coVerify { updatePassword.invoke(capture(saved)) }
         assertEquals(rfcSeed, saved.captured.totpSeed)
+    }
+
+    @Test
+    fun `editing notes preserves unchanged stored seeds verbatim`() = runTest {
+        val seeds = listOf(
+            " jbsw y3dp ehpk 3pxp ",
+            "JBSW=Y3DP=EHPK3PXP",
+            "otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&SECRET=$rfcSeed",
+            "otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&digits=6&period=30",
+        )
+        val saved = mutableListOf<PasswordEntry>()
+        coEvery { updatePassword.invoke(capture(saved)) } returns true
+
+        for (seed in seeds) {
+            coEvery { getPassword.invoke(stored.uuid) } returns stored.copy(totpSeed = seed)
+            val vm = newVm()
+            runCurrent()
+            vm.onEditClicked()
+            vm.onNotesChanged("berth 4")
+            vm.onSaveClick()
+
+            assertEquals(Back, vm.navigation.tryReceive().getOrNull(), seed)
+        }
+        assertEquals(seeds, saved.map { it.totpSeed })
+        assertEquals(seeds.size, saved.count { it.notes == "berth 4" })
+    }
+
+    private fun assertInvalidSeedMessage(vm: PassDetailsViewModel) {
+        assertEquals(
+            ShowMessage("The TOTP seed is not a valid base32 secret or otpauth link"),
+            vm.navigation.tryReceive().getOrNull(),
+        )
+        assertNull(vm.navigation.tryReceive().getOrNull(), "the screen must not close")
+    }
+
+    private fun kotlinx.coroutines.test.TestScope.assertSeedEditRejected(original: String, edited: String) {
+        coEvery { getPassword.invoke(stored.uuid) } returns stored.copy(totpSeed = original)
+        val vm = newVm()
+        runCurrent()
+        vm.onEditClicked()
+        vm.onTotpSeedChanged(edited)
+        vm.onSaveClick()
+
+        assertInvalidSeedMessage(vm)
+        coVerify(exactly = 0) { updatePassword.invoke(any()) }
+    }
+
+    @Test
+    fun `changing a seed to malformed base32 blocks the save`() = runTest {
+        assertSeedEditRejected(rfcSeed, "MYA")
+    }
+
+    @Test
+    fun `changing a seed to a uri with duplicate parameters blocks the save`() = runTest {
+        assertSeedEditRejected(rfcSeed, "otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&SECRET=$rfcSeed")
+    }
+
+    @Test
+    fun `adding a trailing space to a legacy seed counts as an edit`() = runTest {
+        assertSeedEditRejected("M=Y", "M=Y ")
+    }
+
+    private fun kotlinx.coroutines.test.TestScope.assertSeedEditSaved(edited: String, expected: String) {
+        coEvery { getPassword.invoke(stored.uuid) } returns stored.copy(totpSeed = rfcSeed)
+        coEvery { updatePassword.invoke(any()) } returns true
+
+        val vm = newVm()
+        runCurrent()
+        vm.onEditClicked()
+        vm.onTotpSeedChanged(edited)
+        vm.onSaveClick()
+
+        val saved = slot<PasswordEntry>()
+        coVerify(exactly = 1) { updatePassword.invoke(capture(saved)) }
+        assertEquals(expected, saved.captured.totpSeed)
+    }
+
+    @Test
+    fun `clearing a stored seed saves an empty string`() = runTest {
+        assertSeedEditSaved("", "")
+    }
+
+    @Test
+    fun `changing a seed to a default-parameter uri saves its secret`() = runTest {
+        assertSeedEditSaved("otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&digits=6&period=30", "JBSWY3DPEHPK3PXP")
+    }
+
+    @Test
+    fun `restoring the exact legacy seed after editing saves it verbatim`() = runTest {
+        val seed = " M=Y "
+        coEvery { getPassword.invoke(stored.uuid) } returns stored.copy(totpSeed = seed)
+        coEvery { updatePassword.invoke(any()) } returns true
+
+        val vm = newVm()
+        runCurrent()
+        vm.onEditClicked()
+        vm.onTotpSeedChanged(rfcSeed)
+        assertEquals(rfcSeed, vm.totpSeed.value)
+        vm.onTotpSeedChanged(seed)
+        vm.onSaveClick()
+
+        val saved = slot<PasswordEntry>()
+        coVerify(exactly = 1) { updatePassword.invoke(capture(saved)) }
+        assertEquals(seed, saved.captured.totpSeed)
+    }
+
+    @Test
+    fun `a notes edit cannot overwrite a seed repaired by sync while details is open`() = runTest {
+        var row = stored.copy(totpSeed = "not base32 !!")
+        val repository = mockk<PasswordRepository>()
+        coEvery { repository.getPasswordEntries() } coAnswers { listOf(row) }
+        coEvery { repository.updatePasswordEntry(any()) } coAnswers {
+            val replacement = firstArg<PasswordEntry>()
+            if (replacement.uuid != row.uuid) return@coAnswers false
+            row = replacement
+            true
+        }
+        val vm = PassDetailsViewModel(
+            passwordUuid = row.uuid,
+            getPassword = GetPassword(repository),
+            updatePassword = UpdatePassword(repository, mockk(relaxed = true)),
+            deletePassword = deletePassword,
+            copyToClipboard = copyToClipboard,
+            generateTotpCode = GenerateTotpCode(epochSeconds = { epochSeconds }),
+            decodeTotpQrImage = decodeTotpQrImage,
+        )
+        runCurrent()
+        assertEquals("not base32 !!", vm.totpSeed.value)
+
+        val repaired = row.copy(totpSeed = rfcSeed, password = "new-password", dateCreated = 42L)
+        row = repaired
+        vm.onEditClicked()
+        vm.onNotesChanged("berth 4")
+        vm.onSaveClick()
+        runCurrent()
+
+        assertInvalidSeedMessage(vm)
+        coVerify(exactly = 0) { repository.updatePasswordEntry(any()) }
+        assertEquals(repaired, repository.getPasswordEntries().single())
     }
 
     @Test

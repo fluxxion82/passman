@@ -35,6 +35,12 @@ class DecodeTotpQrImageTest {
     }
 
     @Test
+    fun `a qr with duplicate secrets reports NotTotp`() = runTest {
+        val uri = "otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&SECRET=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        assertEquals(DecodeTotpQrImage.Result.NotTotp, decoder(uri)("/tmp/qr.png"))
+    }
+
+    @Test
     fun `an image without a readable qr reports NoQrFound`() = runTest {
         assertEquals(
             DecodeTotpQrImage.Result.NoQrFound,

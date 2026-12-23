@@ -103,7 +103,6 @@ val viewModelModule = module {
         AddPassEntryViewModel(
             addPassword = get(),
             passwordEventPersistence = get(),
-            generateTotpCode = get(),
             decodeTotpQrImage = get(),
         )
     }

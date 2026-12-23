@@ -16,25 +16,38 @@ class TotpConfig(
 
     companion object {
         /**
-         * The storage-friendly form of a pasted or scanned seed, or null when it does not parse.
-         * A uri that carries only the RFC defaults collapses to its bare secret — that is what
-         * users expect to see in the field — while non-default parameters keep the full uri, the
-         * only place those parameters survive.
+         * Validates new typed, pasted or scanned input and returns its storage form, or null.
+         * Only a uri with non-default digits or period needs to keep the full query.
          */
-        fun normalizeSeed(input: String): String? {
+        fun normalizeSeed(input: String): String? = try {
             val trimmed = input.trim()
-            val config = runCatching { parse(trimmed) }.getOrNull() ?: return null
-            if (!trimmed.startsWith("otpauth://", ignoreCase = true)) return trimmed
-            if (config.digits != 6 || config.periodSeconds != 30) return trimmed
-            return trimmed.substringAfter('?', missingDelimiterValue = "")
-                .split('&')
-                .firstNotNullOfOrNull { param ->
-                    param.substringAfter('=', missingDelimiterValue = "")
-                        .takeIf { param.substringBefore('=').equals("secret", ignoreCase = true) }
-                }
-                ?.takeIf { it.isNotEmpty() }
+            if (!trimmed.startsWith("otpauth://", ignoreCase = true)) {
+                Base32.decodeStrict(trimmed)
+                trimmed
+            } else {
+                val params = strictParameters(totpQuery(trimmed))
+                val config = parseParameters(params, Base32::decodeStrict)
+                if (config.digits == 6 && config.periodSeconds == 30) params.getValue("secret") else trimmed
+            }
+        } catch (_: IllegalArgumentException) {
+            null
         }
 
+        private fun strictParameters(query: String): Map<String, String> {
+            val params = mutableMapOf<String, String>()
+            for (param in query.split('&')) {
+                val key = param.substringBefore('=').lowercase()
+                when (key) {
+                    "secret", "algorithm", "digits", "period" -> {
+                        require(key !in params) { "duplicate totp parameter $key" }
+                        params[key] = param.substringAfter('=', missingDelimiterValue = "")
+                    }
+                }
+            }
+            return params.filterValues { it.isNotEmpty() }
+        }
+
+        /** Reads stored seeds with legacy base32 rules and the last non-empty value for each key. */
         fun parse(input: String): TotpConfig {
             val trimmed = input.trim()
             require(trimmed.isNotEmpty()) { "TOTP seed is empty" }
@@ -42,11 +55,7 @@ class TotpConfig(
                 return TotpConfig(Base32.decode(trimmed))
             }
 
-            val afterScheme = trimmed.substring("otpauth://".length)
-            val type = afterScheme.substringBefore('/').lowercase()
-            require(type == "totp") { "only totp is supported, not $type" }
-
-            val query = afterScheme.substringAfter('?', missingDelimiterValue = "")
+            val query = totpQuery(trimmed)
             val params = query.split('&')
                 .mapNotNull { param ->
                     val key = param.substringBefore('=')
@@ -55,6 +64,18 @@ class TotpConfig(
                 }
                 .toMap()
 
+            return parseParameters(params, Base32::decode)
+        }
+
+        private fun totpQuery(trimmed: String): String {
+            val afterScheme = trimmed.substring("otpauth://".length)
+            val type = afterScheme.substringBefore('/').lowercase()
+            require(type == "totp") { "only totp is supported, not $type" }
+
+            return afterScheme.substringAfter('?', missingDelimiterValue = "")
+        }
+
+        private fun parseParameters(params: Map<String, String>, decode: (String) -> ByteArray): TotpConfig {
             val secretParam = params["secret"]
             require(!secretParam.isNullOrEmpty()) { "the uri has no secret parameter" }
             params["algorithm"]?.let { algorithm ->
@@ -69,7 +90,7 @@ class TotpConfig(
             } ?: 30
             require(period > 0) { "period must be positive, was $period" }
 
-            return TotpConfig(Base32.decode(secretParam), digits, period)
+            return TotpConfig(decode(secretParam), digits, period)
         }
     }
 }

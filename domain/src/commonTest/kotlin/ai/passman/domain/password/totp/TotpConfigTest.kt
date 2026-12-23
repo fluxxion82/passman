@@ -4,6 +4,8 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 
 class TotpConfigTest {
     @Test
@@ -76,6 +78,104 @@ class TotpConfigTest {
     fun `normalizing an invalid seed yields null`() {
         assertEquals(null, TotpConfig.normalizeSeed("not base32 !!"))
         assertEquals(null, TotpConfig.normalizeSeed("otpauth://totp/Example?issuer=NoSecret"))
+    }
+
+    @Test
+    fun `normalizing refuses duplicate recognised parameters`() {
+        val queries = listOf(
+            "secret=!!&SECRET=JBSWY3DPEHPK3PXP",
+            "secret=JBSWY3DPEHPK3PXP&SECRET=!!",
+            "SECRET=JBSWY3DPEHPK3PXP&secret=!!",
+            "secret=MY&Secret=MZXQ",
+            "secret=MY&secret=MY",
+            "secret=MY&algorithm=SHA256&ALGORITHM=SHA1",
+            "secret=MY&algorithm=SHA1&Algorithm=SHA1",
+            "secret=MY&digits=6&DIGITS=8",
+            "secret=MY&digits=6&Digits=6",
+            "secret=MY&period=30&Period=60",
+            "secret=MY&period=30&PERIOD=30",
+        )
+        assertEquals(emptyList(), queries.filter { TotpConfig.normalizeSeed("otpauth://totp/a?$it") != null })
+    }
+
+    @Test
+    fun `empty values still count as duplicates`() {
+        val queries = listOf(
+            "secret=MY&secret=",
+            "secret=&SECRET=MY",
+            "secret=&Secret=",
+            "secret=MY&algorithm=SHA1&ALGORITHM=",
+            "secret=MY&algorithm=&Algorithm=SHA1",
+            "secret=MY&algorithm=&algorithm=",
+            "secret=MY&digits=8&DIGITS=",
+            "secret=MY&digits=&Digits=6",
+            "secret=MY&digits=&digits=",
+            "secret=MY&period=30&Period=",
+            "secret=MY&period=&PERIOD=60",
+            "secret=MY&period=&period=",
+        )
+        assertEquals(emptyList(), queries.filter { TotpConfig.normalizeSeed("otpauth://totp/a?$it") != null })
+    }
+
+    private fun assertInvalidBase32(vararg seeds: String) {
+        for (seed in seeds) {
+            assertNull(TotpConfig.normalizeSeed(seed), seed)
+            assertNull(TotpConfig.normalizeSeed("otpauth://totp/a?secret=$seed"), "uri secret $seed")
+        }
+    }
+
+    @Test
+    fun `normalizing refuses misplaced or incorrect padding`() {
+        assertInvalidBase32("M=Y", "=MY", "MY=", "MY==============", "MZXW6YTB========")
+    }
+
+    @Test
+    fun `normalizing refuses impossible base32 lengths`() {
+        assertInvalidBase32("MYA", "MZXW6A", "JBSWY3DPE", "MZXW6YTBA")
+    }
+
+    @Test
+    fun `normalizing refuses nonzero trailing bits`() {
+        assertInvalidBase32("MZ", "MZ======", "MZXR", "MZXW7", "MZXW6YR", "MZXW6YTBOJ")
+    }
+
+    @Test
+    fun `normalizing refuses non-ASCII letters that uppercase to ASCII`() {
+        assertInvalidBase32("JB\u017FWY3DPEHPK3PXP")
+    }
+
+    @Test
+    fun `normalizing accepts padded and unpadded RFC 4648 seeds`() {
+        val seeds = listOf("MY======", "MZXQ====", "MZXW6===", "MZXW6YQ=", "MZXW6YTB", "MZXW6YTBOI======")
+        for (seed in seeds) {
+            assertEquals(seed, TotpConfig.normalizeSeed(seed))
+            val unpadded = seed.trimEnd('=')
+            assertEquals(unpadded, TotpConfig.normalizeSeed(unpadded))
+        }
+    }
+
+    @Test
+    fun `normalized seeds round-trip through the stored reader`() {
+        val digits = "otpauth://totp/a?secret=MY&digits=8"
+        val period = "otpauth://totp/a?secret=MZXQ&period=60"
+        val inputs = listOf(
+            " jbsw y3dp-ehpk 3pxp " to "jbsw y3dp-ehpk 3pxp",
+            "MZXW6YTBOI======" to "MZXW6YTBOI======",
+            "otpauth://totp/a?secret=MY======&issuer=a&issuer=b" to "MY======",
+            "otpauth://totp/a?SECRET=jbsw y3dp-ehpk 3pxp&digits=6&period=30" to "jbsw y3dp-ehpk 3pxp",
+            "otpauth://totp/a?secret=MY&digits=&period=&algorithm=" to "MY",
+            " $digits " to digits,
+            " $period " to period,
+        )
+        for ((input, expected) in inputs) {
+            val normalized = assertNotNull(TotpConfig.normalizeSeed(input), input)
+            assertEquals(expected, normalized, input)
+            val original = TotpConfig.parse(input)
+            val stored = TotpConfig.parse(normalized)
+            assertContentEquals(original.secret, stored.secret, input)
+            assertEquals(original.digits, stored.digits, input)
+            assertEquals(original.periodSeconds, stored.periodSeconds, input)
+        }
     }
 
     @Test

@@ -3,7 +3,6 @@ package ai.passman.viewmodel.passphrase.add
 import ai.passman.logging.KLogger
 import ai.passman.domain.password.AddPassword
 import ai.passman.domain.password.DecodeTotpQrImage
-import ai.passman.domain.password.GenerateTotpCode
 import ai.passman.domain.password.model.CustomField
 import ai.passman.domain.password.model.PasswordEvent
 import ai.passman.domain.password.totp.TotpConfig
@@ -22,7 +21,6 @@ const val STARTING_STRING_LENGTH = 10
 open class AddPassEntryViewModel(
     private val addPassword: AddPassword,
     private val passwordEventPersistence: PasswordEventPersistence,
-    private val generateTotpCode: GenerateTotpCode,
     private val decodeTotpQrImage: DecodeTotpQrImage,
 ) : PasswordViewModel() {
     val navigation = Channel<AddPasswordNavigation>(Channel.RENDEZVOUS)
@@ -130,8 +128,9 @@ open class AddPassEntryViewModel(
                 navigation.send(InvalidEntry("Give this entry a name"))
                 return@launch
             }
-            val seed = totpSeed.value.trim()
-            if (seed.isNotEmpty() && generateTotpCode(seed) == null) {
+            val raw = totpSeed.value
+            val seed = if (raw.isBlank()) "" else TotpConfig.normalizeSeed(raw)
+            if (seed == null) {
                 isSaving.value = false
                 navigation.send(InvalidEntry("The TOTP seed is not a valid base32 secret or otpauth link"))
                 return@launch

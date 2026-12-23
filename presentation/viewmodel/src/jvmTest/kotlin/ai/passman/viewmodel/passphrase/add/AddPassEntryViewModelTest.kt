@@ -2,7 +2,6 @@ package ai.passman.viewmodel.passphrase.add
 
 import ai.passman.domain.password.AddPassword
 import ai.passman.domain.password.DecodeTotpQrImage
-import ai.passman.domain.password.GenerateTotpCode
 import ai.passman.domain.password.model.CustomField
 import ai.passman.domain.password.persistence.PasswordEventPersistence
 import ai.passman.viewvo.navigation.InvalidEntry
@@ -47,7 +46,6 @@ class AddPassEntryViewModelTest {
     private fun newVm() = AddPassEntryViewModel(
         addPassword = addPassword,
         passwordEventPersistence = passwordEventPersistence,
-        generateTotpCode = GenerateTotpCode(epochSeconds = { 59L }),
         decodeTotpQrImage = decodeTotpQrImage,
     )
 
@@ -138,6 +136,57 @@ class AddPassEntryViewModelTest {
         runCurrent()
 
         coVerify(exactly = 1) { addPassword.invoke(any()) }
+    }
+
+    private fun kotlinx.coroutines.test.TestScope.assertSeedRejected(seed: String) {
+        val vm = newVm()
+        vm.onEntryNameChanged("gmail")
+        vm.onTotpSeedChanged(seed)
+        runCurrent()
+
+        vm.onSaveClick()
+        runCurrent()
+
+        assertEquals(
+            InvalidEntry("The TOTP seed is not a valid base32 secret or otpauth link"),
+            vm.navigation.tryReceive().getOrNull(),
+        )
+        coVerify(exactly = 0) { addPassword.invoke(any()) }
+    }
+
+    @Test
+    fun `an impossible base32 length blocks the save`() = runTest {
+        assertSeedRejected("MYA")
+    }
+
+    @Test
+    fun `duplicate totp parameters block the save`() = runTest {
+        assertSeedRejected("otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&digits=6&DIGITS=8")
+    }
+
+    private fun kotlinx.coroutines.test.TestScope.assertSeedSaved(input: String, expected: String) {
+        coEvery { addPassword.invoke(any()) } returns true
+        val vm = newVm()
+        vm.onEntryNameChanged("gmail")
+        vm.onTotpSeedChanged(input)
+        runCurrent()
+
+        vm.onSaveClick()
+        runCurrent()
+
+        val saved = slot<AddPassword.EntryData>()
+        coVerify(exactly = 1) { addPassword.invoke(capture(saved)) }
+        assertEquals(expected, saved.captured.totpSeed)
+    }
+
+    @Test
+    fun `a pasted default-parameter uri is saved as its secret`() = runTest {
+        assertSeedSaved("otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&digits=6&period=30", "JBSWY3DPEHPK3PXP")
+    }
+
+    @Test
+    fun `a blank totp field saves an empty string`() = runTest {
+        assertSeedSaved("   ", "")
     }
 
     @Test

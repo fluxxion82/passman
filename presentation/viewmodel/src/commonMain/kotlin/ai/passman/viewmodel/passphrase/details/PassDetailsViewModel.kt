@@ -211,8 +211,14 @@ open class PassDetailsViewModel(
                 isSaving.value = false
                 return@launch
             }
-            val seed = totpSeed.value.trim()
-            if (seed.isNotEmpty() && generateTotpCode(seed) == null) {
+            val raw = totpSeed.value
+            val seed = when {
+                raw.isBlank() -> ""
+                // An unreadable seed may already have been repaired by sync since this entry loaded.
+                raw == entry.totpSeed -> raw.takeIf { generateTotpCode(it) != null }
+                else -> TotpConfig.normalizeSeed(raw)
+            }
+            if (seed == null) {
                 KLogger.e { "rejecting save: unparseable totp seed" }
                 isSaving.value = false
                 navigation.send(ShowMessage("The TOTP seed is not a valid base32 secret or otpauth link"))
