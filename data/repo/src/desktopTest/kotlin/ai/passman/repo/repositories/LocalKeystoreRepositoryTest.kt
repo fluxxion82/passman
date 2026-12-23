@@ -13,6 +13,7 @@ import ai.passman.platform.transfer.KeystoreTransferService
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.repo.Platform
 import ai.passman.repo.di.KEYSTORE_CACHE
+import ai.passman.domain.base.CoroutinesContextFacade
 import ai.passman.domain.base.DefaultContextFacade
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
@@ -37,8 +38,11 @@ import java.security.KeyStore
 import java.security.SignatureException
 import java.util.Base64
 import java.util.Date
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -51,9 +55,15 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -139,11 +149,12 @@ class LocalKeystoreRepositoryTest {
     private fun repositoryWith(
         client: KeystoreClient,
         userPreferences: UserPreferences = FakePreferences(),
+        contexts: CoroutinesContextFacade = DefaultContextFacade(),
     ) = LocalKeystoreRepository(
         platform = FakePlatform(localDir),
         userPreferences = userPreferences,
         keyStoreClient = client,
-        coroutinesContextFacade = DefaultContextFacade(),
+        coroutinesContextFacade = contexts,
         keystoreTransferService = FakeTransferService(),
     )
 
@@ -1271,6 +1282,179 @@ class LocalKeystoreRepositoryTest {
 
         assertTrue(verified)
         assertEquals(emptyList(), outputNames())
+    }
+
+    @Test
+    fun decryptFile_cancellationDuringWriteLeavesNoOutput() = runBlocking {
+        cancelDuringWrite { decryptRsaFile(encryptedInput()) }
+
+        assertEquals(emptyList(), outputNames())
+    }
+
+    @Test
+    fun encryptFile_cancellationDuringWriteLeavesNoOutput() = runBlocking {
+        val source = File(localDir, "message.txt").apply { writeText("original") }
+
+        cancelDuringWrite {
+            repository.encryptFile(
+                keystoreDir.absolutePath, keystoreName, rsaAlias, rsaPassword, "salt", source.absolutePath,
+            )
+        }
+
+        assertEquals(emptyList(), outputNames())
+    }
+
+    @Test
+    fun decryptFile_cancellationBeforeCallerResumesLeavesNoOutput() = runBlocking {
+        cancelAfterIo(prepare = { encryptedInput() }) { source -> decryptRsaFile(source) }
+
+        assertEquals(emptyList(), outputNames())
+    }
+
+    @Test
+    fun encryptFile_cancellationBeforeCallerResumesLeavesNoOutput() = runBlocking {
+        cancelAfterIo(prepare = { File(localDir, "message.txt").apply { writeText("original") } }) { source ->
+            repository.encryptFile(
+                keystoreDir.absolutePath, keystoreName, rsaAlias, rsaPassword, "salt", source.absolutePath,
+            )
+        }
+
+        assertEquals(emptyList(), outputNames())
+    }
+
+    @Test
+    fun encryptAndSignFile_cancellationBeforeCallerResumesLeavesNoOutput() = runBlocking {
+        cancelAfterIo(prepare = { File(localDir, "message.txt").apply { writeText("original") } }) { source ->
+            repository.encryptAndSignFile(encryptRequest(source))
+        }
+
+        assertEquals(emptyList(), outputNames())
+    }
+
+    @Test
+    fun decryptAndVerifyFile_cancellationBeforeCallerResumesLeavesNoOutput() = runBlocking {
+        cancelAfterIo(prepare = {
+            val source = encryptedInput()
+            decryptRequest(source, signRsaFile(source.absolutePath))
+        }) { request -> repository.decryptAndVerifyFile(request) }
+
+        assertEquals(emptyList(), outputNames())
+    }
+
+    @Test
+    fun decryptFile_cancellationDuringWritePreservesOnlyExistingOutput() = runBlocking {
+        outputDir.mkdirs()
+        val existing = File(outputDir, "message_decrypted.bin").apply { writeText("earlier result") }
+
+        cancelDuringWrite { decryptRsaFile(encryptedInput()) }
+
+        assertEquals("earlier result", existing.readText())
+        assertEquals(listOf(existing.name), outputNames())
+    }
+
+    @Test
+    fun decryptFile_retryAfterCancellationUsesFirstFreeName() = runBlocking {
+        val source = File(localDir, "message.bin")
+        cancelDuringWrite { decryptRsaFile(encryptedInput(source)) }
+
+        val result = assertIs<Outcome.Success<String>>(decryptRsaFile(source))
+
+        assertEquals(listOf("message_decrypted.bin"), outputNames())
+        assertEquals(File(outputDir, "message_decrypted.bin").canonicalPath, result.value)
+        assertEquals("private text", File(result.value).readText())
+    }
+
+    private suspend fun decryptRsaFile(source: File) = repository.decryptFile(
+        keystoreDir.absolutePath, keystoreName, rsaAlias, rsaPassword, "salt", source.absolutePath,
+    )
+
+    private suspend fun cancelDuringWrite(operation: suspend () -> Unit) {
+        lateinit var client: CancellingWriteClient
+        assertFailsWith<CancellationException> {
+            coroutineScope {
+                client = CancellingWriteClient(coroutineContext.job)
+                repository = repositoryWith(client)
+                loadAliases()
+                assertFailsWith<CancellationException> { operation() }
+            }
+        }
+        assertTrue(client.wrote)
+    }
+
+    private class CancellingWriteClient(
+        private val caller: Job,
+        private val delegate: KeystoreClient = JvmKeyStoreClient(),
+    ) : KeystoreClient by delegate {
+        var wrote = false
+            private set
+
+        private fun write(path: String, bytes: ByteArray) {
+            val split = bytes.size / 2
+            File(path).outputStream().use { output ->
+                output.write(bytes, 0, split)
+                caller.cancel()
+                output.write(bytes, split, bytes.size - split)
+            }
+            wrote = true
+        }
+
+        override fun decryptFile(
+            secretKey: Key,
+            cipherFilePath: String,
+            decryptedFilePath: String,
+            cipherIv: String,
+            keyPassword: String,
+        ): Outcome<String> {
+            if (wrote) return delegate.decryptFile(secretKey, cipherFilePath, decryptedFilePath, cipherIv, keyPassword)
+            val ciphertext = File(cipherFilePath).readBytes()
+            write(decryptedFilePath, delegate.decryptBytes(secretKey, ciphertext, cipherIv.encodeToByteArray()))
+            return Outcome.Success(decryptedFilePath)
+        }
+
+        override fun encryptFile(
+            filePath: String,
+            newFilePath: String,
+            publicKey: Key,
+            cipherIv: ByteArray,
+        ): Outcome<EncryptedData> {
+            val encrypted = delegate.encryptBytes(publicKey, File(filePath).readBytes(), cipherIv)
+            write(newFilePath, encrypted.bytes)
+            val nonce = Base64.getEncoder().encodeToString(encrypted.nonce)
+            return Outcome.Success(EncryptedData(newFilePath, nonce))
+        }
+    }
+
+    private suspend fun <T> cancelAfterIo(prepare: suspend () -> T, operation: suspend (T) -> Unit) = coroutineScope {
+        val contexts = object : CoroutinesContextFacade by DefaultContextFacade() {
+            override var io: CoroutineContext = Dispatchers.IO
+        }
+        repository = repositoryWith(JvmKeyStoreClient(), contexts = contexts)
+        loadAliases()
+        val input = prepare()
+
+        val start = CountDownLatch(1)
+        val returned = CountDownLatch(1)
+        contexts.io = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                thread {
+                    start.await()
+                    block.run()
+                    returned.countDown()
+                }
+            }
+        }
+
+        // Let the child suspend before IO can finish, then block the event loop until cancellation.
+        val job = launch(start = CoroutineStart.UNDISPATCHED) {
+            assertFailsWith<CancellationException> { operation(input) }
+        }
+        start.countDown()
+        assertTrue(returned.await(60, TimeUnit.SECONDS), "The IO block did not return")
+        assertTrue(job.isActive)
+        val output = File(outputDir, outputNames().single())
+        assertTrue(output.isFile && output.length() > 0)
+        job.cancelAndJoin()
+        assertTrue(job.isCancelled)
     }
 
     @Test

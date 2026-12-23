@@ -118,8 +118,33 @@ class LocalKeystoreRepository(
 
     private val keystoreDir = "${platform.getLocalPath()}${File.separator}keystore${File.separator}"
 
-    private fun <T : Any> outputFor(sourcePath: String, appendName: String, block: (File) -> Outcome<T>): Outcome<T> =
-        withOutputFile(sourcePath, File(platform.cryptOutputPath(sourcePath)), appendName, block)
+    // Keep the output only on success in the caller, since withContext can discard the result on cancellation.
+    // newOutputFile always creates a fresh name, so deleting this output cannot remove an earlier file.
+    private suspend fun <T : Any> withFileOutput(
+        operation: suspend (report: (File) -> Unit) -> Outcome<T>,
+    ): Outcome<T> {
+        var published: File? = null
+        try {
+            val result = operation { published = it }
+            currentCoroutineContext().ensureActive()
+            if (result.isSuccessful()) published = null
+            return result
+        } finally {
+            published?.let { file ->
+                val removed = catchingCancellable { file.delete() || !file.exists() }.getOrDefault(false)
+                if (!removed) KLogger.e { "failed to delete unreported keystore output" }
+            }
+        }
+    }
+
+    private fun <T : Any> outputFor(
+        sourcePath: String,
+        appendName: String,
+        report: (File) -> Unit,
+        block: (File) -> Outcome<T>,
+    ): Outcome<T> = withOutputFile(sourcePath, File(platform.cryptOutputPath(sourcePath)), appendName) { file ->
+        block(file).also { if (it.isSuccessful()) report(file) }
+    }
 
     /**
      * Run [block] holding `keystore/<userName>/`'s artifact-directory lock.
@@ -625,13 +650,13 @@ class LocalKeystoreRepository(
         keyPassword: String,
         cipherSalt: String,
         filePath: String,
-    ): Outcome<EncryptedData> =
+    ): Outcome<EncryptedData> = withFileOutput { report ->
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
                 withKeyCache { keyCacheManager ->
                     when (val key = encryptionKey(keyCacheManager, keystorePath, keystoreName, keyAlias, keyPassword)) {
                         is Outcome.Success -> {
-                            outputFor(filePath, "encrypted") { newFile ->
+                            outputFor(filePath, "encrypted", report) { newFile ->
                                 keyStoreClient.encryptFile(filePath, newFile.absolutePath, key.value, cipherSalt.encodeToByteArray())
                             }
                         }
@@ -642,6 +667,7 @@ class LocalKeystoreRepository(
                 KLogger.e(it) { "failed to encrypt file" }
             }.getOrNull() ?: Outcome.Error("failed to encrypt file", KeystoreFailure.EncryptFailure)
         }
+    }
 
     override suspend fun decryptText(
         keystorePath: String,
@@ -667,13 +693,13 @@ class LocalKeystoreRepository(
         keyPassword: String,
         cipherSalt: String,
         filePath: String
-    ): Outcome<String> =
+    ): Outcome<String> = withFileOutput { report ->
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
                 withKeyCache { keyCacheManager ->
                     when (val r = unwrapPrivateKey(keyCacheManager, keyAlias, keyPassword)) {
                         is Outcome.Success -> {
-                            outputFor(filePath, "decrypted") { newFile ->
+                            outputFor(filePath, "decrypted", report) { newFile ->
                                 keyStoreClient.decryptFile(r.value, cipherFilePath = filePath, newFile.absolutePath, cipherSalt, keyPassword)
                             }
                         }
@@ -684,6 +710,7 @@ class LocalKeystoreRepository(
                 KLogger.e(it) { "failed to decrypt file" }
             }.getOrNull() ?: Outcome.Error("failed to decrypt file", KeystoreFailure.DecryptFailure)
         }
+    }
 
     override suspend fun signText(
         keystorePath: String,
@@ -854,9 +881,9 @@ class LocalKeystoreRepository(
         action: CryptAction,
         published: (T, File) -> T,
         block: (Key, PrivateKey, ByteArray, File) -> Outcome<T>,
-    ): Outcome<T> {
+    ): Outcome<T> = withFileOutput { report ->
         val signing = action == CryptAction.ENCRYPT_AND_SIGN
-        return signatureOperation(signing, isFile = true) { cache ->
+        signatureOperation(signing, isFile = true) { cache ->
             val cached = cache.getKey(alias, name, path)
                 ?: return@signatureOperation Outcome.Error("Could not find the key.", KeystoreFailure.KeyNotFound)
             val privateKey = when (val result = rsaPrivateKey(cache, alias, password, action)) {
@@ -879,7 +906,7 @@ class LocalKeystoreRepository(
                     File(platform.cryptOutputPath(filePath)),
                     if (signing) "encrypted" else "decrypted",
                     isCurrent = { run.isActive },
-                    published = published,
+                    published = { result, file -> published(result, file).also { report(file) } },
                 ) { staging -> block(publicKey, privateKey, input, staging) }
             }.getOrElse { failure ->
                 if (failure !is IOException && failure !is SecurityException) throw failure
