@@ -104,13 +104,13 @@ fun PassMan(
     // The idle lock is observed here, at the navigation root, because it can fire from any screen.
     // The vault is already locked by the time this arrives — `IdleSessionLock` has logged the
     // session out — so this is only the UI catching up with a decision the domain already made.
-    // The whole back stack goes with it: leaving Home underneath would let Back walk into a screen
-    // whose session no longer exists.
+    // Login already removed the start destination (the onboarding graph). The root graph is
+    // always on the stack, so popping through it keeps Back from returning to Home.
     val sessionLock: SessionLockViewModel = koinViewModel()
     LaunchedEffect(navController) {
         sessionLock.locks.collect {
             navController.navigate(Login) {
-                popUpTo(navController.graph.startDestinationId) { inclusive = true }
+                popUpTo(navController.graph.id) { inclusive = true }
             }
         }
     }
