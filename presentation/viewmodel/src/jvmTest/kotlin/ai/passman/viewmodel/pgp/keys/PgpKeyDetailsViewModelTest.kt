@@ -1,6 +1,7 @@
 package ai.passman.viewmodel.pgp.keys
 
 import ai.passman.domain.base.model.Outcome
+import ai.passman.domain.pgp.CreatePublicKeyFile
 import ai.passman.domain.pgp.ExportPgpPrivateKey
 import ai.passman.domain.pgp.GetPgpKey
 import ai.passman.domain.pgp.GetPgpPublicKeyPath
@@ -23,6 +24,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -40,6 +42,7 @@ import kotlinx.coroutines.test.setMain
 class PgpKeyDetailsViewModelTest {
     private val getPgpKey: GetPgpKey = mockk(relaxed = true)
     private val getPgpPublicKeyPath: GetPgpPublicKeyPath = mockk(relaxed = true)
+    private val createPublicKeyFile: CreatePublicKeyFile = mockk()
     private val exportPgpPrivateKey: ExportPgpPrivateKey = mockk(relaxed = true)
     private val shareFile: ShareFile = mockk(relaxed = true)
     private val pgpEventPersistence: PgpEventPersistence = mockk()
@@ -60,6 +63,7 @@ class PgpKeyDetailsViewModelTest {
         keyId = 42L,
         getPgpKey = getPgpKey,
         getPgpPublicKeyPath = getPgpPublicKeyPath,
+        createPublicKeyFile = createPublicKeyFile,
         exportPgpPrivateKey = exportPgpPrivateKey,
         shareFile = shareFile,
         pgpEventPersistence = pgpEventPersistence,
@@ -90,6 +94,21 @@ class PgpKeyDetailsViewModelTest {
                 type = PgpKeyType.Secret,
             ),
         )
+    }
+
+    @Test
+    fun `two taps create one public file and a failure is reported`() = runTest {
+        coEvery { getPgpKey.invoke(42L) } returns keyPair().copy(hasPublicKeyFile = false)
+        val result = CompletableDeferred<Outcome<Unit>>()
+        coEvery { createPublicKeyFile.invoke(42L) } coAnswers { result.await() }
+        val vm = newVm()
+
+        vm.onCreatePublicKeyFile()
+        vm.onCreatePublicKeyFile()
+        result.complete(Outcome.Error("Disk full", PgpFailure.GeneralPgpError("Disk full")))
+
+        coVerify(exactly = 1) { createPublicKeyFile.invoke(42L) }
+        assertEquals("Disk full", vm.userMessages.tryReceive().getOrNull(), "the failure must reach the user")
     }
 
     @Test

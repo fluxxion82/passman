@@ -9,6 +9,7 @@ import ai.passman.pgp.utils.PgpKeys
 import ai.passman.crypto.io.ArtifactDirectoryLock
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.platform.transfer.PgpTransferService
+import ai.passman.crypto.io.DurableFiles
 import ai.passman.crypto.io.DurableWriter
 import ai.passman.domain.pgp.model.PgpKeyAlgorithm
 import ai.passman.repo.Platform
@@ -18,6 +19,7 @@ import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.domain.pgp.model.PgpKey
+import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.PgpKeyType
 import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.domain.pgp.model.PgpVerifiedText
@@ -37,6 +39,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertContentEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
@@ -328,16 +331,8 @@ class LocalPgpRepositoryTest {
     }
 
     /**
-     * #6, the site the backlog row missed. `createPgpKey` writes its rings through `PgpKeys`
-     * directly, so `PgpClient`'s own injectable writer does not reach it — and it is reachable
-     * straight from the create-key screen.
-     *
-     * Asserted on the **fresh-ring** branch and by the secret file's *absence*. The existing-ring
-     * branch re-encodes the same ring, so a successful truncating write reproduces it byte for byte
-     * and every content assertion passes either way; and the outcome alone does not discriminate
-     * either, because the public write would still fail and turn the result into an error regardless
-     * of what the secret write did. Absence is the only thing that differs: with the durable path
-     * nothing is published, with a truncating one the file is there.
+     * Creation writes through PgpKeys directly. A failure outcome alone would also pass if a
+     * truncating secret write succeeded and only the subsequent public write used the writer.
      */
     @Test
     fun createPgpKey_publishesNoSecretRingWhenTheWriteFails() = runBlocking<Unit> {
@@ -367,6 +362,386 @@ class LocalPgpRepositoryTest {
             File(pgpUserDir, "fresh_secret_ring.asc").exists(),
             "a half-written secret ring must never be published",
         )
+    }
+
+    private fun removeFixtureFiles() {
+        check(secretRingFile.delete())
+        check(publicRingFile.delete())
+    }
+
+    private suspend fun LocalPgpRepository.createEd25519Key(name: String) = createPgpKey(
+        name = name,
+        email = "alice@example.com",
+        password = "test-password",
+        algorithm = PgpKeyAlgorithm.ED25519,
+        length = 256,
+        expiration = 0,
+    )
+
+    private suspend fun assertAddedKey(name: String, previous: List<PgpKeyPair> = emptyList()) {
+        val keys = repository.getKeys()
+        val oldFingerprints = previous.map { it.publicKey.fingerprint }
+        val fingerprints = keys.map { it.publicKey.fingerprint }.toSet()
+        assertEquals(previous.size + 1, fingerprints.size, "creation must add a distinct fingerprint")
+        assertEquals(fingerprints.size, keys.size, "each fingerprint must be listed once")
+        assertTrue(fingerprints.containsAll(oldFingerprints), "all previous fingerprints must remain listed")
+        val added = keys.single { it.publicKey.fingerprint !in oldFingerprints }
+        val userId = assertNotNull(added.publicKey.userIds.singleOrNull(), "the new key must have one user ID")
+        assertEquals(name, userId.name, "the user ID must keep the supplied name")
+        assertEquals("alice@example.com", userId.email, "the user ID must keep the supplied email")
+        val secret = assertNotNull(added.secretKey, "the new key must have a secret ring")
+        assertEquals(added.publicKey.fingerprint, secret.fingerprint, "the new rings must belong to the same key")
+
+        // A secret ring alone also produces a public entry in the listing.
+        val files = setOf(File(added.publicKey.path), File(secret.path))
+        assertEquals(2, files.size, "the new key must have separate public and secret files")
+        assertTrue(files.all { it.isFile && it.parentFile == pgpUserDir }, "both rings must be direct account files")
+        val oldFiles = previous.flatMap { listOfNotNull(it.publicKey.path, it.secretKey?.path) }.map { File(it) }
+        assertEquals(files, pgpUserDir.listFiles()!!.toSet() - oldFiles, "only the new pair may be added")
+    }
+
+    @Test
+    fun createPgpKey_keepsASlashInTheUserIdWithoutCreatingASubdirectory() = runBlocking {
+        removeFixtureFiles()
+
+        assertIs<Outcome.Success<String>>(repository.createEd25519Key("A/B"), "a slash is valid in a user ID")
+
+        assertFalse(pgpUserDir.listFiles()!!.any { it.isDirectory }, "a slash must not create a subdirectory")
+        assertAddedKey("A/B")
+    }
+
+    @Test
+    fun createPgpKey_keepsFilesInsideTheAccountForAParentPath() = runBlocking {
+        removeFixtureFiles()
+        val root = File(localDir, "pgp")
+        fun outsideAccount() = root.walkTopDown().onEnter { it != pgpUserDir }.toSet()
+        // The first lock acquisition creates a persistent sibling of the account directory.
+        ArtifactDirectoryLock.withLock(pgpUserDir) {}
+        val before = outsideAccount()
+
+        assertIs<Outcome.Success<String>>(repository.createEd25519Key("../x"), "the name ../x must be accepted")
+
+        assertEquals(before, outsideAccount(), "creation must not add anything outside the account directory")
+        assertAddedKey("../x")
+    }
+
+    @Test
+    fun createPgpKey_preservesAnImportedPublicRingWithTheSameName() = runBlocking {
+        removeFixtureFiles()
+        val imported = File(pgpUserDir, "Alice_public_ring.asc")
+        val bytes = publicRing.encoded
+        imported.writeBytes(bytes)
+        val before = repository.getKeys()
+        assertEquals(1, before.size, "the imported certificate must be listed")
+        assertNull(before.single().secretKey, "the imported certificate must be public only")
+
+        assertIs<Outcome.Success<String>>(repository.createEd25519Key("Alice"), "a public file must not block creation")
+
+        assertTrue(bytes.contentEquals(imported.readBytes()), "creation must preserve the imported public ring")
+        assertAddedKey("Alice", before)
+    }
+
+    @Test
+    fun createPgpKey_preservesBothMultiRingFilesWithTheSameName() = runBlocking {
+        removeFixtureFiles()
+        val other = PgpKeys.createPgpKeyRingGenerator(
+            userId = "Other <other@example.com>",
+            algorithm = EDDSA,
+            length = 256,
+            expirationInSeconds = 0,
+            password = "other-password",
+            s2kCount = 0x60,
+        )
+        val secrets = File(pgpUserDir, "Alice_secret_ring.asc")
+        val certificates = File(pgpUserDir, "Alice_public_ring.asc")
+        secrets.outputStream().use { out ->
+            ArmoredOutputStream(out).use {
+                secretRing.encode(it)
+                other.generateSecretKeyRing().encode(it)
+            }
+        }
+        certificates.outputStream().use { out ->
+            ArmoredOutputStream(out).use {
+                publicRing.encode(it)
+                other.generatePublicKeyRing().encode(it)
+            }
+        }
+        val secretBytes = secrets.readBytes()
+        val publicBytes = certificates.readBytes()
+        val before = repository.getKeys()
+        assertEquals(2, before.size, "both original keys must be listed")
+
+        assertIs<Outcome.Success<String>>(repository.createEd25519Key("Alice"), "two occupied files must not block creation")
+
+        assertTrue(secretBytes.contentEquals(secrets.readBytes()), "creation must preserve both secret rings")
+        assertTrue(publicBytes.contentEquals(certificates.readBytes()), "creation must preserve both public rings")
+        assertAddedKey("Alice", before)
+    }
+
+    @Test
+    fun createPgpKey_leavesASecretOnlyImportUnpaired() = runBlocking {
+        removeFixtureFiles()
+        val imported = File(pgpUserDir, "Alice_secret_ring.asc")
+        val bytes = secretRing.encoded
+        imported.writeBytes(bytes)
+        val before = repository.getKeys()
+        assertNotNull(before.singleOrNull()?.secretKey, "the secret-only import must be listed")
+
+        assertIs<Outcome.Success<String>>(repository.createEd25519Key("Alice"), "a secret-only import must not block creation")
+
+        assertTrue(bytes.contentEquals(imported.readBytes()), "creation must preserve the imported secret ring")
+        assertFalse(File(pgpUserDir, "Alice_public_ring.asc").exists(), "creation must not pair an import by name")
+        assertAddedKey("Alice", before)
+    }
+
+    private suspend fun interruptAfterSecretWrite(): PgpKey {
+        removeFixtureFiles()
+        val writer = object : DurableWriter {
+            var writes = 0
+            override fun write(target: File, onTempCreated: (File) -> Unit, block: (java.io.OutputStream) -> Unit) {
+                if (++writes == 2) error("disk full")
+                DurableFiles.write(target, onTempCreated, block)
+            }
+        }
+        val failing = LocalPgpRepository(
+            platform = FakePlatform(localDir),
+            coroutinesContextFacade = DefaultContextFacade(),
+            pgpClient = PgpClient(),
+            userPreferences = userPreferences,
+            pgpTransferService = FakeTransferService(),
+            pgpPreferences = pgpPreferences,
+            durable = writer,
+        )
+
+        val failure = assertIs<Outcome.Error>(failing.createEd25519Key("Alice"), "a failed public write must be reported")
+        assertEquals(PgpFailure.PublicKeyFileNotWritten, failure.cause, "a published secret needs a distinct failure")
+        assertEquals(2, writer.writes, "the failure must occur on the second write")
+        val key = assertNotNull(repository.getKeys().singleOrNull(), "the interrupted key must be listed")
+        assertFalse(key.hasPublicKeyFile, "a synthesized certificate is not a public file")
+        val secret = assertNotNull(key.secretKey, "the published secret must survive")
+        assertEquals(listOf(File(secret.path)), pgpUserDir.listFiles()!!.toList(), "only the secret should be published")
+        return secret
+    }
+
+    @Test
+    fun createPgpKey_canRetryAfterThePublicWriteFails() = runBlocking {
+        val file = File(interruptAfterSecretWrite().path)
+        val bytes = file.readBytes()
+
+        assertIs<Outcome.Success<String>>(repository.createEd25519Key("Alice"), "creation must succeed after interruption")
+        assertTrue(bytes.contentEquals(file.readBytes()), "retrying must preserve the previously published secret ring")
+    }
+
+    @Test
+    fun createPgpKey_allocatesDistinctPairsForTheSameNameAndEmail() = runBlocking {
+        removeFixtureFiles()
+        val first = assertIs<Outcome.Success<String>>(repository.createEd25519Key("Alice"), "the first creation must succeed")
+        assertEquals("Alice", first.value, "an available name must be returned unchanged")
+        assertAddedKey("Alice")
+        val before = repository.getKeys()
+
+        val second = assertIs<Outcome.Success<String>>(repository.createEd25519Key("Alice"), "the user ID must be reusable")
+
+        assertEquals("Alice-2", second.value, "the second creation must return the next available name")
+        assertAddedKey("Alice", before)
+        assertEquals(4, pgpUserDir.listFiles()!!.size, "two creations must leave four files")
+    }
+
+    @Test
+    fun pgpStorageBaseName_keepsOrdinaryNamesAndBoundsSafeComponents() {
+        for (name in listOf("Alice", "Renée Lee", "A.B-2", "田中")) {
+            assertEquals(name, pgpStorageBaseName(name), "an ordinary name must be kept verbatim")
+        }
+        assertEquals("A_B", pgpStorageBaseName("A/B"), "slashes must not create nested paths")
+        assertEquals("key", pgpStorageBaseName(".."), "a parent component needs a fallback")
+        assertEquals("key", pgpStorageBaseName(""), "an empty name needs a fallback")
+        assertEquals("_CON", pgpStorageBaseName("CON."), "a trimmed device name must be safe on Windows")
+        assertEquals("Alice", pgpStorageBaseName(" . .Alice. . "), "leading and trailing spaces and dots must go")
+        for (char in "\\<>:\"|?*\u0000\u007f\u0085\uD800\uDC00") {
+            assertEquals("a_b", pgpStorageBaseName("a${char}b"), "invalid characters must be replaced individually")
+        }
+        assertEquals("a_b", pgpStorageBaseName("a🔑b"), "each supplementary code point must become one underscore")
+        assertEquals("猫".repeat(66), pgpStorageBaseName("猫".repeat(300)), "the 200-byte cap must keep whole characters")
+    }
+
+    @Test
+    fun createPgpKey_stagesBothRingsForALongNameWithSupplementaryCharacters() = runBlocking {
+        removeFixtureFiles()
+        val name = "猫" + "🔑".repeat(300)
+
+        val result = repository.createEd25519Key(name)
+
+        val created = assertIs<Outcome.Success<String>>(result, "the durable writer must publish both rings")
+        assertEquals("猫" + "_".repeat(197), created.value, "the storage name must fit in 200 UTF-8 bytes")
+        assertAddedKey(name)
+    }
+
+    @Test
+    fun createPgpKey_skipsOccupiedDirectoryEntries() = runBlocking {
+        removeFixtureFiles()
+        val directory = File(pgpUserDir, "Alice_secret_ring.asc")
+        check(directory.mkdir())
+        val occupied = File(pgpUserDir, "Alice-2_public_ring.asc")
+        if (File.separatorChar == '\\') {
+            check(occupied.mkdir())
+        } else {
+            Files.createSymbolicLink(occupied.toPath(), File(pgpUserDir, "missing").toPath())
+        }
+
+        val created = assertIs<Outcome.Success<String>>(repository.createEd25519Key("Alice"), "occupied names must be skipped")
+
+        assertEquals("Alice-3", created.value, "either occupied half must reserve its pair")
+        assertTrue(directory.isDirectory, "creation must preserve a directory at the secret path")
+        assertTrue(occupied.isDirectory || Files.isSymbolicLink(occupied.toPath()), "creation must preserve the public entry")
+        assertTrue(File(pgpUserDir, "Alice-3_secret_ring.asc").isFile, "the secret must use the allocated name")
+        assertTrue(File(pgpUserDir, "Alice-3_public_ring.asc").isFile, "the public file must use the allocated name")
+    }
+
+    @Test
+    fun createPublicKeyFile_makesAnInterruptedKeyExportable() = runBlocking {
+        val secret = interruptAfterSecretWrite()
+        val file = File(secret.path)
+        val before = file.readBytes()
+        val ring = PgpKeys.loadSecretKeyRing(secret.path)
+        assertIs<Outcome.Error>(repository.exportPublicKey(secret.keyId), "a secret alone must not be exported")
+
+        val result = repository.createPublicKeyFile(secret.keyId)
+
+        assertIs<Outcome.Success<Unit>>(result, "explicit recovery must publish the missing public ring")
+        assertTrue(file.readBytes().contentEquals(before), "recovery must leave the secret file unchanged")
+        val pair = repository.getKeys().single()
+        assertTrue(pair.hasPublicKeyFile, "the recovered key must have a real public file")
+        assertEquals("Alice_public_ring.asc", pair.publicKey.fileName, "recovery must use the available sibling")
+        val export = repository.exportPublicKey(secret.keyId)
+        val path = assertIs<Outcome.Success<String>>(export, "the recovered certificate must be exportable").value
+        val exported = PgpKeys.loadPublicKeyRing(path)
+        assertEquals(
+            ring.publicKeys.asSequence().map { it.fingerprint.toList() }.toList(),
+            exported.publicKeys.asSequence().map { it.fingerprint.toList() }.toList(),
+            "the export must contain the primary key and every subkey of the published secret",
+        )
+    }
+
+    @Test
+    fun createPublicKeyFile_allocatesASafeNameForAnImportedSecret() = runBlocking {
+        removeFixtureFiles()
+        val prefix = "a".repeat(63)
+        val secret = File(pgpUserDir, prefix + "🔑_secret_ring.asc")
+        val bytes = secretRing.encoded
+        secret.writeBytes(bytes)
+
+        val result = repository.createPublicKeyFile(secretRing.publicKey.keyID)
+
+        assertIs<Outcome.Success<Unit>>(result, "a surrogate pair at the staging cutoff must not block recovery")
+        assertTrue(secret.readBytes().contentEquals(bytes), "recovery must leave the imported secret unchanged")
+        val pair = assertNotNull(repository.getKeys().singleOrNull(), "both files must be listed as one key")
+        assertEquals(secret.absolutePath, pair.secretKey?.path, "the pair must retain the original secret path")
+        assertTrue(pair.hasPublicKeyFile, "the recovered key must have a real public file")
+        assertEquals(prefix + "__public_ring.asc", pair.publicKey.fileName, "recovery must allocate a safe public name")
+    }
+
+    @Test
+    fun createPublicKeyFile_pairsByFingerprintWhenTheNamesMatchButTheKeysDiffer() = runBlocking {
+        removeFixtureFiles()
+        val other = PgpKeys.createPgpKeyRingGenerator(
+            userId = "Other <other@example.com>",
+            algorithm = EDDSA,
+            length = 256,
+            expirationInSeconds = 0,
+            password = "other-password",
+            s2kCount = 0x60,
+        ).generatePublicKeyRing()
+        val secret = File(pgpUserDir, "Alice_secret_ring.asc").apply { writeBytes(secretRing.encoded) }
+        val certificate = File(pgpUserDir, "Alice_public_ring.asc").apply { writeBytes(other.encoded) }
+        val keys = repository.getKeys()
+        assertEquals(2, keys.size, "a matching file name must not merge unrelated keys")
+        val x = keys.single { it.publicKey.keyId == secretRing.publicKey.keyID }
+        val y = keys.single { it.publicKey.keyId == other.publicKey.keyID }
+        assertNotNull(x.secretKey, "the secret must stay with its own fingerprint")
+        assertFalse(x.hasPublicKeyFile, "an unrelated certificate cannot complete the pair")
+        assertNull(y.secretKey, "the other certificate must remain public only")
+        assertTrue(y.hasPublicKeyFile, "the public-only key has a real public ring")
+
+        val result = repository.createPublicKeyFile(x.publicKey.keyId)
+
+        assertIs<Outcome.Success<Unit>>(result, "a mismatched sibling must not block recovery")
+        assertTrue(secret.readBytes().contentEquals(secretRing.encoded), "the original secret must be unchanged")
+        assertTrue(certificate.readBytes().contentEquals(other.encoded), "the unrelated public key must be unchanged")
+        val created = File(pgpUserDir, "Alice-2_public_ring.asc")
+        assertEquals(setOf(secret, certificate, created), pgpUserDir.listFiles()!!.toSet(), "only a new public file may be added")
+        assertOnlyPublicRing(created.readBytes())
+        val recovered = repository.getKey(x.publicKey.keyId)
+        assertEquals(created.absolutePath, recovered?.publicKey?.path, "the new certificate must pair with the secret")
+    }
+
+    @Test
+    fun createPublicKeyFile_selectsTheRequestedRingAndKeepsPublicOnlySubkeys() = runBlocking<Unit> {
+        removeFixtureFiles()
+        val first = PgpKeys.createPgpKeyRingGenerator(
+            userId = "First <first@example.com>",
+            algorithm = EDDSA,
+            length = 256,
+            expirationInSeconds = 0,
+            password = "first-password",
+            s2kCount = 0x60,
+        ).generateSecretKeyRing()
+        val subkey = publicRing.publicKeys.asSequence().first { !it.isMasterKey }
+        val bytes = first.encoded + secretRing.secretKey.encoded + subkey.encoded
+        val collection = File(pgpUserDir, "collection.pgp").apply { writeBytes(bytes) }
+
+        val result = repository.createPublicKeyFile(secretRing.publicKey.keyID)
+
+        assertIs<Outcome.Success<Unit>>(result, "a collection must allow recovery by fingerprint")
+        assertTrue(bytes.contentEquals(collection.readBytes()), "the secret collection must remain intact")
+        val recovered = assertOnlyPublicRing(File(pgpUserDir, "collection_public_ring.asc").readBytes())
+        assertNotNull(recovered.getPublicKey(subkey.fingerprint), "the public-only subkey must survive recovery")
+    }
+
+    @Test
+    fun createPublicKeyFile_refusesExistingCertificatesWithOrWithoutASecret() = runBlocking {
+        for (withSecret in listOf(true, false)) {
+            if (!withSecret) check(secretRingFile.delete())
+            val before = pgpUserDir.listFiles()!!.associateWith { it.readBytes() }
+
+            val result = repository.createPublicKeyFile(publicRing.publicKey.keyID)
+
+            assertIs<Outcome.Error>(result, "a key with a real certificate must refuse recovery")
+            assertEquals(before.keys, pgpUserDir.listFiles()!!.toSet(), "refusal must not add or remove any files")
+            for ((file, bytes) in before) {
+                assertTrue(bytes.contentEquals(file.readBytes()), "refusal must leave ${file.name} unchanged")
+            }
+        }
+    }
+
+    @Test
+    fun createPublicKeyFile_refusesAnUnsupportedSubkey() = runBlocking {
+        check(publicRingFile.delete())
+        secretRingFile.writeBytes(secretRing.encoded + unknownAlgorithmSubkeyPacket())
+
+        val result = repository.createPublicKeyFile(secretRing.publicKey.keyID)
+
+        val failure = assertIs<Outcome.Error>(result, "recovery must refuse a certificate it cannot fully read")
+        assertIs<PgpFailure.UnsupportedKeyAlgorithm>(failure.cause, "the unsupported algorithm must be reported")
+        assertFalse(publicRingFile.exists(), "recovery must not publish an incomplete certificate")
+    }
+
+    @Test
+    fun getKeys_listsExportsAndDeletesExistingKeysWithUnusualFileNames() = runBlocking {
+        removeFixtureFiles()
+        val names = mutableListOf(" leading space.asc", "a".repeat(220) + ".asc")
+        if (File.separatorChar != '\\') names += listOf("trailing.", "with:colon.asc")
+        for (name in names) {
+            val file = File(pgpUserDir, name)
+            file.writeBytes(publicRing.encoded)
+
+            val listed = repository.getKeys().singleOrNull()?.publicKey
+            assertEquals(file.absolutePath, listed?.path, "listing must keep the existing path for '$name'")
+            val exported = repository.exportPublicKey(publicRing.publicKey.keyID)
+            val path = assertIs<Outcome.Success<String>>(exported, "public export must accept '$name'").value
+            assertOnlyPublicRing(File(path).readBytes())
+            assertIs<Outcome.Success<Unit>>(repository.deletePgpKey(publicRing.publicKey.keyID), "delete must accept '$name'")
+            assertFalse(file.exists(), "delete must remove '$name' from the account")
+        }
     }
 
     /**
@@ -1275,6 +1650,14 @@ class LocalPgpRepositoryTest {
     fun deletePgpKey_takesTheArtifactLock() {
         val keyId = runBlocking { repository.getKeys().single().publicKey.keyId }
         assertHoldsArtifactLockWhileRunning("deletePgpKey") { repository.deletePgpKey(keyId) }
+    }
+
+    @Test
+    fun createPublicKeyFile_takesTheArtifactLock() {
+        check(publicRingFile.delete())
+        assertHoldsArtifactLockWhileRunning("createPublicKeyFile") {
+            repository.createPublicKeyFile(secretRing.publicKey.keyID)
+        }
     }
 
     @Test

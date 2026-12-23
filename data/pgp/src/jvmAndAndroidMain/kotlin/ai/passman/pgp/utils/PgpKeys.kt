@@ -447,10 +447,8 @@ object PgpKeys {
     /**
      * Publish a secret key ring durably.
      *
-     * Was a plain truncating `FileOutputStream`, so a throw or a power cut part-way left a partial
-     * secret key file where the only copy had been. Reached from the create-key screen through
-     * `LocalPgpRepository.createKey`, on both its fresh-ring and existing-ring branches — which is why
-     * `PgpClient`'s own injectable writer does not cover it and [durable] is a parameter here.
+     * `LocalPgpRepository.createPgpKey` calls this directly, so it supplies [durable] independently
+     * of the writer used by `PgpClient`.
      *
      * The armored stream is closed **inside** the block: `ArmoredOutputStream` writes its CRC and
      * `-----END-----` footer on `close()`, not on `flush()`, so publishing before that close would

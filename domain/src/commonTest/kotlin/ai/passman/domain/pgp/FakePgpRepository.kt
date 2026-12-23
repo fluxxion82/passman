@@ -33,6 +33,7 @@ class FakePgpRepository(
     private val importDeveloperKey: (force: Boolean) -> Outcome<Boolean> = { unsupported("importBundledDeveloperKey") },
     private val keys: suspend () -> List<PgpKeyPair> = { unsupported("getKeys") },
     private val keyCreate: (name: String) -> Outcome<String> = { unsupported("createPgpKey") },
+    private val publicKeyFileCreate: (Long) -> Outcome<Unit> = { unsupported("createPublicKeyFile") },
     private val keyImport: (path: String) -> Outcome<Unit> = { unsupported("importPgpFile") },
     private val passwordChange: (oldPassword: String) -> Outcome<Unit> = { unsupported("changeKeyPassword") },
     private val subKeyAdd: (algorithm: PgpKeyAlgorithm) -> Outcome<Unit> = { unsupported("addSubKey") },
@@ -88,6 +89,7 @@ class FakePgpRepository(
     override suspend fun getPreferredSigningKeyFingerprint(): String? = getPreferredSigningKey()
     override suspend fun setPreferredSigningKeyFingerprint(fingerprint: String) = setPreferredSigningKey(fingerprint)
     override suspend fun exportPublicKey(keyId: Long): Outcome<String> = unsupported("exportPublicKey")
+    override suspend fun createPublicKeyFile(keyId: Long): Outcome<Unit> = publicKeyFileCreate(keyId)
     override suspend fun getSecretKeyPath(keyId: Long, passphrase: String): Outcome<String> =
         unsupported("getSecretKeyPath")
     override suspend fun createPgpKey(

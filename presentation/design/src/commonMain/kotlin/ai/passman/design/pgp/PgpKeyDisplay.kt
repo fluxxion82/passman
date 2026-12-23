@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -50,6 +52,7 @@ fun PgpKeyDisplay(
     onChangeExpirationDateSub: (Int) -> Unit,
     onChangePassword: () -> Unit,
     onShareKeyClick: () -> Unit,
+    onCreatePublicKeyFile: () -> Unit,
     onExportPrivateKey: () -> Unit,
     onDeleteKeyClick: () -> Unit,
 ) {
@@ -94,6 +97,7 @@ fun PgpKeyDisplay(
                     onChangeExpirationDate = onChangeExpirationDate,
                     onChangePassword = onChangePassword,
                     onShareKeyClick = onShareKeyClick,
+                    onCreatePublicKeyFile = onCreatePublicKeyFile,
                     onExportPrivateKey = onExportPrivateKey,
                     onDeleteKeyClick = onDeleteKeyClick,
                 )
@@ -124,54 +128,55 @@ fun PgpKeyDetails(
     onChangeExpirationDate: () -> Unit,
     onChangePassword: () -> Unit,
     onShareKeyClick:() -> Unit,
+    onCreatePublicKeyFile: () -> Unit,
     onExportPrivateKey: () -> Unit,
     onDeleteKeyClick: () -> Unit,
 ) {
     Column(modifier = Modifier.padding(16.dp)) {
-        pgpKeyPair.publicKey.fileName.takeIf { it.isNotBlank() }?.let { fileName ->
-            Text(
-                text = fileName,
-                style = MaterialTheme.typography.titleMedium,
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            // horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column {
-                // name, email
-                // type: Sec and pub, or pub
-                Text("Key Type: ${when {
-                    pgpKeyPair.secretKey != null -> "Sec/Pub"
-                    pgpKeyPair.secretKey == null -> "Pub"
-                    else -> error("not supported")
-                }}")
-                Text("Key ID: ${longToHex(pgpKeyPair.publicKey.keyId).takeLast(8)}")
-                Text("Algorithm: ${pgpKeyPair.publicKey.algorithm}")
-                Text("Bit Strength: ${pgpKeyPair.publicKey.bitStrength}")
-                Text("Creation Time: ${formatDate(pgpKeyPair.publicKey.creationTime)}")
-                pgpKeyPair.publicKey.expirationTime?.let { expirationTime ->
-                    Text("Expiration Time: ${formatDate(expirationTime)}")
-                }
-                // Text("User IDs: ${key.userIds.joinToString()}")
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            pgpKeyPair.publicKey.fileName.takeIf { it.isNotBlank() }?.let { fileName ->
+                Text(
+                    text = fileName,
+                    style = MaterialTheme.typography.titleMedium,
+                )
                 Spacer(modifier = Modifier.height(8.dp))
-                Text("Fingerprint: ${pgpKeyPair.publicKey.fingerprint}")
             }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                // horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    // name, email
+                    // type: Sec and pub, or pub
+                    Text("Key Type: ${when {
+                        pgpKeyPair.secretKey != null -> "Sec/Pub"
+                        pgpKeyPair.secretKey == null -> "Pub"
+                        else -> error("not supported")
+                    }}")
+                    Text("Key ID: ${longToHex(pgpKeyPair.publicKey.keyId).takeLast(8)}")
+                    Text("Algorithm: ${pgpKeyPair.publicKey.algorithm}")
+                    Text("Bit Strength: ${pgpKeyPair.publicKey.bitStrength}")
+                    Text("Creation Time: ${formatDate(pgpKeyPair.publicKey.creationTime)}")
+                    pgpKeyPair.publicKey.expirationTime?.let { expirationTime ->
+                        Text("Expiration Time: ${formatDate(expirationTime)}")
+                    }
+                    // Text("User IDs: ${key.userIds.joinToString()}")
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Fingerprint: ${pgpKeyPair.publicKey.fingerprint}")
+                }
+            }
+
+            Icon(
+                imageVector = if (pgpKeyPair.publicKey.isRevoked) Icons.Filled.Warning else Icons.Filled.Check,
+                contentDescription = if (pgpKeyPair.publicKey.isRevoked) "Revoked" else "Active",
+                tint = if (pgpKeyPair.publicKey.isRevoked) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.passmanColors.success
+                },
+                modifier = Modifier.align(Alignment.End),
+            )
         }
-
-        Icon(
-            imageVector = if (pgpKeyPair.publicKey.isRevoked) Icons.Filled.Warning else Icons.Filled.Check,
-            contentDescription = if (pgpKeyPair.publicKey.isRevoked) "Revoked" else "Active",
-            tint = if (pgpKeyPair.publicKey.isRevoked) {
-                MaterialTheme.colorScheme.error
-            } else {
-                MaterialTheme.passmanColors.success
-            },
-            modifier = Modifier.align(Alignment.End),
-        )
-
-        Spacer(modifier = Modifier.weight(1f))
 
         KeyDetailsActionRow(
             onToolsClicked = onToolsClicked,
@@ -184,6 +189,14 @@ fun PgpKeyDetails(
         // Deliberately separate from the Share icon: Share only ever emits the public ring,
         // export is its own guarded flow and exists only when a secret key is present.
         if (pgpKeyPair.secretKey != null) {
+            if (!pgpKeyPair.hasPublicKeyFile) {
+                TextButton(
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                    onClick = onCreatePublicKeyFile,
+                ) {
+                    Text("Create public key file")
+                }
+            }
             TextButton(
                 modifier = Modifier.align(Alignment.CenterHorizontally),
                 onClick = onExportPrivateKey,

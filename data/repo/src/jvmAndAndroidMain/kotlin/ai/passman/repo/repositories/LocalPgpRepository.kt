@@ -46,6 +46,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -73,6 +74,8 @@ import org.bouncycastle.util.io.Streams
 
 private const val MAX_PUBLIC_KEY_FILE_BYTES = 8 * 1024 * 1024
 private const val PUBLIC_EXPORT_LIFETIME_MS = 24L * 60 * 60 * 1000
+private const val SECRET_RING_SUFFIX = "_secret_ring.asc"
+private const val PUBLIC_RING_SUFFIX = "_public_ring.asc"
 
 internal class LocalPgpRepository(
     private val platform: Platform,
@@ -178,7 +181,7 @@ internal class LocalPgpRepository(
                 val canSign = catchingCancellable {
                     PgpKeys.readSecretKey(PgpKeyRef(secretKey.path, publicKey.fingerprint), certificates)
                 }.isSuccess
-                pairedKeys.add(PgpKeyPair(publicKey, secretKey, canSign = canSign))
+                pairedKeys.add(PgpKeyPair(publicKey, secretKey, canSign = canSign, hasPublicKeyFile = entry.fromPublicRing))
             } ?: pairedKeys.add(PgpKeyPair(publicKey = publicKey, secretKey = null))
         }
 
@@ -467,61 +470,108 @@ internal class LocalPgpRepository(
     ): Outcome<String> = withContext(coroutinesContextFacade.io) {
         catchingCancellable {
             val user = userPreferences.getUser() as AppUser.LoggedIn
-            val pgpSecretRingPath = "$pgpDir${user.userName}${File.separator}${name}_secret_ring.asc"
-            val pgpPublicRingPath = "$pgpDir${user.userName}${File.separator}${name}_public_ring.asc"
-
-            // The whole decision-and-write, including key generation, is inside the lock: the
-            // `exists()` branch below chooses between generating and re-opening, and acting on that
-            // answer after a sync has replaced the file would write a ring built from bytes that are
-            // no longer there. A long generation can therefore make a concurrent inbound push
-            // exhaust the lock budget and be rejected; the peer retries, and losing a key would not
-            // be recoverable.
+            // Sync and other creators must see the pair as occupied from allocation through publication.
             inKeyDirectory(user.userName) {
-                val secretRingFile = File(pgpSecretRingPath)
-                val (pgpSecretRing, pgpPublicRing) = if (!secretRingFile.exists()) {
-                    val algo = when (algorithm) {
-                        PgpKeyAlgorithm.DSA_SIGN -> DSA
-                        PgpKeyAlgorithm.RSA_SIGN -> RSA
-                        PgpKeyAlgorithm.ELGAMAL_ENCRYPT -> ELGAMAL
-                        PgpKeyAlgorithm.RSA_ENCRYPT -> RSA
-                        PgpKeyAlgorithm.ED25519 -> EDDSA
-                        PgpKeyAlgorithm.ECDSA_ECDH -> ECDSA
-                        PgpKeyAlgorithm.ED25519_X25519 -> ED25519
-                        PgpKeyAlgorithm.ED448_X448 -> ED448
-                    }
-                    val keyRingGenerator = PgpKeys.createPgpKeyRingGenerator(
-                        userId = UserId(name = name, email = email, isRevoked = false).toString(),
-                        algorithm = algo,
-                        length = length,
-                        expirationInSeconds = expiration,
-                        password = password,
-                    )
-                    keyRingGenerator.generateSecretKeyRing()
-                    val secretRing = keyRingGenerator.generateSecretKeyRing()
-                    val publicRing = keyRingGenerator.generatePublicKeyRing()
-                    secretRing to publicRing
-                } else {
-                    val secretRing = pgpClient.getSecretKeyRing(pgpSecretRingPath, password)
-                    val publicRing = pgpClient.getPublicKeyRing(pgpPublicRingPath)
-                    secretRing to publicRing
+                val directory = File("$pgpDir${user.userName}")
+                val base = allocateKeyBase(directory, name)
+                val algo = when (algorithm) {
+                    PgpKeyAlgorithm.DSA_SIGN -> DSA
+                    PgpKeyAlgorithm.RSA_SIGN, PgpKeyAlgorithm.RSA_ENCRYPT -> RSA
+                    PgpKeyAlgorithm.ELGAMAL_ENCRYPT -> ELGAMAL
+                    PgpKeyAlgorithm.ED25519 -> EDDSA
+                    PgpKeyAlgorithm.ECDSA_ECDH -> ECDSA
+                    PgpKeyAlgorithm.ED25519_X25519 -> ED25519
+                    PgpKeyAlgorithm.ED448_X448 -> ED448
                 }
+                val generator = PgpKeys.createPgpKeyRingGenerator(
+                    userId = UserId(name = name, email = email, isRevoked = false).toString(),
+                    algorithm = algo,
+                    length = length,
+                    expirationInSeconds = expiration,
+                    password = password,
+                )
+                val secretRing = generator.generateSecretKeyRing()
+                val publicRing = generator.generatePublicKeyRing()
 
-                // Secret ring first: a crash between the two leaves the public half lagging, which
-                // is the recoverable direction. The reverse would advertise a public key whose
-                // private half was never written.
-                PgpKeys.saveSecretKeyRingToFile(pgpSecretRing, pgpSecretRingPath, durable)
-                PgpKeys.savePublicKeyRingToFile(pgpPublicRing, pgpPublicRingPath, durable)
-            }
-
-            Outcome.Success("")
-        }.onFailure {
-            KLogger.e(it) {
-                "failed to create new key"
+                // Publish the secret first so a failed second write leaves a recoverable key.
+                PgpKeys.saveSecretKeyRingToFile(secretRing, File(directory, base + SECRET_RING_SUFFIX).absolutePath, durable)
+                catchingCancellable {
+                    PgpKeys.savePublicKeyRingToFile(publicRing, File(directory, base + PUBLIC_RING_SUFFIX).absolutePath, durable)
+                }.getOrElse {
+                    KLogger.e(it) { "failed to publish the public key file" }
+                    return@inKeyDirectory Outcome.Error(
+                        "The key was created, but its public key file could not be written. Open the key to create it.",
+                        PgpFailure.PublicKeyFileNotWritten,
+                    )
+                }
+                Outcome.Success(base)
             }
         }.getOrElse {
+            KLogger.e(it) { "failed to create new key" }
             Outcome.Error("failed to create new key", PgpFailure.GeneralPgpError("failed to create new key"))
         }
+    }
 
+    private fun allocateKeyBase(directory: File, name: String): String {
+        val base = pgpStorageBaseName(name)
+        for (number in 1..Int.MAX_VALUE) {
+            val candidate = if (number == 1) base else "$base-$number"
+            val secretFree = isKeyPathFree(File(directory, candidate + SECRET_RING_SUFFIX).toPath())
+            val publicFree = isKeyPathFree(File(directory, candidate + PUBLIC_RING_SUFFIX).toPath())
+            if (secretFree && publicFree) return candidate
+        }
+        error("No available key file name")
+    }
+
+    private fun isKeyPathFree(path: Path): Boolean = when {
+        Files.notExists(path, NOFOLLOW_LINKS) -> true
+        Files.exists(path, NOFOLLOW_LINKS) -> false
+        else -> throw IOException("Could not determine whether the key file exists: $path")
+    }
+
+    override suspend fun createPublicKeyFile(keyId: Long): Outcome<Unit> = withContext(coroutinesContextFacade.io) {
+        fun refused(message: String) = Outcome.Error(message, PgpFailure.GeneralPgpError(message))
+
+        catchingCancellable {
+            val user = userPreferences.getUser() as AppUser.LoggedIn
+            inKeyDirectory(user.userName) {
+                val entries = readKeyEntries(user.userName)
+                if (entries.ambiguousId(keyId)) return@inKeyDirectory refused("Multiple keys share this ID")
+                val secret = entries.lastOrNull { it.key.keyId == keyId && it.key.type == PgpKeyType.Secret }?.key
+                    ?: return@inKeyDirectory refused("No secret key file was found for this key.")
+                if (entries.any { it.fromPublicRing && it.key.fingerprint == secret.fingerprint }) {
+                    return@inKeyDirectory refused("This key already has a public key file.")
+                }
+                when (val support = supportOf(secret.path)) {
+                    is PgpKeyRingSupport.UnsupportedAlgorithm -> return@inKeyDirectory Outcome.Error(
+                        "This key uses algorithm ${support.algorithmId}, which this version cannot read.",
+                        PgpFailure.UnsupportedKeyAlgorithm(support.algorithmId),
+                    )
+                    PgpKeyRingSupport.NotAKeyRing -> return@inKeyDirectory refused("Could not read the secret key file.")
+                    PgpKeyRingSupport.Supported -> Unit
+                }
+                val ring = PgpKeys.loadSecretKeyRing(PgpKeyRef(secret.path, secret.fingerprint))
+                val target = publicKeyTarget(File(secret.path))
+                PgpKeys.savePublicKeyRingToFile(ring.toCertificate(), target.absolutePath, durable)
+                Outcome.Success(Unit)
+            }
+        }.getOrElse {
+            KLogger.e(it) { "failed to create public key file" }
+            refused("The public key file could not be written.")
+        }
+    }
+
+    private fun publicKeyTarget(secret: File): File {
+        val directory = requireNotNull(secret.parentFile)
+        val base = if (secret.name.endsWith(SECRET_RING_SUFFIX)) {
+            val existingBase = secret.name.removeSuffix(SECRET_RING_SUFFIX)
+            val sibling = File(directory, existingBase + PUBLIC_RING_SUFFIX)
+            if (pgpStorageBaseName(existingBase) == existingBase && isKeyPathFree(sibling.toPath())) return sibling
+            existingBase
+        } else {
+            secret.nameWithoutExtension
+        }
+        return File(directory, allocateKeyBase(directory, base) + PUBLIC_RING_SUFFIX)
     }
 
     override suspend fun encryptPgpMessage(plainText: String, recipient: PgpKeyRef): Outcome<String> =
@@ -1169,8 +1219,7 @@ internal class LocalPgpRepository(
      *
      * Read at the point of use rather than cached on [PgpKey]: files arrive by sync as raw bytes
      * without passing through import, so the listing is not a reliable place to have decided this.
-     * An unreadable file answers [PgpKeyRingSupport.NotAKeyRing], which callers treat as "no
-     * objection" — they have their own handling for a file that will not parse.
+     * An unreadable file returns [PgpKeyRingSupport.NotAKeyRing]. Recovery requires a supported ring.
      */
     private fun supportOf(filePath: String): PgpKeyRingSupport =
         catchingCancellable { FileInputStream(filePath).use { inspectKeyRingSupport(it) } }

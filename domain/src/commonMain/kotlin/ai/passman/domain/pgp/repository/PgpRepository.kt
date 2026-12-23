@@ -17,6 +17,9 @@ interface PgpRepository {
     /** Returns the path of a freshly written file holding only the public ring for [keyId]. */
     suspend fun exportPublicKey(keyId: Long): Outcome<String>
 
+    /** Creates a missing public ring from the selected secret ring on explicit request. */
+    suspend fun createPublicKeyFile(keyId: Long): Outcome<Unit>
+
     /**
      * Path of the standalone file holding [keyId]'s SECRET key ring, released only after
      * [passphrase] actually unlocked the secret key (a real private-key extraction, not a string
@@ -24,6 +27,8 @@ interface PgpRepository {
      * carries other keys or rings is refused — the whole file is what leaves the app.
      */
     suspend fun getSecretKeyPath(keyId: Long, passphrase: String): Outcome<String>
+
+    /** Returns the allocated file base name on success. */
     suspend fun createPgpKey(
         name: String,
         email: String,

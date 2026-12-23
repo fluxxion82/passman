@@ -21,7 +21,8 @@ import kotlinx.coroutines.test.runTest
 /**
  * The PGP half of the contract [ai.passman.domain.password.PasswordWriteEventsTest] pins for
  * passwords. `GetAllPgpKeys` reloads on a `PgpEvent`, so an unconditional emit re-parses every key
- * ring on disk to redraw an unchanged list. The event fires iff the repository reports success.
+ * ring on disk to redraw an unchanged list. A published secret ring changes the list even when
+ * writing the corresponding public file failed.
  */
 class PgpWriteEventsTest {
 
@@ -31,12 +32,36 @@ class PgpWriteEventsTest {
 
     @Test
     fun `a created key pair emits KeyCreated`() = runTest {
-        val repository = FakePgpRepository(keyCreate = { Outcome.Success("FINGERPRINT") })
+        val repository = FakePgpRepository(keyCreate = { Outcome.Success("Ada-2") })
 
         val outcome = CreatePgpKeyPair(repository, events).invoke(createRequest())
 
-        assertEquals("FINGERPRINT", assertIs<Outcome.Success<String>>(outcome).value)
-        assertEquals(listOf<PgpEvent>(PgpEvent.KeyCreated), events.recorded)
+        assertEquals("Ada-2", assertIs<Outcome.Success<String>>(outcome).value, "return the allocated base name")
+        assertEquals(listOf<PgpEvent>(PgpEvent.KeyCreated), events.recorded, "a new pair must refresh the list")
+    }
+
+    @Test
+    fun `a published secret emits KeyCreated even if the public file failed`() = runTest {
+        val failure = Outcome.Error("public file missing", PgpFailure.PublicKeyFileNotWritten)
+        val repository = FakePgpRepository(keyCreate = { failure })
+
+        val outcome = CreatePgpKeyPair(repository, events).invoke(createRequest())
+
+        assertEquals<Outcome<String>>(failure, outcome, "the caller must still see the partial failure")
+        assertEquals(listOf<PgpEvent>(PgpEvent.KeyCreated), events.recorded, "the secret must appear in the list")
+    }
+
+    @Test
+    fun `creating a missing public file emits KeyModified only on success`() = runTest {
+        val repository = FakePgpRepository(publicKeyFileCreate = { id ->
+            if (id == 42L) Outcome.Success(Unit) else Outcome.Error("missing key", PgpFailure.GeneralPgpError("missing key"))
+        })
+        val create = CreatePublicKeyFile(repository, events)
+
+        assertIs<Outcome.Error>(create(1L), "a refused write must reach the caller")
+        assertEquals(emptyList(), events.recorded, "a refused write must not refresh the list")
+        assertIs<Outcome.Success<Unit>>(create(42L), "the requested key must be passed to the repository")
+        assertEquals(listOf<PgpEvent>(PgpEvent.KeyModified), events.recorded, "the new public file must refresh the key")
     }
 
     @Test

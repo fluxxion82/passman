@@ -106,6 +106,7 @@ fun PgpKeyDetailsScreen(
             onChangeExpirationDateSub = presenter::onChangeExpirationDateSub,
             onChangePassword = presenter::onChangePassword,
             onShareKeyClick = presenter::onShareKeyClick,
+            onCreatePublicKeyFile = presenter::onCreatePublicKeyFile,
             onExportPrivateKey = presenter::onExportPrivateKeyClick,
             onDeleteKeyClick = presenter::onDeleteKeyClick,
         )

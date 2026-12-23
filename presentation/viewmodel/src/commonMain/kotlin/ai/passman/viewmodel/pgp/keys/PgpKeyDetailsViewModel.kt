@@ -2,6 +2,7 @@ package ai.passman.viewmodel.pgp.keys
 
 import ai.passman.logging.KLogger
 import ai.passman.domain.base.model.Outcome
+import ai.passman.domain.pgp.CreatePublicKeyFile
 import ai.passman.domain.pgp.ExportPgpPrivateKey
 import ai.passman.domain.pgp.GetPgpKey
 import ai.passman.domain.pgp.GetPgpPublicKeyPath
@@ -24,6 +25,7 @@ open class PgpKeyDetailsViewModel(
     private val keyId: Long,
     private val getPgpKey: GetPgpKey,
     private val getPgpPublicKeyPath: GetPgpPublicKeyPath,
+    private val createPublicKeyFile: CreatePublicKeyFile,
     private val exportPgpPrivateKey: ExportPgpPrivateKey,
     private val shareFile: ShareFile,
     private val pgpEventPersistence: PgpEventPersistence,
@@ -39,6 +41,7 @@ open class PgpKeyDetailsViewModel(
     val exportPassphraseRequested = MutableStateFlow(false)
 
     private var deleteRequested = false
+    private var creatingPublicKeyFile = false
 
     init {
         viewModelScope.launch {
@@ -114,6 +117,21 @@ open class PgpKeyDetailsViewModel(
             is Outcome.Error -> {
                 KLogger.e { "share refused, no public key ring file: ${outcome.message}" }
                 userMessages.send("Can't share: no standalone public key ring file exists for this key")
+            }
+        }
+    }
+
+    fun onCreatePublicKeyFile() {
+        if (creatingPublicKeyFile) return
+        creatingPublicKeyFile = true
+        viewModelScope.launch {
+            try {
+                when (val outcome = createPublicKeyFile(keyId)) {
+                    is Outcome.Success -> userMessages.send("Public key file created.")
+                    is Outcome.Error -> userMessages.send(outcome.message)
+                }
+            } finally {
+                creatingPublicKeyFile = false
             }
         }
     }

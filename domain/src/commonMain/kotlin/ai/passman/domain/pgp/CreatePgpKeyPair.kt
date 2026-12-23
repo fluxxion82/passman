@@ -3,6 +3,7 @@ package ai.passman.domain.pgp
 import ai.passman.domain.base.Usecase
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.base.model.isSuccessful
+import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpEvent
 import ai.passman.domain.pgp.model.PgpKeyAlgorithm
 import ai.passman.domain.pgp.persistence.PgpEventPersistence
@@ -29,7 +30,9 @@ class CreatePgpKeyPair(
             param.length,
             param.expirationSeconds,
         ).also { outcome ->
-            if (outcome.isSuccessful()) pgpEventPersistence.update(PgpEvent.KeyCreated)
+            if (outcome.isSuccessful() || outcome.cause == PgpFailure.PublicKeyFileNotWritten) {
+                pgpEventPersistence.update(PgpEvent.KeyCreated)
+            }
         }
     }
 }

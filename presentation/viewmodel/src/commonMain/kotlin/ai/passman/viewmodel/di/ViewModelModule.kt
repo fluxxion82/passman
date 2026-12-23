@@ -201,6 +201,7 @@ val viewModelModule = module {
             keyId = params[0],
             getPgpKey = get(),
             getPgpPublicKeyPath = get(),
+            createPublicKeyFile = get(),
             exportPgpPrivateKey = get(),
             shareFile = get(),
             pgpEventPersistence = get(),

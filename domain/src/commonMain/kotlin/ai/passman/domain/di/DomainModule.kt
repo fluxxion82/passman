@@ -66,6 +66,7 @@ import ai.passman.domain.pgp.ChangePgpKeyPassword
 import ai.passman.domain.pgp.ChangeSubKeyExpiry
 import ai.passman.domain.pgp.ClearSignPgp
 import ai.passman.domain.pgp.CreatePgpKeyPair
+import ai.passman.domain.pgp.CreatePublicKeyFile
 import ai.passman.domain.pgp.DecryptAndVerify
 import ai.passman.domain.pgp.DecryptPgp
 import ai.passman.domain.pgp.DeletePgpKey
@@ -193,6 +194,7 @@ val domainModule = module {
     single<PgpEventPersistence> { InMemoryPgpEventPersistence(contextFacade = get()) }
 
     single { CreatePgpKeyPair(pgpRepository = get(), pgpEventPersistence = get()) }
+    single { CreatePublicKeyFile(pgpRepository = get(), pgpEventPersistence = get()) }
     single { ClearSignPgp(pgpRepository = get()) }
     single { DecryptPgp(pgpRepository = get()) }
     single { EncryptAndSignPgp(pgpRepository = get()) }
