@@ -26,6 +26,7 @@ import ai.passman.repo.di.toolsModule
 import ai.passman.viewmodel.base.BaseViewModel
 import ai.passman.viewmodel.keystore.crypt.KeystoreCryptViewModel
 import ai.passman.viewmodel.keystore.details.KeystoreDetailsViewModel
+import androidx.lifecycle.viewModelScope
 import io.mockk.coEvery
 import io.mockk.mockk
 import java.io.File
@@ -38,7 +39,6 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
@@ -51,7 +51,6 @@ import org.koin.core.context.stopKoin
 import org.koin.dsl.module
 
 // The desktop app gets the AndroidX ViewModel superclass only at runtime.
-@Suppress("MISSING_DEPENDENCY_SUPERCLASS")
 class KeystoreToolsAfterAddKeyTest {
     private val password = "keystore-password"
     private val rsaAlias = "rsa-key"
@@ -197,10 +196,6 @@ class KeystoreToolsAfterAddKeyTest {
     }
 
     private fun trackScope(viewModel: BaseViewModel): Job {
-        // Lifecycle is a runtime dependency of the desktop app. Use its public viewModelScope getter.
-        val getter = Class.forName("androidx.lifecycle.ViewModelKt")
-            .getMethod("getViewModelScope", Class.forName("androidx.lifecycle.ViewModel"))
-        val scope = getter.invoke(null, viewModel) as CoroutineScope
-        return scope.coroutineContext.job.also { viewModelJobs.add(it) }
+        return viewModel.viewModelScope.coroutineContext.job.also { viewModelJobs.add(it) }
     }
 }

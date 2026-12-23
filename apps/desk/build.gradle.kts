@@ -189,6 +189,8 @@ dependencies {
     implementation(libs.kotlinx.datetime)
 
     testImplementation(libs.bundles.test.jvm)
+    // View models reach this module on the runtime classpath only; a test that holds one needs this to compile.
+    testImplementation(libs.androidx.lifecycle.viewmodel)
 }
 
 tasks.test {
