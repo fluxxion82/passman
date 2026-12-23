@@ -171,7 +171,7 @@ class PassManKeystoreSessionTest {
         }
         val events = InMemoryUserEventsPersistence(DefaultContextFacade())
         val logout = LogoutUser(preferences, mockk(relaxed = true), mockk(relaxed = true), events)
-        val endLostSession = EndLostSession(events, preferences, logout, locks)
+        val endLostSession = EndLostSession(events, logout, locks)
         viewModel { SessionLockViewModel(RecordUserActivity(UserActivityClock()), ObserveSessionLock(locks)) }
         viewModel { SplashViewModel() }
         viewModel {

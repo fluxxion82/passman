@@ -34,14 +34,10 @@ class EndLostSessionTest {
     private val cache = RecordingSessionKeyCache()
     private val calls = mutableListOf<String>()
     private var remembered: AppUser = alice
-    private var beforeRead: suspend () -> Unit = {}
     private var duringLogout: suspend () -> Unit = {}
 
     private val preferences = object : UserPreferences by FakeLoggedInUserPreferences() {
-        override suspend fun getUser(): AppUser {
-            beforeRead()
-            return remembered
-        }
+        override suspend fun getUser(): AppUser = remembered
 
         override suspend fun clear() {
             calls.add("clear")
@@ -64,7 +60,7 @@ class EndLostSessionTest {
     }
 
     private val logout = LogoutUser(preferences, ClearCryptoKeys(keystore, crypto, cache), users, events)
-    private val end = EndLostSession(events, preferences, logout, locks)
+    private val end = EndLostSession(events, logout, locks)
 
     private fun TestScope.observeLocks() {
         backgroundScope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
@@ -97,6 +93,15 @@ class EndLostSessionTest {
     }
 
     @Test
+    fun announcedLoginAfterLogoutEndsSessionAndLocksOnce() = runTest {
+        events.update(UserEvent.LoginChanged(AppUser.Anonymous))
+        events.update(UserEvent.LoginChanged(alice))
+        observeLocks()
+        end(Unit)
+        assertLockedOnce()
+    }
+
+    @Test
     fun explicitLogoutPreventsAnotherLogoutOrLock() = runTest {
         observeLocks()
         logout(true)
@@ -107,19 +112,19 @@ class EndLostSessionTest {
     }
 
     @Test
-    fun logoutWhileReadingTheRememberedUserPreventsAnotherLock() = runTest {
-        beforeRead = { logout(true) }
-        observeLocks()
-        end(Unit)
-        assertEquals(listOf("logout", "clear"), calls)
-    }
-
-    @Test
-    fun anonymousUserNeedsNoLock() = runTest {
-        remembered = AppUser.Anonymous
+    fun announcedAnonymousPreventsLogoutAndLock() = runTest {
+        events.update(UserEvent.LoginChanged(AppUser.Anonymous))
         observeLocks()
         end(Unit)
         assertTrue(calls.isEmpty())
+    }
+
+    @Test
+    fun anonymousRememberedUserWithoutAnnouncementEndsSessionAndLocksOnce() = runTest {
+        remembered = AppUser.Anonymous
+        observeLocks()
+        end(Unit)
+        assertLockedOnce()
     }
 
     @Test
@@ -134,7 +139,7 @@ class EndLostSessionTest {
     @Test
     fun concurrentCallsLockOnce() = runTest {
         val release = CompletableDeferred<Unit>()
-        beforeRead = { release.await() }
+        duringLogout = { release.await() }
         observeLocks()
         val first = launch(start = CoroutineStart.UNDISPATCHED) { end(Unit) }
         val second = launch(start = CoroutineStart.UNDISPATCHED) { end(Unit) }

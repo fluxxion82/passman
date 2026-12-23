@@ -95,7 +95,7 @@ abstract class KeystoreDetailsTestFixture {
         val clearKeys = ClearCryptoKeys(repository, mockk(relaxed = true), mockk(relaxed = true))
         LogoutUser(preferences, clearKeys, users, userEvents)
     }
-    private val endLostSession by lazy { EndLostSession(userEvents, preferences, logoutUser, locks) }
+    private val endLostSession by lazy { EndLostSession(userEvents, logoutUser, locks) }
     protected lateinit var lastDetails: KeystoreDetailsViewModel
 
     @BeforeTest

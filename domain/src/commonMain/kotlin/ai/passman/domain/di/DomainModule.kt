@@ -371,7 +371,6 @@ val domainModule = module {
     single {
         EndLostSession(
             userEvents = get(),
-            userPreferences = get(),
             logoutUser = get(),
             sessionLockPersistence = get(),
         )
