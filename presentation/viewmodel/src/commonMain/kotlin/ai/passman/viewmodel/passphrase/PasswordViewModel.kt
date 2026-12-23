@@ -25,11 +25,13 @@ open class PasswordViewModel(
 ) : BaseViewModel() {
     val password = MutableStateFlow("")
     private val clickCount = AtomicInt(0)
+    private val lastGeneratedLength = AtomicInt(STARTING_STRING_LENGTH)
 
     fun onReGenPass() {
         viewModelScope.launch {
-            val curSize = password.value.length
-            val calSize = (if (clickCount.load() == 0 && curSize == 0) STARTING_STRING_LENGTH else curSize) + clickCount.load()
+            val current = password.value
+            val curSize = if (current.isEmpty()) lastGeneratedLength.load() else current.length
+            val calSize = curSize + clickCount.load()
             val passSize = if (curSize in 1..< calSize - 1) {
                 clickCount.store(0)
                 curSize
@@ -44,9 +46,10 @@ open class PasswordViewModel(
                         GeneratePassword.CharSet.NUMBER,
                         GeneratePassword.CharSet.SYMBOLS,
                     ),
-                    passLength = passSize,
+                    passLength = passSize.coerceAtLeast(STARTING_STRING_LENGTH),
                 ),
             )
+            lastGeneratedLength.store(generated.length)
             clickCount.addAndFetch(1)
             // Never log the generated value — it is a credential the moment the user keeps it.
             password.emit(generated)
@@ -56,6 +59,7 @@ open class PasswordViewModel(
     /** Putting the stored password back is not a click: the next regenerate starts from it again. */
     protected fun resetGeneratedLength() {
         clickCount.store(0)
+        lastGeneratedLength.store(STARTING_STRING_LENGTH)
     }
 
     fun onPasswordChanged(pass: String) {

@@ -1,11 +1,14 @@
 package ai.passman.viewmodel.passphrase
 
 import ai.passman.viewmodel.passphrase.add.STARTING_STRING_LENGTH
+import ai.passman.viewmodel.pgp.keys.PgpAddKeyViewModel
+import io.mockk.mockk
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -106,6 +109,118 @@ class PasswordViewModelTest {
         runCurrent()
 
         assertEquals("typed by hand", vm.password.value)
+    }
+
+    @Test
+    fun `clearing the field still lets the second regenerate grow by one`() = runTest {
+        val vm = TestPasswordViewModel()
+
+        vm.onReGenPass()
+        runCurrent()
+        vm.onPasswordChanged("")
+        runCurrent()
+        vm.onReGenPass()
+        runCurrent()
+
+        assertEquals(STARTING_STRING_LENGTH + 1, vm.password.value.length)
+    }
+
+    @Test
+    fun `clearing between clicks preserves the sequence of generated lengths`() = runTest {
+        val uncleared = TestPasswordViewModel()
+        val cleared = TestPasswordViewModel()
+
+        for (click in 1..6) {
+            if (click > 1) {
+                cleared.onPasswordChanged("")
+                runCurrent()
+            }
+            uncleared.onReGenPass()
+            cleared.onReGenPass()
+            runCurrent()
+
+            assertEquals(uncleared.password.value.length, cleared.password.value.length, "click $click")
+        }
+    }
+
+    @Test
+    fun `typing one character before the first regenerate respects the minimum`() = runTest {
+        val vm = TestPasswordViewModel()
+
+        vm.onPasswordChanged("x")
+        runCurrent()
+        vm.onReGenPass()
+        runCurrent()
+
+        val length = vm.password.value.length
+        assertTrue(length >= STARTING_STRING_LENGTH, "generated length was $length")
+    }
+
+    @Test
+    fun `regenerating a hand-shortened password respects the minimum`() = runTest {
+        val vm = TestPasswordViewModel()
+
+        vm.onReGenPass()
+        runCurrent()
+        vm.onPasswordChanged(vm.password.value.take(3))
+        runCurrent()
+        vm.onReGenPass()
+        runCurrent()
+
+        val length = vm.password.value.length
+        assertTrue(length >= STARTING_STRING_LENGTH, "generated length was $length")
+    }
+
+    @Test
+    fun `regenerating a restored short password after reset respects the minimum`() = runTest {
+        val vm = TestPasswordViewModel()
+
+        vm.onReGenPass()
+        runCurrent()
+        vm.onPasswordChanged("old")
+        runCurrent()
+        vm.reset()
+        vm.onReGenPass()
+        runCurrent()
+
+        val length = vm.password.value.length
+        assertTrue(length >= STARTING_STRING_LENGTH, "generated length was $length")
+    }
+
+    @Test
+    fun `reset then clear makes the next regenerate use the starting length`() = runTest {
+        val vm = TestPasswordViewModel()
+
+        vm.onReGenPass()
+        runCurrent()
+        vm.onReGenPass()
+        runCurrent()
+        assertEquals(STARTING_STRING_LENGTH + 1, vm.password.value.length)
+
+        vm.reset()
+        vm.onPasswordChanged("")
+        runCurrent()
+        vm.onReGenPass()
+        runCurrent()
+
+        assertEquals(STARTING_STRING_LENGTH, vm.password.value.length)
+    }
+
+    @Test
+    fun `clearing the PGP key password still lets the second regenerate grow by one`() = runTest {
+        val vm = PgpAddKeyViewModel(
+            createPgpKey = mockk(relaxed = true),
+            addPassword = mockk(relaxed = true),
+        )
+
+        vm.onReGenPass()
+        runCurrent()
+        vm.onPasswordChanged("")
+        runCurrent()
+        vm.onReGenPass()
+        runCurrent()
+
+        assertEquals(STARTING_STRING_LENGTH + 1, vm.password.value.length)
     }
 
     /** [PasswordViewModel.resetGeneratedLength] is protected for its subclasses; this opens it. */
