@@ -129,8 +129,8 @@ fun SettingsScreen(
     if (pendingRecoveryReveal) {
         MasterPasswordDialog(
             title = "Confirm it's you",
-            message = "Enter your master password to show your recovery phrase. Anyone holding it " +
-                "can open this vault on any device, so it is not shown without checking.",
+            message = "Enter your master password to show your recovery phrase. Anyone who has both the phrase " +
+                "and your recovery files can open this vault on any device, so it is not shown without checking.",
             error = recoveryPasswordError,
             onConfirm = presenter::onRecoveryPasswordEntered,
             onDismiss = presenter::onRecoveryPasswordDismissed,

@@ -348,7 +348,8 @@ open class SettingsViewModel(
      * Stages the master-password prompt. Nothing is resolved or revealed here.
      *
      * The same gate "Replaced by Sync" puts in front of an export, for strictly more: that hands out
-     * one displaced file, this hands out the phrase that opens the whole vault on any device.
+     * one displaced file, this hands out the phrase that, together with the recovery files,
+     * opens the whole vault on any device.
      */
     fun onPortableVaultAccessClicked() {
         invalidateReveal()

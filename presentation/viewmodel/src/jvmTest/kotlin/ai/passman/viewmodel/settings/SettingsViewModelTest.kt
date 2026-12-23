@@ -480,9 +480,9 @@ class SettingsViewModelTest {
     }
 
     /**
-     * The gate itself. Revealing the recovery phrase hands out material that opens the vault on any
-     * device, and before this it took one tap — while exporting a single displaced file, which is
-     * strictly less, already demanded the master password.
+     * The gate itself. The recovery phrase opens the vault on any device only with the recovery
+     * files. Before this, revealing it took one tap — while exporting a single displaced file,
+     * which is strictly less, already demanded the master password.
      */
     @Test
     fun `revealing the recovery phrase asks for the master password before reading anything`() = runTest {
