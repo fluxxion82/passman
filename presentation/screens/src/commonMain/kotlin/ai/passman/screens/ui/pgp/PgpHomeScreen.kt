@@ -163,7 +163,8 @@ fun PgpHomeScreen(
         }
         ConfirmDeleteDialog(
             title = if (count == 1) "Delete PGP key?" else "Delete $count PGP keys?",
-            message = "Delete $target from this device? Sync can restore this file from another device.",
+            message = "Delete $target from this device? Sync can restore " +
+                (if (count == 1) "this file" else "these files") + " from another device.",
             onConfirm = {
                 presenter.deleteSelected()
                 showDeleteConfirm = false

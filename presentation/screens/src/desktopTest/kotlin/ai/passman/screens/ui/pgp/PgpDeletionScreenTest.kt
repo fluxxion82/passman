@@ -107,7 +107,7 @@ class PgpDeletionScreenTest {
         )
         assertConfirmation(
             keys,
-            "Delete 3 PGP keys from this device? Sync can restore this file from another device.",
+            "Delete 3 PGP keys from this device? Sync can restore these files from another device.",
         )
     }
 
