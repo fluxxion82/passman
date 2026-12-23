@@ -30,12 +30,15 @@ import ai.passman.domain.user.repository.UserPreferences
 import java.io.File
 import java.math.BigInteger
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.Key
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.SignatureException
 import java.util.Base64
 import java.util.Date
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -46,7 +49,9 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
@@ -131,9 +136,12 @@ class LocalKeystoreRepositoryTest {
         repository = repositoryWith(client)
     }
 
-    private fun repositoryWith(client: KeystoreClient) = LocalKeystoreRepository(
+    private fun repositoryWith(
+        client: KeystoreClient,
+        userPreferences: UserPreferences = FakePreferences(),
+    ) = LocalKeystoreRepository(
         platform = FakePlatform(localDir),
-        userPreferences = FakePreferences(),
+        userPreferences = userPreferences,
         keyStoreClient = client,
         coroutinesContextFacade = DefaultContextFacade(),
         keystoreTransferService = FakeTransferService(),
@@ -159,6 +167,7 @@ class LocalKeystoreRepositoryTest {
 
     @Test
     fun updateKeystore_addsTheKeyAlgorithmTheCallerAskedFor() = runBlocking {
+        loadAliases()
         // The chosen algorithm used to be accepted and then thrown away: every key added to an
         // existing keystore came out RSA. Read it back rather than trusting the return value —
         // "no error" was always true here, even when the wrong key type was written.
@@ -171,11 +180,10 @@ class LocalKeystoreRepositoryTest {
             newKeyAlgo = KeystoreKeyAlgorithm.AES,
         )
 
-        // getKeystoreKey serves the alias cache, and only a load+list fills it — updateKeystore
-        // does not refresh it, so a screen that added a key without re-listing would not see it.
-        loadAliases()
+        assertStoreUnloaded()
+        assertIs<Outcome.Success<*>>(repository.getAliases(keystoreDir.absolutePath, keystoreName, keystorePassword))
 
-        val added = repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, "added-aes")
+        val added = loadedKey("added-aes")
         assertEquals(KeystoreKeyAlgorithm.AES, added.keyAlgorithm)
     }
 
@@ -192,7 +200,7 @@ class LocalKeystoreRepositoryTest {
 
         loadAliases()
 
-        val added = repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, "added-rsa")
+        val added = loadedKey("added-rsa")
         assertEquals(KeystoreKeyAlgorithm.RSA, added.keyAlgorithm)
     }
 
@@ -487,16 +495,289 @@ class LocalKeystoreRepositoryTest {
     fun getKeystoreKey_requiresMatchingCachedMetadata() = runBlocking {
         loadAliases()
 
-        val keys = listOf(
-            repository.getKeystoreKey(localDir.absolutePath, keystoreName, rsaAlias),
-            repository.getKeystoreKey(keystoreDir.absolutePath, "other.pfx", rsaAlias),
-            repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, "missing"),
+        assertNull(repository.getKeystoreKey(localDir.absolutePath, keystoreName, rsaAlias))
+        assertNull(repository.getKeystoreKey(keystoreDir.absolutePath, "other.pfx", rsaAlias))
+        assertNull(repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, "missing"))
+    }
+
+    @Test
+    fun getAliases_clearRevokesUnlockUntilAnotherStoreLookupSucceeds() = runBlocking {
+        val refused = Outcome.Error("no longer in keystore session", KeystoreFailure.GetAliasesFailure)
+        val path = keystoreDir.absolutePath
+        assertEquals(refused, repository.getAliases(path, keystoreName, keystorePassword))
+        assertIs<KeystoreLookup.Found>(repository.loadKeystore(path, keystoreName))
+
+        repository.clearKeyStore()
+
+        assertEquals(refused, repository.getAliases(path, keystoreName, keystorePassword))
+        repository.getAllKeystores()
+        assertEquals(refused, repository.getAliases(path, keystoreName, keystorePassword))
+        assertStoreUnloaded()
+        loadAliases()
+        assertRsaTextRoundTrip()
+    }
+
+    @Test
+    fun loadKeystore_overtakenByAClearDoesNotAllowUnlocking() = runBlocking {
+        val preferences = FakePreferences()
+        repository = repositoryWith(
+            JvmKeyStoreClient(),
+            object : UserPreferences by preferences {
+                override suspend fun getUser(): AppUser = preferences.getUser().also { repository.clearKeyStore() }
+            },
         )
 
-        for (key in keys) {
-            assertEquals(KeystoreKeyAlgorithm.UNKNOWN, key.keyAlgorithm)
-            assertTrue(key.supportedActions.isEmpty())
+        assertIs<KeystoreLookup.Found>(repository.loadKeystore(keystoreDir.absolutePath, keystoreName))
+
+        assertIs<Outcome.Error>(repository.getAliases(keystoreDir.absolutePath, keystoreName, keystorePassword))
+        assertStoreUnloaded()
+    }
+
+    @Test
+    fun getAliases_wrongPasswordClosesThePreviousSession() = runBlocking {
+        loadAliases()
+
+        val result = repository.getAliases(keystoreDir.absolutePath, keystoreName, "wrong-password")
+
+        assertEquals(KeystoreFailure.GetAliasesFailure, assertIs<Outcome.Error>(result).cause)
+        assertStoreUnloaded()
+    }
+
+    @Test
+    fun getAliases_missingFileClosesThePreviousSession() = runBlocking {
+        loadAliases()
+        assertTrue(File(keystoreDir, keystoreName).delete())
+
+        val result = repository.getAliases(keystoreDir.absolutePath, keystoreName, keystorePassword)
+
+        assertIs<Outcome.Error>(result)
+        assertStoreUnloaded()
+    }
+
+    @Test
+    fun getAliases_replacesCachedAliasesOnEveryUnlock() = runBlocking {
+        loadAliases()
+        editFixtureStore { it.deleteEntry(rsaAlias) }
+
+        loadAliases()
+
+        assertNull(repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, rsaAlias))
+        assertEquals(KeystoreKeyAlgorithm.AES, loadedKey(aesAlias).keyAlgorithm)
+    }
+
+    @Test
+    fun getAliases_overtakenUnlockReturnsItsAliasesAndKeepsTheNewerStore() = runBlocking {
+        val other = copyStore()
+        editFixtureStore { it.deleteEntry(rsaAlias) }
+        var newer = emptyList<KeystoreKey>()
+        afterStoreRead {
+            if (it.name == other.name) newer = runBlocking { loadAliases() }
         }
+
+        val older = loadAliases(other.name)
+
+        assertEquals(setOf(rsaAlias, aesAlias), older.map { it.keyAlias }.toSet())
+        assertEquals(aesAlias, newer.single().keyAlias)
+        assertNull(repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, rsaAlias))
+        assertEquals(KeystoreKeyAlgorithm.AES, loadedKey(aesAlias).keyAlgorithm)
+    }
+
+    @Test
+    fun getAliases_keepsThePreviousStoreReadableDuringReload() = runBlocking {
+        var reloading = false
+        var duringReload: KeystoreKey? = null
+        afterStoreRead {
+            if (reloading) {
+                duringReload = runBlocking { repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, rsaAlias) }
+            }
+        }
+        loadAliases()
+
+        reloading = true
+        loadAliases()
+
+        assertEquals(KeystoreKeyAlgorithm.RSA, assertNotNull(duringReload).keyAlgorithm)
+    }
+
+    @Test
+    fun getAliases_clearDuringUnlockLeavesNothingLoaded() = runBlocking {
+        afterStoreRead { repository.clearKeyStore() }
+
+        val aliases = loadAliases()
+
+        assertEquals(setOf(rsaAlias, aesAlias), aliases.map { it.keyAlias }.toSet())
+        assertStoreUnloaded()
+    }
+
+    @Test
+    fun getAliases_doesNotPublishAStoreReplacedDuringUnlock() = runBlocking {
+        afterStoreRead { replaceStore() }
+
+        val aliases = loadAliases()
+
+        assertEquals(setOf(rsaAlias, aesAlias), aliases.map { it.keyAlias }.toSet())
+        assertStoreUnloaded()
+    }
+
+    @Test
+    fun getAliases_doesNotPublishAStoreDeletedDuringUnlock() = runBlocking {
+        afterStoreRead { assertTrue(File(keystoreDir, keystoreName).delete()) }
+
+        val aliases = loadAliases()
+
+        assertEquals(setOf(rsaAlias, aesAlias), aliases.map { it.keyAlias }.toSet())
+        assertStoreUnloaded()
+    }
+
+    @Test
+    fun getAliases_deletingTheLoadedStoreDoesNotCancelAnotherUnlock() = runBlocking {
+        val other = copyStore()
+        afterStoreRead {
+            if (it.name == other.name) {
+                runBlocking {
+                    assertTrue(repository.deleteKeystore(keystoreDir.absolutePath, keystoreName, keystorePassword))
+                }
+            }
+        }
+        loadAliases()
+
+        loadAliases(other.name)
+
+        assertFalse(File(keystoreDir, keystoreName).exists())
+        val key = assertNotNull(repository.getKeystoreKey(keystoreDir.absolutePath, other.name, rsaAlias))
+        assertEquals(KeystoreKeyAlgorithm.RSA, key.keyAlgorithm)
+    }
+
+    @Test
+    fun getAliases_cancellationDuringUnlockKeepsThePreviousStore() = runBlocking {
+        val other = copyStore()
+        assertFailsWith<CancellationException> {
+            coroutineScope {
+                val operation = coroutineContext.job
+                afterStoreRead { if (it.name == other.name) operation.cancel() }
+                loadAliases()
+                loadAliases(other.name)
+            }
+        }
+
+        assertNull(repository.getKeystoreKey(keystoreDir.absolutePath, other.name, rsaAlias))
+        assertEquals(KeystoreKeyAlgorithm.RSA, loadedKey(rsaAlias).keyAlgorithm)
+        assertRsaTextRoundTrip()
+    }
+
+    @Test
+    fun getAliases_concurrentUnlocksBothSucceed() = runBlocking {
+        val bothRead = CyclicBarrier(2)
+        afterStoreRead { bothRead.await(60, TimeUnit.SECONDS) }
+
+        val first = async { loadAliases() }
+        val second = async { loadAliases() }
+
+        assertEquals(setOf(rsaAlias, aesAlias), first.await().map { it.keyAlias }.toSet())
+        assertEquals(setOf(rsaAlias, aesAlias), second.await().map { it.keyAlias }.toSet())
+        assertRsaTextRoundTrip()
+    }
+
+    @Test
+    fun deleteKeystore_closesTheLoadedStore() = runBlocking {
+        loadAliases()
+
+        assertTrue(repository.deleteKeystore(keystoreDir.absolutePath, keystoreName, keystorePassword))
+
+        assertStoreUnloaded()
+    }
+
+    @Test
+    fun deleteKeystore_deletingAndLookingUpAnotherStoreKeepsTheLoadedStore() = runBlocking {
+        val other = copyStore()
+        loadAliases()
+
+        assertTrue(repository.deleteKeystore(keystoreDir.absolutePath, other.name, keystorePassword))
+        assertEquals(KeystoreLookup.Absent, repository.loadKeystore(keystoreDir.absolutePath, other.name))
+
+        assertEquals(KeystoreKeyAlgorithm.RSA, loadedKey(rsaAlias).keyAlgorithm)
+        assertRsaTextRoundTrip()
+    }
+
+    @Test
+    fun getAllKeystores_closesAReplacedStore() = runBlocking {
+        loadAliases()
+        replaceStore()
+
+        assertEquals(keystoreName, repository.getAllKeystores().single().name)
+
+        assertStoreUnloaded()
+    }
+
+    @Test
+    fun getAllKeystores_closesAnotherAccountsStore() = runBlocking {
+        var account = "alice"
+        repository = repositoryWith(
+            JvmKeyStoreClient(),
+            object : UserPreferences by FakePreferences() {
+                override suspend fun getUser(): AppUser = FakePreferences(account).getUser()
+            },
+        )
+        loadAliases()
+        account = "bob"
+
+        assertTrue(repository.getAllKeystores().isEmpty())
+
+        assertStoreUnloaded()
+    }
+
+    @Test
+    fun loadKeystore_closesAReplacedStoreBeforeUnlock() = runBlocking {
+        loadAliases()
+        replaceStore()
+
+        assertIs<KeystoreLookup.Found>(repository.loadKeystore(keystoreDir.absolutePath, keystoreName))
+
+        assertStoreUnloaded()
+    }
+
+    @Test
+    fun updateKeystore_rejectedAdditionClosesAReplacedStore() = runBlocking {
+        loadAliases()
+        replaceStore()
+
+        assertIs<Outcome.Error>(addRsaKey("new-key", storePassword = "wrong-password"))
+
+        assertStoreUnloaded()
+    }
+
+    @Test
+    fun getKeystoreKey_doesNotAnswerForAReplacedStore() = runBlocking {
+        loadAliases()
+        replaceStore()
+
+        assertNull(repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, rsaAlias))
+    }
+
+    @Test
+    fun getKeystoreKey_preservesRsaAfterRejectedAliasAddition() = runBlocking {
+        loadAliases()
+
+        // Add Key loads the store without listing aliases, and a rejection emits no refresh event.
+        assertIs<KeystoreLookup.Found>(repository.loadKeystore(keystoreDir.absolutePath, keystoreName))
+        val error = assertIs<Outcome.Error>(addRsaKey(rsaAlias))
+        assertEquals(KeystoreFailure.AliasAlreadyExists, error.cause)
+
+        val key = loadedKey(rsaAlias)
+        assertEquals(KeystoreKeyAlgorithm.RSA, key.keyAlgorithm)
+        assertEquals(CryptAction.entries.toSet(), key.supportedActions)
+        assertRsaTextRoundTrip()
+    }
+
+    @Test
+    fun getKeystoreKey_preservesRsaAfterListingKeystores() = runBlocking {
+        loadAliases()
+
+        assertEquals(keystoreName, repository.getAllKeystores().single().name)
+
+        val key = loadedKey(rsaAlias)
+        assertEquals(KeystoreKeyAlgorithm.RSA, key.keyAlgorithm)
+        assertEquals(CryptAction.entries.toSet(), key.supportedActions)
     }
 
     @Test
@@ -507,7 +788,7 @@ class LocalKeystoreRepositoryTest {
         }
         loadAliases()
 
-        val key = repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, trustedAlias)
+        val key = loadedKey(trustedAlias)
 
         assertEquals(KeystoreKeyAlgorithm.RSA, key.keyAlgorithm)
         assertEquals(setOf(CryptAction.ENCRYPT, CryptAction.VERIFY), key.supportedActions)
@@ -531,7 +812,7 @@ class LocalKeystoreRepositoryTest {
         }
 
         val listed = loadAliases().single { it.keyAlias == ecAlias }
-        val key = repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, ecAlias)
+        val key = loadedKey(ecAlias)
 
         assertEquals(KeystoreKeyAlgorithm.UNKNOWN, listed.keyAlgorithm)
         assertTrue(key.supportedActions.isEmpty())
@@ -553,7 +834,7 @@ class LocalKeystoreRepositoryTest {
         file.writeBytes(keyOnly.encoded)
 
         val listed = loadAliases().single()
-        val key = repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, rsaAlias)
+        val key = loadedKey(rsaAlias)
 
         assertEquals(KeystoreKeyAlgorithm.UNKNOWN, listed.keyAlgorithm)
         assertEquals(KeystoreKeyAlgorithm.UNKNOWN, key.keyAlgorithm)
@@ -1101,8 +1382,8 @@ class LocalKeystoreRepositoryTest {
     fun getKeystoreKey_returnsCachedAlgorithmAndActionsForRsaAndAes() = runBlocking {
         loadAliases()
 
-        val rsaKey = repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, rsaAlias)
-        val aesKey = repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, aesAlias)
+        val rsaKey = loadedKey(rsaAlias)
+        val aesKey = loadedKey(aesAlias)
 
         assertEquals(KeystoreKeyAlgorithm.RSA, rsaKey.keyAlgorithm)
         assertEquals(CryptAction.entries.toSet(), rsaKey.supportedActions)
@@ -1487,12 +1768,14 @@ class LocalKeystoreRepositoryTest {
 
     @Test
     fun loadKeystore_reportsAKeystoreTheDirectoryNoLongerListsAsAbsent() = runBlocking {
+        loadAliases()
         assertTrue(File(keystoreDir, keystoreName).delete())
 
         assertEquals(
             KeystoreLookup.Absent,
             repository.loadKeystore(keystoreDir.absolutePath, keystoreName),
         )
+        assertStoreUnloaded()
     }
 
     /** A directory that was never created lists null too, and that one really is "nothing there". */
@@ -1514,6 +1797,7 @@ class LocalKeystoreRepositoryTest {
      */
     @Test
     fun loadKeystore_reportsAnUnreadableDirectoryAsUnavailableRatherThanAbsent() = runBlocking {
+        loadAliases()
         keystoreDir.setReadable(false, false)
         try {
             // A host that runs the tests as root will not honour the mode; nothing to assert there.
@@ -1523,6 +1807,7 @@ class LocalKeystoreRepositoryTest {
                 KeystoreLookup.Unavailable,
                 repository.loadKeystore(keystoreDir.absolutePath, keystoreName),
             )
+            assertEquals(KeystoreKeyAlgorithm.RSA, loadedKey(rsaAlias).keyAlgorithm)
         } finally {
             keystoreDir.setReadable(true, true)
         }
@@ -1556,14 +1841,43 @@ class LocalKeystoreRepositoryTest {
         }
     }
 
-    private suspend fun loadAliases() =
-        repository.loadKeystore(keystoreDir.absolutePath, keystoreName).also {
-            assertIs<KeystoreLookup.Found>(it)
-        }.let {
-            assertIs<Outcome.Success<List<KeystoreKey>>>(
-                repository.getAliases(keystoreDir.absolutePath, keystoreName, keystorePassword),
-            ).value
-        }
+    private fun copyStore() = File(keystoreDir, keystoreName).copyTo(File(keystoreDir, "other.pfx"))
+
+    private fun replaceStore() {
+        val replacement = JvmKeyStoreClient().createKeyStore(
+            KeyStoreType.PKCS12, keystoreDir.absolutePath, "replacement.pfx", keystorePassword,
+        ).getOrThrow()
+        Files.move(
+            File(replacement.path, replacement.name).toPath(),
+            File(keystoreDir, keystoreName).toPath(),
+            StandardCopyOption.REPLACE_EXISTING,
+        )
+    }
+
+    private fun afterStoreRead(action: (Keystore) -> Unit) {
+        val delegate = JvmKeyStoreClient()
+        repository = repositoryWith(object : KeystoreClient by delegate {
+            override fun getKeyStoreInfo(keystore: Keystore): Result<KeyStore> =
+                delegate.getKeyStoreInfo(keystore).onSuccess { action(keystore) }
+        })
+    }
+
+    private suspend fun loadAliases(name: String = keystoreName): List<KeystoreKey> {
+        assertIs<KeystoreLookup.Found>(repository.loadKeystore(keystoreDir.absolutePath, name))
+        return assertIs<Outcome.Success<List<KeystoreKey>>>(
+            repository.getAliases(keystoreDir.absolutePath, name, keystorePassword),
+        ).value
+    }
+
+    private suspend fun loadedKey(alias: String) =
+        assertNotNull(repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, alias))
+
+    private suspend fun assertStoreUnloaded() {
+        // The operation goes first: the lookup closes a changed store itself and would hide one left open.
+        val result = repository.signText(keystoreDir.absolutePath, keystoreName, rsaAlias, "plain text", rsaPassword)
+        assertEquals(KeystoreFailure.NotFound, assertIs<Outcome.Error>(result).cause)
+        assertNull(repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, rsaAlias))
+    }
 
     private suspend fun encryptRsa(plaintext: String): String =
         assertIs<Outcome.Success<ai.passman.domain.crypto.model.EncryptedData>>(

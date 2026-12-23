@@ -59,6 +59,7 @@ open class KeystoreCryptViewModel(
     val isLoading = MutableStateFlow(false)
     val isError = MutableStateFlow(false)
     val errorMessage = MutableStateFlow<String?>(null)
+    private var keyReadError: String? = null
 
     init {
         viewModelScope.launch {
@@ -70,8 +71,11 @@ open class KeystoreCryptViewModel(
                         keyAlias = keyAlias,
                     ),
                 )
-            }.getOrElse {
-                reportError("Could not load the keystore key.")
+            }.getOrNull()
+            if (key == null) {
+                val message = "Could not read this key. Go back to the keystore list and open this keystore again."
+                keyReadError = message
+                reportError(message)
                 return@launch
             }
             keystoreKeyAlgorithm.value = key.keyAlgorithm
@@ -384,8 +388,8 @@ open class KeystoreCryptViewModel(
         outputData.value = ""
         outputFilePath.value = null
         pendingShare.value = null
-        isError.value = false
-        errorMessage.value = null
+        isError.value = keyReadError != null
+        errorMessage.value = keyReadError
     }
 
     private fun reportError(message: String) {

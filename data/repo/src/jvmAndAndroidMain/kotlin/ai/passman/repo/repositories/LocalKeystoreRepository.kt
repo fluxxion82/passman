@@ -18,9 +18,7 @@ import ai.passman.repo.withStagedOutputFile
 import ai.passman.repo.di.KEYSTORE_CACHE
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY_HANDLE
-import ai.passman.cache.di.keystoreCacheScope
 import ai.passman.cache.di.passmanSessionScope
-import ai.passman.cache.di.closeKeystoreCacheScope
 import ai.passman.logging.KLogger
 import ai.passman.domain.base.CoroutinesContextFacade
 import ai.passman.domain.base.catchingCancellable
@@ -47,8 +45,11 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.security.GeneralSecurityException
 import java.security.Key
 import java.security.KeyStore
@@ -59,6 +60,7 @@ import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.koin.core.qualifier.named
@@ -71,7 +73,48 @@ class LocalKeystoreRepository(
     private val coroutinesContextFacade: CoroutinesContextFacade,
     private val keystoreTransferService: KeystoreTransferService,
 ): KeystoreRepository {
-    private var keystoreSession: String = ""
+    private data class FileStamp(val modified: FileTime, val size: Long, val fileKey: Any?)
+
+    private fun stamp(file: File) = catchingCancellable {
+        val attributes = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java)
+        FileStamp(attributes.lastModifiedTime(), attributes.size(), attributes.fileKey())
+    }
+
+    private class KeystoreSession(
+        path: String,
+        name: String,
+        val stamp: FileStamp,
+        store: KeyStore,
+        entries: Map<String, CachedKeystoreKey>,
+    ) {
+        val file = File(path, name)
+        private val scope = KoinPlatform.getKoin().createScope(
+            "session-${UUID.randomUUID()}",
+            named("keystoreCacheScope"),
+        )
+        val cache = scope.get<KeyCacheManager>(named(KEYSTORE_CACHE))
+
+        init {
+            cache.keyStore = store
+            for ((alias, key) in entries) {
+                cache.cacheKey(alias, key, name, path)
+            }
+        }
+
+        fun close() {
+            cache.clear()
+            scope.close()
+        }
+    }
+
+    // Overlapping unlocks return their own aliases, but a newer completed unlock or a clear prevents publication.
+    // Only logout or idle lock revokes permission to unlock until a store is found again.
+    private val sessionLock = Any()
+    private var unlockAllowed = false
+    private var clears = 0L
+    private var activeSession: KeystoreSession? = null
+    private var lastIssued = 0L
+    private var lastSettled = 0L
 
     private val keystoreDir = "${platform.getLocalPath()}${File.separator}keystore${File.separator}"
 
@@ -304,6 +347,7 @@ class LocalKeystoreRepository(
                 }
             }
 
+            closeIfFileChanged()
             Outcome.Success(Unit)
         }.onFailure {
             if (it is CancellationException) throw it
@@ -313,13 +357,16 @@ class LocalKeystoreRepository(
         }
     }
 
-    override suspend fun loadKeystore(path: String, name: String): KeystoreLookup = withContext(coroutinesContextFacade.io) {
-        val stores = listKeystores() ?: return@withContext KeystoreLookup.Unavailable
-        val found = stores.find { it.path == path && it.name == name }
-            ?: return@withContext KeystoreLookup.Absent
-
-        keystoreSession = UUID.randomUUID().toString()
-        KeystoreLookup.Found(found)
+    override suspend fun loadKeystore(path: String, name: String): KeystoreLookup {
+        val clearsBefore = synchronized(sessionLock) { clears }
+        return withContext(coroutinesContextFacade.io) {
+            val stores = listKeystores() ?: return@withContext KeystoreLookup.Unavailable
+            val found = stores.find { it.path == path && it.name == name }
+                ?: return@withContext KeystoreLookup.Absent
+            // A lookup that logout or the idle lock overtook must not allow unlocking again.
+            synchronized(sessionLock) { if (clears == clearsBefore) unlockAllowed = true }
+            KeystoreLookup.Found(found)
+        }
     }
 
     override suspend fun getAllKeystores(): List<KeyStoreInfo> = withContext(coroutinesContextFacade.io) {
@@ -338,15 +385,17 @@ class LocalKeystoreRepository(
     private suspend fun listKeystores(): List<KeyStoreInfo>? {
         val user = userPreferences.getUser() as AppUser.LoggedIn
         val keysPath = "$keystoreDir${user.userName}"
-        clearKeyStore()
-
         val directory = File(keysPath)
+        // Another account's store never outlives the switch, whatever kept it open.
+        synchronized(sessionLock) { if (activeSession?.file?.parentFile != directory) replaceSession(null) }
         val keyFiles = directory.listFiles { file ->
             file.isFile &&
                 file.name != "${user.userName}.pfx" &&
                 file.name != DirectoryBundler.portableRecoveryP12Name(user.userName) &&
                 file.extension in listOf("pfx", "jks", "bks", "p12", "pem", "kdb", "udb", "ss12", "keystore")
-        } ?: return if (directory.isDirectory) null else emptyList()
+        }
+        closeIfFileChanged()
+        if (keyFiles == null) return if (directory.isDirectory) null else emptyList()
 
         return keyFiles.map {
             KeyStoreInfo(
@@ -359,61 +408,72 @@ class LocalKeystoreRepository(
         }
     }
 
-    override suspend fun getAliases(path: String, keystoreName: String, password: String): Outcome<List<KeystoreKey>> =
-        withContext(coroutinesContextFacade.io) {
-            if (keystoreSession.isEmpty()) {
-                return@withContext Outcome.Error("no longer in keystore session", KeystoreFailure.GetAliasesFailure)
+    override suspend fun getAliases(path: String, keystoreName: String, password: String): Outcome<List<KeystoreKey>> {
+        val ticket = synchronized(sessionLock) {
+            if (!unlockAllowed) {
+                return Outcome.Error("no longer in keystore session", KeystoreFailure.GetAliasesFailure)
             }
-            keystoreCacheScope(keystoreSession) { scope ->
-                val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
-                val info = keyStoreClient.getKeyStoreInfo(Keystore(path, keystoreName, password))
-                if (info.isSuccess) {
-                    val keyStore = info.getOrNull()
-                    keyCacheManager.keyStore = keyStore
-                    val keys = keyStore?.aliases()?.toList()?.map { alias ->
-                        val publicKey: Key? = keyStore.getCertificate(alias)?.publicKey
-                        val algorithm = when {
-                            publicKey?.algorithm == "RSA" -> KeystoreKeyAlgorithm.RSA
-                            keyStore.entryInstanceOf(alias, KeyStore.SecretKeyEntry::class.java) -> KeystoreKeyAlgorithm.AES
-                            else -> KeystoreKeyAlgorithm.UNKNOWN
-                        }
+            ++lastIssued
+        }
+        return withContext(coroutinesContextFacade.io) {
+            val file = File(path, keystoreName)
+            val before = stamp(file).getOrNull()
+            val keyStore = catchingCancellable {
+                keyStoreClient.getKeyStoreInfo(Keystore(path, keystoreName, password)).getOrThrow()
+            }.getOrNull()
+            val entries = keyStore?.aliases()?.toList()?.associateWith { alias ->
+                val publicKey = keyStore.getCertificate(alias)?.publicKey
+                val algorithm = when {
+                    publicKey?.algorithm == "RSA" -> KeystoreKeyAlgorithm.RSA
+                    keyStore.entryInstanceOf(alias, KeyStore.SecretKeyEntry::class.java) -> KeystoreKeyAlgorithm.AES
+                    else -> KeystoreKeyAlgorithm.UNKNOWN
+                }
+                CachedKeystoreKey(publicKey, algorithm)
+            }.orEmpty()
 
-                        keyCacheManager.cacheKey(
-                            alias,
-                            CachedKeystoreKey(publicKey, algorithm),
-                            keystoreName,
-                            path,
-                        )
-                        KeystoreKey(keyAlias = alias, keyPassword = "", keyAlgorithm = algorithm)
+            synchronized(sessionLock) {
+                if (ticket > lastSettled) {
+                    val after = stamp(file).getOrNull()
+                    ensureActive()
+                    lastSettled = ticket
+                    when {
+                        keyStore == null -> replaceSession(null)
+                        before == null || before != after -> closeIfFileChanged()
+                        else -> replaceSession(KeystoreSession(path, keystoreName, before, keyStore, entries))
                     }
-
-                    Outcome.Success(keys.orEmpty())
-                } else {
-                    Outcome.Error("Error get keystore aliases", KeystoreFailure.GetAliasesFailure)
                 }
             }
+            if (keyStore == null) {
+                return@withContext Outcome.Error("Could not read the keystore aliases.", KeystoreFailure.GetAliasesFailure)
+            }
+            val keys = entries.map { (alias, key) ->
+                KeystoreKey(keyAlias = alias, keyPassword = "", keyAlgorithm = key.algorithm)
+            }
+            Outcome.Success(keys)
         }
+    }
 
     override suspend fun getKeystoreKey(
         keystorePath: String,
         keystoreName: String,
         alias: String
-    ): KeystoreKey =
+    ): KeystoreKey? =
         withContext(coroutinesContextFacade.io) {
-            keystoreCacheScope(keystoreSession) { scope ->
-                val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
-                val key = keyCacheManager.getKey(alias, keystoreName, keystorePath)
+            closeIfFileChanged()
+            synchronized(sessionLock) {
+                val cache = activeSession?.cache ?: return@withContext null
+                val store = cache.keyStore ?: return@withContext null
+                val key = cache.getKey(alias, keystoreName, keystorePath) ?: return@withContext null
                 KeystoreKey(
                     keyAlias = alias,
                     keyPassword = "",
-                    keyAlgorithm = key?.algorithm ?: KeystoreKeyAlgorithm.UNKNOWN,
-                    supportedActions = if (key == null) emptySet() else supportedActions(keyCacheManager.keyStore, alias),
+                    keyAlgorithm = key.algorithm,
+                    supportedActions = supportedActions(store, alias),
                 )
             }
         }
 
-    private fun supportedActions(store: KeyStore?, alias: String): Set<CryptAction> {
-        if (store == null) return emptySet()
+    private fun supportedActions(store: KeyStore, alias: String): Set<CryptAction> {
         val certificate = store.getCertificate(alias)
         if (certificate != null && certificate.publicKey.algorithm != "RSA") return emptySet()
 
@@ -454,6 +514,7 @@ class LocalKeystoreRepository(
                 // the fallback-free default only when nothing was chosen at all.
                 algorithm = newKeyAlgo ?: KeystoreKeyAlgorithm.RSA,
             )
+            closeIfFileChanged()
             if (isAdded.getOrNull() == true) return@withContext Outcome.Success(Unit)
 
             when (val failure = isAdded.exceptionOrNull()) {
@@ -485,12 +546,14 @@ class LocalKeystoreRepository(
     // at each caller, since "could not get the lock" means exactly what `false` means: nothing was
     // deleted, try again.
     override suspend fun deleteKeystore(path: String, name: String, password: String): Boolean = withContext(coroutinesContextFacade.io) {
-        runCatching { keyStoreClient.deleteKeystore(Keystore(path, name, password)) }
+        val deleted = runCatching { keyStoreClient.deleteKeystore(Keystore(path, name, password)) }
             .getOrElse { failure ->
                 if (failure is CancellationException) throw failure
                 KLogger.e(failure) { "failed to delete keystore $name" }
                 false
             }
+        closeIfFileChanged()
+        deleted
     }
 
     override suspend fun deleteKeystoreKey(path: String, name: String, password: String, keyAlias: String): Boolean =
@@ -501,7 +564,14 @@ class LocalKeystoreRepository(
                     KLogger.e(failure) { "failed to delete key $keyAlias from $name" }
                     false
                 }
+                .also { closeIfFileChanged() }
         }
+
+    private suspend fun <T : Any> withKeyCache(operation: suspend (KeyCacheManager) -> Outcome<T>): Outcome<T> {
+        val cache = synchronized(sessionLock) { activeSession?.cache }
+            ?: return Outcome.Error("Keystore not loaded", KeystoreFailure.NotFound)
+        return operation(cache)
+    }
 
     private fun unwrapPrivateKey(
         keyCacheManager: KeyCacheManager,
@@ -540,8 +610,7 @@ class LocalKeystoreRepository(
         plainData: String,
     ): Outcome<EncryptedData> =
         withContext(coroutinesContextFacade.io) {
-            keystoreCacheScope(keystoreSession) { scope ->
-                val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
+            withKeyCache { keyCacheManager ->
                 when (val key = encryptionKey(keyCacheManager, keystorePath, keystoreName, keyAlias, keyPassword)) {
                     is Outcome.Success -> keyStoreClient.encryptData(key.value, plainData, cipherSalt.encodeToByteArray())
                     is Outcome.Error -> key
@@ -559,8 +628,7 @@ class LocalKeystoreRepository(
     ): Outcome<EncryptedData> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
-                keystoreCacheScope(keystoreSession) { scope ->
-                    val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
+                withKeyCache { keyCacheManager ->
                     when (val key = encryptionKey(keyCacheManager, keystorePath, keystoreName, keyAlias, keyPassword)) {
                         is Outcome.Success -> {
                             outputFor(filePath, "encrypted") { newFile ->
@@ -584,8 +652,7 @@ class LocalKeystoreRepository(
         cipherData: String
     ): Outcome<String> =
         withContext(coroutinesContextFacade.io) {
-            keystoreCacheScope(keystoreSession) { scope ->
-                val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
+            withKeyCache { keyCacheManager ->
                 when (val r = unwrapPrivateKey(keyCacheManager, keyAlias, keyPassword)) {
                     is Outcome.Success -> keyStoreClient.decryptData(r.value, cipherData, cipherSalt)
                     is Outcome.Error -> r
@@ -603,8 +670,7 @@ class LocalKeystoreRepository(
     ): Outcome<String> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
-                keystoreCacheScope(keystoreSession) { scope ->
-                    val keyCacheManager: KeyCacheManager = scope.get(named(KEYSTORE_CACHE))
+                withKeyCache { keyCacheManager ->
                     when (val r = unwrapPrivateKey(keyCacheManager, keyAlias, keyPassword)) {
                         is Outcome.Success -> {
                             outputFor(filePath, "decrypted") { newFile ->
@@ -720,9 +786,7 @@ class LocalKeystoreRepository(
         operation: suspend (KeyCacheManager) -> Outcome<T>,
     ): Outcome<T> = catchingCancellable {
         withContext(coroutinesContextFacade.io) {
-            keystoreCacheScope(keystoreSession) { scope ->
-                operation(scope.get(named(KEYSTORE_CACHE)))
-            }
+            withKeyCache(operation)
         }
     }.getOrElse { failure ->
         when {
@@ -864,6 +928,7 @@ class LocalKeystoreRepository(
                 // The transfer service already decrypted the (post-quantum) response.
                 val bundle = pullOutcome.value
                 if (bundle.isEmpty()) {
+                    closeIfFileChanged()
                     return@withContext Outcome.Success(Unit)
                 }
                 val unbundleResult = runCatching {
@@ -877,6 +942,8 @@ class LocalKeystoreRepository(
                     if (it is CancellationException) throw it
                     KLogger.e(it) { "keystore sync pull unbundle failed" }
                 }
+                // A bundle that failed part-way may already have replaced this file.
+                closeIfFileChanged()
                 if (unbundleResult.isFailure) {
                     Outcome.Error("failed to apply keystore sync pull", KeystoreFailure.GetAliasesFailure)
                 } else {
@@ -886,14 +953,32 @@ class LocalKeystoreRepository(
         }
     }
 
-    override fun clearKeyStore() {
-        val sessionId = keystoreSession
-        if (sessionId.isNotEmpty()) {
-            KoinPlatform.getKoin().getScopeOrNull("session-$sessionId")
-                ?.getOrNull<KeyCacheManager>(named(KEYSTORE_CACHE))
-                ?.clear()
-            closeKeystoreCacheScope(sessionId)
+    /**
+     * Listing keystores must not lock the one another screen has open, but a file that was replaced or
+     * deleted may no longer hold the keys this session still offers.
+     */
+    private fun closeIfFileChanged() {
+        synchronized(sessionLock) {
+            val session = activeSession ?: return
+            val current = stamp(session.file).getOrElse {
+                if (it !is NoSuchFileException) return
+                null
+            }
+            if (current != session.stamp) replaceSession(null)
         }
-        keystoreSession = ""
+    }
+
+    private fun replaceSession(next: KeystoreSession?) {
+        activeSession?.close()
+        activeSession = next
+    }
+
+    override fun clearKeyStore() {
+        synchronized(sessionLock) {
+            unlockAllowed = false
+            clears++
+            lastSettled = lastIssued
+            replaceSession(null)
+        }
     }
 }

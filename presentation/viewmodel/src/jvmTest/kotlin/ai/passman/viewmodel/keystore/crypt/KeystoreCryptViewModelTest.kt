@@ -127,10 +127,29 @@ class KeystoreCryptViewModelTest {
     }
 
     @Test
-    fun `unknown keys with no capabilities offer no actions`() = runTest {
+    fun `a loaded key with no capabilities offers no actions or read error`() = runTest {
         coEvery { getKeystoreKey.invoke(any()) } returns key(KeystoreKeyAlgorithm.UNKNOWN, emptySet())
+        val vm = newVm()
 
-        assertTrue(newVm().availableActions.value.isEmpty())
+        assertTrue(vm.availableActions.value.isEmpty())
+        assertFalse(vm.isError.value)
+        assertNull(vm.errorMessage.value)
+    }
+
+    @Test
+    fun `a missing key keeps the guidance to reopen the keystore after an edit`() = runTest {
+        coEvery { getKeystoreKey.invoke(any()) } returns null
+        val vm = newVm()
+        val message = "Could not read this key. Go back to the keystore list and open this keystore again."
+        assertTrue(vm.availableActions.value.isEmpty())
+        assertTrue(vm.isError.value)
+        assertEquals(message, vm.errorMessage.value)
+
+        vm.onPasswordChanged("x")
+
+        assertTrue(vm.availableActions.value.isEmpty())
+        assertTrue(vm.isError.value)
+        assertEquals(message, vm.errorMessage.value)
     }
 
     @Test
@@ -183,7 +202,10 @@ class KeystoreCryptViewModelTest {
 
         assertTrue(vm.availableActions.value.isEmpty())
         assertTrue(vm.isError.value)
-        assertEquals("Could not load the keystore key.", vm.errorMessage.value)
+        assertEquals(
+            "Could not read this key. Go back to the keystore list and open this keystore again.",
+            vm.errorMessage.value,
+        )
         coVerify(exactly = 0) { decrypt.invoke(any()) }
     }
 

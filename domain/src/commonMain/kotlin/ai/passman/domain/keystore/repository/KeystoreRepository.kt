@@ -22,7 +22,8 @@ interface KeystoreRepository {
     suspend fun loadKeystore(path: String, name: String): KeystoreLookup
     suspend fun getAllKeystores(): List<KeyStoreInfo>
     suspend fun getAliases(path: String, keystoreName: String, password: String): Outcome<List<KeystoreKey>>
-    suspend fun getKeystoreKey(keystorePath: String, keystoreName: String, alias: String): KeystoreKey
+    /** Returns the loaded key, even when it supports no actions, or null if the path, name or alias is missing. */
+    suspend fun getKeystoreKey(keystorePath: String, keystoreName: String, alias: String): KeystoreKey?
     suspend fun updateKeystore(
         keystorePath: String,
         keystoreName: String,

@@ -6,9 +6,9 @@ import ai.passman.domain.keystore.repository.KeystoreRepository
 
 class GetKeystoreKey(
     private val keystoreRepository: KeystoreRepository,
-): Usecase<GetKeystoreKey.KeystoreKeyRequest, KeystoreKey> {
+) : Usecase<GetKeystoreKey.KeystoreKeyRequest, KeystoreKey?> {
     data class KeystoreKeyRequest(val keystorePath: String, val keystoreName: String, val keyAlias: String)
-    override suspend fun invoke(param: KeystoreKeyRequest): KeystoreKey {
+    override suspend fun invoke(param: KeystoreKeyRequest): KeystoreKey? {
         return keystoreRepository.getKeystoreKey(param.keystorePath, param.keystoreName, param.keyAlias)
     }
 }
