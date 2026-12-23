@@ -54,7 +54,7 @@ jobs:
       - name: Android app
         run: ./gradlew :apps:droid:assembleDebug --no-daemon
 
-      # The only R8 and resource-shrink run in CI; assembleDebug exercises neither. Needs no
+      # Run R8 and resource shrinking here too, since assembleDebug exercises neither. Needs no
       # secrets — absent passmanRelease* properties leave the bundle unsigned with a warning.
       - name: Android release bundle
         run: ./gradlew :apps:droid:bundleRelease --no-daemon
@@ -125,3 +125,91 @@ jobs:
           gpgconf --version
       - name: Exchange OpenPGP messages
         run: ./gradlew -PpgpInterop=true :data:pgp:gpgInteropTest --no-daemon
+
+  minified-smoke:
+    name: Minified app smoke test
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SYSTEM_IMAGE: system-images;android-34;default;x86_64
+      EMULATOR_PORT: '5554'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Install Android SDK platform for Compose
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2"'
+
+      # AGP uses its pinned bundletool to make an installable APK. The signing key is
+      # disposable and no release secret is involved.
+      - name: Build universal APK from release bundle
+        run: |
+          password=$(openssl rand -hex 32)
+          export PASSMAN_RELEASE_STORE_FILE="$RUNNER_TEMP/smoke.p12"
+          export PASSMAN_RELEASE_STORE_PASSWORD="$password"
+          export PASSMAN_RELEASE_KEY_ALIAS=smoke
+          export PASSMAN_RELEASE_KEY_PASSWORD="$password"
+          trap 'rm -f "$PASSMAN_RELEASE_STORE_FILE"' EXIT
+          keytool -genkeypair -storetype PKCS12 -keystore "$PASSMAN_RELEASE_STORE_FILE" \
+            -storepass:env PASSMAN_RELEASE_STORE_PASSWORD -alias "$PASSMAN_RELEASE_KEY_ALIAS" \
+            -keyalg RSA -keysize 2048 -validity 2 -dname "CN=PassMan smoke test"
+          ./gradlew :apps:droid:packageReleaseUniversalApk --no-daemon
+
+      # An older tag may predate the smoke test. Check out the workflow's scripts
+      # after the build so the build cannot edit them before they run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/scripts
+          path: smoke-tools
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install Android emulator and system image
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" emulator platform-tools "$SYSTEM_IMAGE"'
+
+      - name: Start emulator
+        run: smoke-tools/.github/scripts/start-smoke-emulator.sh "$SYSTEM_IMAGE" "$EMULATOR_PORT" "$RUNNER_TEMP/emulator"
+
+      - name: Test the installed app
+        timeout-minutes: 20
+        run: |
+          smoke-tools/.github/scripts/smoke-test.py --serial "emulator-$EMULATOR_PORT" \
+            --apk apps/droid/build/outputs/apk_from_bundle/release/droid-release-universal.apk \
+            --output "$RUNNER_TEMP/smoke"
+
+      - name: Stop emulator
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/emulator/emulator.pid" ]]; then
+            timeout 10s "$ANDROID_HOME/platform-tools/adb" -s "emulator-$EMULATOR_PORT" emu kill ||
+              kill "$(cat "$RUNNER_TEMP/emulator/emulator.pid")" || true
+          fi
+
+      - name: Upload smoke test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: minified-smoke-diagnostics
+          path: |
+            ${{ runner.temp }}/smoke/
+            ${{ runner.temp }}/emulator/emulator.log
+          if-no-files-found: ignore
+          retention-days: 7
