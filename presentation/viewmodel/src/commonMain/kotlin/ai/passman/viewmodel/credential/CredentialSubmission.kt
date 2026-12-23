@@ -99,6 +99,27 @@ internal class CredentialSubmission(
         }
     }
 
+    /**
+     * Tries each requested insertion at most once, after the key or keystore exists. A false result or an
+     * exception, `CancellationException` included, leaves that credential unconfirmed: the write may
+     * have succeeded, so it is never tried again. What happens to the remaining credentials depends
+     * on who was cancelled:
+     *
+     * - Only the insertion was interrupted and the submitting coroutine is still active. The
+     *   cancellation is absorbed and the remaining insertions are still attempted.
+     * - The submitting coroutine itself is cancelled. Once that is seen no further insertion starts,
+     *   and every requested credential not already confirmed is unconfirmed. If there are any,
+     *   the recovery prompt is set, without suspending. This function then returns normally instead of
+     *   rethrowing; the job still completes as cancelled, so callers must check for cancellation
+     *   before starting new work.
+     *
+     * On a live form, [onComplete] runs at once if every requested insertion was confirmed, otherwise
+     * only when the user acknowledges the prompt. Once the form is cleared, no further insertion
+     * starts, no prompt appears and [onComplete] is not called.
+     *
+     * The prompt does not outlive the form. Callers must submit through [start], which makes the user
+     * acknowledge generated credentials before creation, and must not create the artifact again.
+     */
     suspend fun saveAfterPublication(
         credentials: List<SubmittedCredential>,
         publicationMessage: String,
@@ -109,7 +130,6 @@ internal class CredentialSubmission(
         for (credential in credentials) {
             if (cleared) return
             val entry = credential.entry ?: continue
-            // Cancellation stops new writes. The live form still needs recovery for every unconfirmed one.
             val saved = context.isActive && runCatching { addPassword(entry) }.getOrDefault(false)
             if (!saved) unconfirmed.add(credential)
         }

@@ -30,6 +30,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -676,21 +677,75 @@ class CreateKeyStoreCredentialTest {
     }
 
     @Test
-    fun onCreate_cancellationDuringFirstSaveLeavesBothUnconfirmedOnLiveForm() = runTest {
+    fun onCreate_childCancellationDuringFirstSaveStillAttemptsSecondSave() = runTest {
+        lateinit var storeSave: CompletableDeferred<Boolean>
+        val keySave = CompletableDeferred<Boolean>()
+        coEvery { addPassword(capture(entries)) } coAnswers {
+            if (firstArg<AddPassword.EntryData>().userName == "release") {
+                storeSave = CompletableDeferred(parent = currentCoroutineContext().job)
+                storeSave.await()
+            } else {
+                keySave.await()
+            }
+        }
+        val vm = viewModel()
+        vm.onCreate()
+        runCurrent()
+        assertEquals("release", entries.single().entryName)
+        val scopeJob = vm.viewModelScope.coroutineContext.job
+        val submission = scopeJob.children.single()
+        storeSave.cancel()
+        runCurrent()
+
+        assertEquals(listOf("release", "release: signing"), entries.map { it.entryName })
+        assertTrue(scopeJob.isActive)
+        assertTrue(submission.isActive)
+        keySave.complete(true)
+        runCurrent()
+        assertTrue(submission.isCompleted)
+        assertFalse(submission.isCancelled)
+        val prompt = assertIs<CredentialPrompt.SaveUnconfirmed>(vm.credentialPrompt.value)
+        assertEquals("Keystore password", prompt.credentials.single().label)
+        assertTrue(prompt.credentials.single().value == storePassword)
+        assertTrue(events.isEmpty())
+        vm.confirmCredentialPrompt(prompt)
+        runCurrent()
+        assertEquals(SuccessCreation, events.single())
+        assertEquals(1, requests.size)
+        assertEquals(2, entries.size)
+    }
+
+    @Test
+    fun onCreate_submissionCancellationDuringFirstSaveLeavesBothUnconfirmedOnLiveForm() = runTest {
         coEvery { addPassword(capture(entries)) } coAnswers { awaitCancellation() }
         val vm = viewModel()
         vm.onCreate()
         runCurrent()
-        assertEquals(1, entries.size)
-        vm.viewModelScope.coroutineContext.cancelChildren()
+        assertEquals("release", entries.single().entryName)
+        val scopeJob = vm.viewModelScope.coroutineContext.job
+        val submission = scopeJob.children.single()
+        vm.onKeystorePasswordChanged("edited store")
+        vm.onKeyPasswordChanged("edited alias")
+        submission.cancel()
         runCurrent()
+
+        assertTrue(scopeJob.isActive)
+        assertTrue(submission.isCancelled)
+        assertTrue(submission.isCompleted)
+        assertEquals(1, entries.size)
         val prompt = assertIs<CredentialPrompt.SaveUnconfirmed>(vm.credentialPrompt.value)
         assertTrue(prompt.saveAttempted)
         assertEquals(listOf("Keystore password", "Alias password"), prompt.credentials.map { it.label })
+        assertTrue(prompt.credentials[0].value == storePassword)
+        assertTrue(prompt.credentials[1].value == keyPassword)
         assertTrue(vm.isLoading.value)
+        assertTrue(events.isEmpty())
         vm.confirmCredentialPrompt(prompt)
         runCurrent()
         assertEquals(SuccessCreation, events.single())
+        vm.onCreate()
+        runCurrent()
+        assertEquals(1, requests.size)
         assertEquals(1, entries.size)
     }
 
