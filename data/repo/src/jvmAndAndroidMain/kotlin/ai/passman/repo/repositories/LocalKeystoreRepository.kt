@@ -83,8 +83,8 @@ class LocalKeystoreRepository(
     }
 
     private class KeystoreSession(
-        path: String,
-        name: String,
+        private val path: String,
+        private val name: String,
         val stamp: FileStamp,
         store: KeyStore,
         entries: Map<String, CachedKeystoreKey>,
@@ -102,6 +102,9 @@ class LocalKeystoreRepository(
                 cache.cacheKey(alias, key, name, path)
             }
         }
+
+        // Cache entries use the exact spelling supplied at unlock, even for equivalent paths.
+        fun getKey(alias: String) = cache.getKey(alias, name, path)
 
         fun close() {
             cache.clear()
@@ -606,10 +609,16 @@ class LocalKeystoreRepository(
                 .also { closeIfFileChanged() }
         }
 
-    private suspend fun <T : Any> withKeyCache(operation: suspend (KeyCacheManager) -> Outcome<T>): Outcome<T> {
-        val cache = synchronized(sessionLock) { activeSession?.cache }
-            ?: return Outcome.Error("Keystore not loaded", KeystoreFailure.NotFound)
-        return operation(cache)
+    private suspend fun <T : Any> withKeyCache(
+        path: String,
+        name: String,
+        operation: suspend (KeystoreSession) -> Outcome<T>,
+    ): Outcome<T> {
+        val session = closeIfFileChanged(File(path, name)) ?: return Outcome.Error(
+            "Could not read this key. Go back to the keystore list and open this keystore again.",
+            KeystoreFailure.NotFound,
+        )
+        return operation(session)
     }
 
     private fun unwrapPrivateKey(
@@ -627,17 +636,15 @@ class LocalKeystoreRepository(
     }
 
     private fun encryptionKey(
-        keyCacheManager: KeyCacheManager,
-        keystorePath: String,
-        keystoreName: String,
+        session: KeystoreSession,
         keyAlias: String,
         keyPassword: String,
     ): Outcome<Key> {
-        val cached = keyCacheManager.getKey(keyAlias, keystoreName, keystorePath)
+        val cached = session.getKey(keyAlias)
             ?: return Outcome.Error("Could not find key", KeystoreFailure.KeyNotFound)
 
         return cached.publicKey?.let { Outcome.Success(it) }
-            ?: unwrapPrivateKey(keyCacheManager, keyAlias, keyPassword)
+            ?: unwrapPrivateKey(session.cache, keyAlias, keyPassword)
     }
 
     override suspend fun encryptText(
@@ -649,8 +656,8 @@ class LocalKeystoreRepository(
         plainData: String,
     ): Outcome<EncryptedData> =
         withContext(coroutinesContextFacade.io) {
-            withKeyCache { keyCacheManager ->
-                when (val key = encryptionKey(keyCacheManager, keystorePath, keystoreName, keyAlias, keyPassword)) {
+            withKeyCache(keystorePath, keystoreName) { session ->
+                when (val key = encryptionKey(session, keyAlias, keyPassword)) {
                     is Outcome.Success -> keyStoreClient.encryptData(key.value, plainData, cipherSalt.encodeToByteArray())
                     is Outcome.Error -> key
                 }
@@ -667,8 +674,8 @@ class LocalKeystoreRepository(
     ): Outcome<EncryptedData> = withFileOutput { report ->
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
-                withKeyCache { keyCacheManager ->
-                    when (val key = encryptionKey(keyCacheManager, keystorePath, keystoreName, keyAlias, keyPassword)) {
+                withKeyCache(keystorePath, keystoreName) { session ->
+                    when (val key = encryptionKey(session, keyAlias, keyPassword)) {
                         is Outcome.Success -> {
                             outputFor(filePath, "encrypted", report) { newFile ->
                                 keyStoreClient.encryptFile(filePath, newFile.absolutePath, key.value, cipherSalt.encodeToByteArray())
@@ -692,8 +699,8 @@ class LocalKeystoreRepository(
         cipherData: String
     ): Outcome<String> =
         withContext(coroutinesContextFacade.io) {
-            withKeyCache { keyCacheManager ->
-                when (val r = unwrapPrivateKey(keyCacheManager, keyAlias, keyPassword)) {
+            withKeyCache(keystorePath, keystoreName) { session ->
+                when (val r = unwrapPrivateKey(session.cache, keyAlias, keyPassword)) {
                     is Outcome.Success -> keyStoreClient.decryptData(r.value, cipherData, cipherSalt)
                     is Outcome.Error -> r
                 }
@@ -710,8 +717,8 @@ class LocalKeystoreRepository(
     ): Outcome<String> = withFileOutput { report ->
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
-                withKeyCache { keyCacheManager ->
-                    when (val r = unwrapPrivateKey(keyCacheManager, keyAlias, keyPassword)) {
+                withKeyCache(keystorePath, keystoreName) { session ->
+                    when (val r = unwrapPrivateKey(session.cache, keyAlias, keyPassword)) {
                         is Outcome.Success -> {
                             outputFor(filePath, "decrypted", report) { newFile ->
                                 keyStoreClient.decryptFile(r.value, cipherFilePath = filePath, newFile.absolutePath, cipherSalt, keyPassword)
@@ -732,7 +739,7 @@ class LocalKeystoreRepository(
         keyAlias: String,
         data: String,
         password: String,
-    ): Outcome<String> = sign(keyAlias, password, data, isFile = false)
+    ): Outcome<String> = sign(keystorePath, keystoreName, keyAlias, password, data, isFile = false)
 
     override suspend fun signFile(
         filePath: String,
@@ -740,15 +747,17 @@ class LocalKeystoreRepository(
         keystoreName: String,
         keyAlias: String,
         password: String,
-    ): Outcome<String> = sign(keyAlias, password, filePath, isFile = true)
+    ): Outcome<String> = sign(keystorePath, keystoreName, keyAlias, password, filePath, isFile = true)
 
     private suspend fun sign(
+        path: String,
+        name: String,
         alias: String,
         password: String,
         input: String,
         isFile: Boolean,
-    ): Outcome<String> = signatureOperation(signing = true, isFile = isFile) { cache ->
-        val key = when (val result = rsaPrivateKey(cache, alias, password, CryptAction.SIGN)) {
+    ): Outcome<String> = signatureOperation(path, name, signing = true, isFile = isFile) { session ->
+        val key = when (val result = rsaPrivateKey(session.cache, alias, password, CryptAction.SIGN)) {
             is Outcome.Error -> return@signatureOperation result
             is Outcome.Success -> result.value
         }
@@ -814,20 +823,22 @@ class LocalKeystoreRepository(
         input: String,
         signature: String,
         isFile: Boolean,
-    ): Outcome<Boolean> = signatureOperation(signing = false, isFile = isFile) { cache ->
-        val publicKey = cache.getKey(alias, name, path)?.publicKey
+    ): Outcome<Boolean> = signatureOperation(path, name, signing = false, isFile = isFile) { session ->
+        val publicKey = session.getKey(alias)?.publicKey
             ?: return@signatureOperation Outcome.Error("Could not find the public key.", KeystoreFailure.KeyNotFound)
         val data = if (isFile) File(input).readBytes() else input.encodeToByteArray()
         Outcome.Success(keyStoreClient.verify(publicKey, data, signature))
     }
 
     private suspend fun <T : Any> signatureOperation(
+        path: String,
+        name: String,
         signing: Boolean,
         isFile: Boolean,
-        operation: suspend (KeyCacheManager) -> Outcome<T>,
+        operation: suspend (KeystoreSession) -> Outcome<T>,
     ): Outcome<T> = catchingCancellable {
         withContext(coroutinesContextFacade.io) {
-            withKeyCache(operation)
+            withKeyCache(path, name, operation)
         }
     }.getOrElse { failure ->
         when {
@@ -897,10 +908,10 @@ class LocalKeystoreRepository(
         block: (Key, PrivateKey, ByteArray, File) -> Outcome<T>,
     ): Outcome<T> = withFileOutput { report ->
         val signing = action == CryptAction.ENCRYPT_AND_SIGN
-        signatureOperation(signing, isFile = true) { cache ->
-            val cached = cache.getKey(alias, name, path)
+        signatureOperation(path, name, signing, isFile = true) { session ->
+            val cached = session.getKey(alias)
                 ?: return@signatureOperation Outcome.Error("Could not find the key.", KeystoreFailure.KeyNotFound)
-            val privateKey = when (val result = rsaPrivateKey(cache, alias, password, action)) {
+            val privateKey = when (val result = rsaPrivateKey(session.cache, alias, password, action)) {
                 is Outcome.Error -> return@signatureOperation result
                 is Outcome.Success -> result.value
             }
@@ -997,15 +1008,22 @@ class LocalKeystoreRepository(
     /**
      * Listing keystores must not lock the one another screen has open, but a file that was replaced or
      * deleted may no longer hold the keys this session still offers.
+     *
+     * Returns the loaded store only when it is the [requested] one, if given, and its file is unchanged.
      */
-    private fun closeIfFileChanged() {
+    private fun closeIfFileChanged(requested: File? = null): KeystoreSession? {
         synchronized(sessionLock) {
-            val session = activeSession ?: return
+            val session = activeSession ?: return null
+            if (requested != null && canonicalOf(requested) != canonicalOf(session.file)) return null
+
+            // Unreadable attributes prevent using the key but do not prove the store changed.
             val current = stamp(session.file).getOrElse {
-                if (it !is NoSuchFileException) return
+                if (it !is NoSuchFileException) return null
                 null
             }
-            if (current != session.stamp) replaceSession(null)
+            if (current == session.stamp) return session
+            replaceSession(null)
+            return null
         }
     }
 

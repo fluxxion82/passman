@@ -6,6 +6,7 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.crypto.model.CryptAction
 import ai.passman.domain.keystore.AddKeystoreKey
 import ai.passman.domain.keystore.CreateKeyStore
+import ai.passman.domain.keystore.Encrypt
 import ai.passman.domain.keystore.GetKeystore
 import ai.passman.domain.keystore.GetKeystoreAliases
 import ai.passman.domain.keystore.GetKeystoreKey
@@ -176,6 +177,24 @@ class KeystoreToolsAfterAddKeyTest : KeystoreDetailsTestFixture() {
     }
 
     @Test
+    fun toolsRejectTextEncryptionAfterKeystoreFileIsDeleted() = runBlocking {
+        val tools = openTools(unlockDetails())
+        assertRsaTools(tools)
+        tools.onInputTextChanged("plain text")
+        assertTrue(File(store.path, store.name).delete())
+
+        tools.onActionClick()
+        withTimeout(60_000) { tools.isLoading.first { !it } }
+
+        assertEquals("", tools.outputData.value)
+        assertTrue(tools.isError.value)
+        assertEquals(
+            "Could not read this key. Go back to the keystore list and open this keystore again.",
+            tools.errorMessage.value,
+        )
+    }
+
+    @Test
     fun toolsExplainMissingKeyEvenAfterPasswordEdit() = runBlocking {
         val tools = openTools(rsaAlias)
         assertTrue(tools.availableActions.value.isEmpty())
@@ -206,7 +225,7 @@ class KeystoreToolsAfterAddKeyTest : KeystoreDetailsTestFixture() {
             initialAction = CryptAction.ENCRYPT,
             initialFileTarget = false,
             getKeystoreKey = GetKeystoreKey(repository),
-            encrypt = mockk(relaxed = true),
+            encrypt = Encrypt(repository),
             decrypt = mockk(relaxed = true),
             sign = mockk(relaxed = true),
             verifySignatureKeystore = mockk(relaxed = true),

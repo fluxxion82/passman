@@ -18,6 +18,7 @@ import ai.passman.repo.di.KEYSTORE_CACHE
 import ai.passman.repo.di.VAULT_SESSION_HANDLE
 import ai.passman.domain.base.CoroutinesContextFacade
 import ai.passman.domain.base.DefaultContextFacade
+import ai.passman.domain.base.catchingCancellable
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.keystore.DecryptAndVerifyFile
@@ -33,8 +34,10 @@ import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import java.io.File
 import java.math.BigInteger
+import java.nio.file.AccessDeniedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.Key
 import java.security.KeyPairGenerator
 import java.security.KeyStore
@@ -98,6 +101,7 @@ class LocalKeystoreRepositoryTest {
     private lateinit var localDir: File
     private lateinit var keystoreDir: File
     private lateinit var repository: LocalKeystoreRepository
+    private val keyCaches = mutableListOf<KeyCacheManager>()
     private val preferences = FakePreferences()
     private lateinit var sessionScope: Scope
 
@@ -159,7 +163,7 @@ class LocalKeystoreRepositoryTest {
                         scoped(named(VAULT_SESSION_HANDLE)) { VaultSession() } onClose { it?.destroy() }
                     }
                     scope(named("keystoreCacheScope")) {
-                        scoped(named(KEYSTORE_CACHE)) { KeyCacheManager() }
+                        scoped(named(KEYSTORE_CACHE)) { KeyCacheManager().also { keyCaches.add(it) } }
                     }
                 },
             )
@@ -868,6 +872,72 @@ class LocalKeystoreRepositoryTest {
         replaceStore()
 
         assertNull(repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, rsaAlias))
+    }
+
+    @Test
+    fun operations_rejectReplacementWithAnotherKeyUnderTheSameAlias() = runBlocking {
+        val replacement = replacementStore(KeystoreKey(rsaAlias, rsaPassword, KeystoreKeyAlgorithm.RSA))
+        assertChangedStoreRejected { file ->
+            Files.copy(replacement.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    @Test
+    fun operations_rejectDeletedStore() = runBlocking {
+        assertChangedStoreRejected { file -> Files.delete(file.toPath()) }
+    }
+
+    @Test
+    fun signText_refusesUnreadableFileAttributesAndKeepsTheStoreOpen() = runBlocking {
+        val directory = keystoreDir.toPath()
+        if (!Files.getFileStore(directory).supportsFileAttributeView("posix")) return@runBlocking
+        loadAliases()
+        val permissions = Files.getPosixFilePermissions(directory)
+        try {
+            Files.setPosixFilePermissions(directory, emptySet())
+            // A privileged process may still be able to read the file attributes.
+            val attributes = catchingCancellable {
+                Files.readAttributes(directory.resolve(keystoreName), BasicFileAttributes::class.java)
+            }
+            if (attributes.exceptionOrNull() !is AccessDeniedException) return@runBlocking
+
+            val sign = RsaOperation("signText") {
+                repository.signText(keystoreDir.absolutePath, it, rsaAlias, "plain text", rsaPassword)
+            }
+            assertOperationRejected(sign, keystoreName)
+            assertEquals(KeystoreKeyAlgorithm.RSA, loadedKey(rsaAlias).keyAlgorithm)
+        } finally {
+            Files.setPosixFilePermissions(directory, permissions)
+        }
+        assertRsaTextRoundTrip()
+    }
+
+    @Test
+    fun operations_rejectAnotherStoreAndKeepTheLoadedStoreOpen() = runBlocking {
+        val other = copyStore()
+        forEachRsaOperation { operation ->
+            assertOperationRejected(operation, other.name)
+            assertRsaTextRoundTrip(operation.name)
+        }
+    }
+
+    @Test
+    fun operations_keepWorkingAfterListingAndLookingUpAnotherStore() = runBlocking {
+        val other = copyStore()
+        forEachRsaOperation { operation ->
+            repository.getAllKeystores()
+            assertIs<KeystoreLookup.Found>(repository.loadKeystore(keystoreDir.absolutePath, other.name), operation.name)
+
+            val value = assertIs<Outcome.Success<*>>(operation.run(keystoreName), operation.name).value
+            if (value is Boolean) assertTrue(value, operation.name)
+        }
+    }
+
+    @Test
+    fun signText_acceptsEquivalentKeystoreDirectory() = runBlocking {
+        loadAliases()
+
+        assertRsaTextRoundTrip(signingPath = File(keystoreDir, ".").absolutePath)
     }
 
     @Test
@@ -2104,8 +2174,8 @@ class LocalKeystoreRepositoryTest {
 
     private val outputDir: File get() = File(localDir, Platform.CRYPT_OUTPUT_DIR)
 
-    private fun outputNames(): List<String> =
-        if (outputDir.exists()) assertNotNull(outputDir.list()).toList() else emptyList()
+    private fun outputNames(message: String? = null): List<String> =
+        if (outputDir.exists()) assertNotNull(outputDir.list(), message).toList() else emptyList()
 
     private fun encryptRequest(source: File) = EncryptAndSignFile.Request(
         keystoreDir.absolutePath, keystoreName, rsaAlias, rsaPassword, "salt", source.absolutePath,
@@ -2120,6 +2190,78 @@ class LocalKeystoreRepositoryTest {
         return source.apply { writeBytes(envelope) }
     }
 
+    private class RsaOperation(val name: String, val run: suspend (storeName: String) -> Outcome<*>)
+
+    private suspend fun forEachRsaOperation(test: suspend (RsaOperation) -> Unit) {
+        loadAliases()
+        val path = keystoreDir.absolutePath
+        val source = File(signatureInputPath())
+        val text = source.readText()
+        val ciphertext = encryptRsa(text)
+        val signature = signRsaFile(source.absolutePath)
+        val encrypted = encryptedInput()
+        val fileSignature = signRsaFile(encrypted.absolutePath)
+        val operations = listOf(
+            RsaOperation("encryptText") { repository.encryptText(path, it, rsaAlias, "", "salt", text) },
+            RsaOperation("encryptFile") { repository.encryptFile(path, it, rsaAlias, "", "salt", source.absolutePath) },
+            RsaOperation("decryptText") { repository.decryptText(path, it, rsaAlias, rsaPassword, "salt", ciphertext) },
+            RsaOperation("decryptFile") {
+                repository.decryptFile(path, it, rsaAlias, rsaPassword, "salt", encrypted.absolutePath)
+            },
+            RsaOperation("signText") { repository.signText(path, it, rsaAlias, text, rsaPassword) },
+            RsaOperation("signFile") { repository.signFile(source.absolutePath, path, it, rsaAlias, rsaPassword) },
+            RsaOperation("verifySignature") { repository.verifySignature(path, it, rsaAlias, text, signature) },
+            RsaOperation("verifySignatureFile") {
+                repository.verifySignatureFile(path, it, rsaAlias, encrypted.absolutePath, fileSignature)
+            },
+            RsaOperation("encryptAndSignFile") {
+                repository.encryptAndSignFile(encryptRequest(source).copy(keystoreName = it))
+            },
+            RsaOperation("decryptAndVerifyFile") {
+                repository.decryptAndVerifyFile(decryptRequest(encrypted, fileSignature).copy(keystoreName = it))
+            },
+        )
+
+        // Each rejection can close the store. Reload it and report every operation that failed.
+        val failures = mutableListOf<String>()
+        for (operation in operations) {
+            loadAliases(message = operation.name)
+            try {
+                test(operation)
+            } catch (failure: AssertionError) {
+                failures.add(failure.message ?: operation.name)
+            }
+        }
+        assertTrue(failures.isEmpty(), failures.joinToString("\n"))
+    }
+
+    private suspend fun assertChangedStoreRejected(change: (File) -> Unit) {
+        val file = File(keystoreDir, keystoreName)
+        val original = file.readBytes()
+        forEachRsaOperation { operation ->
+            change(file)
+            try {
+                assertOperationRejected(operation, keystoreName)
+                assertStoreUnloaded(operation.name)
+            } finally {
+                file.writeBytes(original)
+            }
+        }
+    }
+
+    private suspend fun assertOperationRejected(operation: RsaOperation, requestedName: String) {
+        val before = outputNames(operation.name).toSet()
+        val result = operation.run(requestedName)
+        assertEquals(before, outputNames(operation.name).toSet(), operation.name)
+        val error = assertIs<Outcome.Error>(result, operation.name)
+        assertEquals(KeystoreFailure.NotFound, error.cause, operation.name)
+        assertEquals(
+            "Could not read this key. Go back to the keystore list and open this keystore again.",
+            error.message,
+            operation.name,
+        )
+    }
+
     private fun editFixtureStore(edit: (KeyStore) -> Unit) {
         val store = JvmKeyStoreClient().getKeyStoreInfo(
             Keystore(keystoreDir.absolutePath, keystoreName, keystorePassword),
@@ -2132,12 +2274,16 @@ class LocalKeystoreRepositoryTest {
 
     private fun copyStore() = File(keystoreDir, keystoreName).copyTo(File(keystoreDir, "other.pfx"))
 
-    private fun replaceStore() {
+    private fun replacementStore(initialKey: KeystoreKey? = null): File {
         val replacement = JvmKeyStoreClient().createKeyStore(
-            KeyStoreType.PKCS12, keystoreDir.absolutePath, "replacement.pfx", keystorePassword,
+            KeyStoreType.PKCS12, keystoreDir.absolutePath, "replacement.pfx", keystorePassword, initialKey,
         ).getOrThrow()
+        return File(replacement.path, replacement.name)
+    }
+
+    private fun replaceStore() {
         Files.move(
-            File(replacement.path, replacement.name).toPath(),
+            replacementStore().toPath(),
             File(keystoreDir, keystoreName).toPath(),
             StandardCopyOption.REPLACE_EXISTING,
         )
@@ -2151,21 +2297,23 @@ class LocalKeystoreRepositoryTest {
         })
     }
 
-    private suspend fun loadAliases(name: String = keystoreName): List<KeystoreKey> {
-        assertIs<KeystoreLookup.Found>(repository.loadKeystore(keystoreDir.absolutePath, name))
+    private suspend fun loadAliases(name: String = keystoreName, message: String? = null): List<KeystoreKey> {
+        assertIs<KeystoreLookup.Found>(repository.loadKeystore(keystoreDir.absolutePath, name), message)
         return assertIs<Outcome.Success<List<KeystoreKey>>>(
             repository.getAliases(keystoreDir.absolutePath, name, keystorePassword),
+            message,
         ).value
     }
 
     private suspend fun loadedKey(alias: String) =
         assertNotNull(repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, alias))
 
-    private suspend fun assertStoreUnloaded() {
-        // The operation goes first: the lookup closes a changed store itself and would hide one left open.
+    private suspend fun assertStoreUnloaded(message: String? = null) {
+        // Inspect the caches first because both operations and lookups can close a changed store.
+        keyCaches.forEach { assertNull(it.keyStore, message) }
         val result = repository.signText(keystoreDir.absolutePath, keystoreName, rsaAlias, "plain text", rsaPassword)
-        assertEquals(KeystoreFailure.NotFound, assertIs<Outcome.Error>(result).cause)
-        assertNull(repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, rsaAlias))
+        assertEquals(KeystoreFailure.NotFound, assertIs<Outcome.Error>(result, message).cause, message)
+        assertNull(repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, rsaAlias), message)
     }
 
     private suspend fun encryptRsa(plaintext: String): String =
@@ -2181,14 +2329,18 @@ class LocalKeystoreRepositoryTest {
         }
     }
 
-    private suspend fun assertRsaTextRoundTrip() {
+    private suspend fun assertRsaTextRoundTrip(
+        message: String? = null,
+        signingPath: String = keystoreDir.absolutePath,
+    ) {
         val signature = assertIs<Outcome.Success<String>>(
-            repository.signText(keystoreDir.absolutePath, keystoreName, rsaAlias, "plain text", rsaPassword),
+            repository.signText(signingPath, keystoreName, rsaAlias, "plain text", rsaPassword),
+            message,
         ).value
         val verified = repository.verifySignature(
             keystoreDir.absolutePath, keystoreName, rsaAlias, "plain text", signature,
         )
-        assertEquals(Outcome.Success(true), verified)
+        assertEquals(Outcome.Success(true), verified, message)
     }
 
     private fun signatureInputPath(): String = File(localDir, "notes.txt").apply { writeText("plain text") }.absolutePath
