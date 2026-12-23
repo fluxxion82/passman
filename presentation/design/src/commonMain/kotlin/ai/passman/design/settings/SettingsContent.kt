@@ -12,6 +12,7 @@ import androidx.compose.foundation.verticalScroll
 import ai.passman.design.core.PasswordVisibilityToggle
 import ai.passman.design.core.button.PassmanPrimaryButton
 import ai.passman.design.core.formKeyboardNavigation
+import ai.passman.design.util.recoveryFilesAreAppPrivate
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.TextField
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -88,6 +89,7 @@ fun SettingsContent(
     onPortableVaultDialogDismissed: () -> Unit,
     onPortableVaultRecoveryCopyClicked: () -> Unit,
     onPortableVaultRecoveryUpgradeClicked: () -> Unit,
+    filesAreAppPrivate: Boolean = recoveryFilesAreAppPrivate,
 ) {
     Column(
         modifier = Modifier
@@ -204,6 +206,7 @@ fun SettingsContent(
         if (portableVaultDialogVisible && portableVaultAccess != null) {
             PortableVaultAccessDialog(
                 access = portableVaultAccess,
+                filesAreAppPrivate = filesAreAppPrivate,
                 onDismiss = onPortableVaultDialogDismissed,
                 onCopy = onPortableVaultRecoveryCopyClicked,
                 onUpgrade = onPortableVaultRecoveryUpgradeClicked,
@@ -354,6 +357,7 @@ private fun BiometricEnrolDialog(
 @Composable
 private fun PortableVaultAccessDialog(
     access: PortableVaultAccess,
+    filesAreAppPrivate: Boolean,
     onDismiss: () -> Unit,
     onCopy: () -> Unit,
     onUpgrade: () -> Unit,
@@ -373,6 +377,16 @@ private fun PortableVaultAccessDialog(
                 )
                 Spacer(Modifier.height(12.dp))
                 Text(access.recoveryPassword, style = MaterialTheme.typography.bodyMedium)
+                if (filesAreAppPrivate) {
+                    val secret = if (legacy) "password" else "phrase"
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "On Android, the files listed below are private to Passman and are not backed up. " +
+                            "If this phone is lost or reset, or Passman is uninstalled, they are gone and " +
+                            "this $secret alone recovers nothing.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
                 Spacer(Modifier.height(12.dp))
                 PassmanPrimaryButton(
                     text = if (legacy) "Copy recovery password" else "Copy recovery phrase",
