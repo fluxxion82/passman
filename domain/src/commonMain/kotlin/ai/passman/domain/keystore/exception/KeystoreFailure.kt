@@ -7,6 +7,7 @@ sealed class KeystoreFailure {
     data object KeyNotFound : Failure.FeatureFailure()
     data object GetAliasesFailure : Failure.FeatureFailure()
     data object CreateKeystore : Failure.FeatureFailure()
+    data object AliasAlreadyExists : Failure.FeatureFailure()
     data object KeyGenerationFailure : Failure.FeatureFailure()
     data object ChangePasswordFailure : Failure.FeatureFailure()
     data object EncryptFailure : Failure.FeatureFailure()

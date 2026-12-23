@@ -12,6 +12,7 @@ import ai.passman.repo.di.KEYSTORE_CACHE
 import ai.passman.domain.base.DefaultContextFacade
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
+import ai.passman.domain.keystore.exception.KeystoreFailure
 import ai.passman.domain.keystore.model.KeyStoreType
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
 import ai.passman.domain.keystore.model.KeystoreLookup
@@ -20,11 +21,13 @@ import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import java.io.File
 import java.nio.file.Files
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -96,14 +99,16 @@ class LocalKeystoreRepositoryTest {
                 },
             )
         }
-        repository = LocalKeystoreRepository(
-            platform = FakePlatform(localDir),
-            userPreferences = FakePreferences(),
-            keyStoreClient = client,
-            coroutinesContextFacade = DefaultContextFacade(),
-            keystoreTransferService = FakeTransferService(),
-        )
+        repository = repositoryWith(client)
     }
+
+    private fun repositoryWith(client: KeystoreClient) = LocalKeystoreRepository(
+        platform = FakePlatform(localDir),
+        userPreferences = FakePreferences(),
+        keyStoreClient = client,
+        coroutinesContextFacade = DefaultContextFacade(),
+        keystoreTransferService = FakeTransferService(),
+    )
 
     @AfterTest
     fun tearDown() {
@@ -161,6 +166,92 @@ class LocalKeystoreRepositoryTest {
         val added = repository.getKeystoreKey(keystoreDir.absolutePath, keystoreName, "added-rsa")
         assertEquals(KeystoreKeyAlgorithm.RSA, added.keyAlgorithm)
     }
+
+    @Test
+    fun updateKeystore_rejectsWrongStorePassword() = runBlocking {
+        val file = File(keystoreDir, keystoreName)
+        val before = file.readBytes()
+
+        val result = addRsaKey("new-key", storePassword = "wrong-password")
+
+        val error = assertIs<Outcome.Error>(result)
+        assertEquals(KeystoreFailure.KeyGenerationFailure, error.cause)
+        assertEquals("Could not update the keystore. Check the password and file permissions.", error.message)
+        assertContentEquals(before, file.readBytes())
+    }
+
+    @Test
+    fun updateKeystore_rejectsDeletedStore() = runBlocking {
+        val file = File(keystoreDir, keystoreName)
+        assertTrue(file.delete())
+
+        val result = addRsaKey("new-key")
+
+        val error = assertIs<Outcome.Error>(result)
+        assertEquals(KeystoreFailure.KeyGenerationFailure, error.cause)
+        assertEquals("Could not open the keystore file. Check that it still exists.", error.message)
+        assertFalse(file.exists())
+    }
+
+    @Test
+    fun updateKeystore_rejectsExistingAliasAndPreservesRsaKey() = runBlocking {
+        loadAliases()
+        val encrypted = encryptRsa("before the update")
+        val file = File(keystoreDir, keystoreName)
+        val before = file.readBytes()
+
+        val result = addRsaKey(rsaAlias)
+
+        val error = assertIs<Outcome.Error>(result)
+        assertEquals(KeystoreFailure.AliasAlreadyExists, error.cause)
+        assertEquals("A key named \"$rsaAlias\" already exists in this keystore.", error.message)
+        assertContentEquals(before, file.readBytes())
+        // Reload so the cached key cannot hide a replacement on disk.
+        loadAliases()
+        val decrypted = repository.decryptText(
+            keystoreDir.absolutePath, keystoreName, rsaAlias, rsaPassword, "salt", encrypted,
+        )
+        assertEquals("before the update", assertIs<Outcome.Success<String>>(decrypted).value)
+    }
+
+    @Test
+    fun updateKeystore_rejectsSuccessWithFalse() = runBlocking {
+        stubAddKeyResult(Result.success(false))
+
+        val error = assertIs<Outcome.Error>(addRsaKey("new-key"))
+
+        assertEquals(KeystoreFailure.KeyGenerationFailure, error.cause)
+        assertEquals("Error adding key", error.message)
+    }
+
+    @Test
+    fun updateKeystore_rethrowsCancellationFromFailedResult() = runBlocking<Unit> {
+        stubAddKeyResult(Result.failure(CancellationException("cancelled")))
+
+        assertFailsWith<CancellationException> { addRsaKey("new-key") }
+    }
+
+    private fun stubAddKeyResult(result: Result<Boolean>) {
+        val client = object : KeystoreClient by JvmKeyStoreClient() {
+            override fun addKeystoreKey(
+                keystore: Keystore,
+                keyAlias: String,
+                keyPassword: String,
+                algorithm: KeystoreKeyAlgorithm,
+            ): Result<Boolean> = result
+        }
+        repository = repositoryWith(client)
+    }
+
+    private suspend fun addRsaKey(alias: String, storePassword: String = keystorePassword) =
+        repository.updateKeystore(
+            keystorePath = keystoreDir.absolutePath,
+            keystoreName = keystoreName,
+            keystorePassword = storePassword,
+            newKeyAlias = alias,
+            newKeyPassword = rsaPassword,
+            newKeyAlgo = KeystoreKeyAlgorithm.RSA,
+        )
 
     private fun createRequest(name: String, alias: String = "main") =
         ai.passman.domain.keystore.CreateKeyStore.CreateRequest(

@@ -25,7 +25,10 @@ interface KeystoreClient {
         initialKey: KeystoreKey? = null,
     ): Result<Keystore>
     fun getKeyStoreInfo(keystore: Keystore): Result<KeyStore?>
+
+    /** Returns success with `true` only after saving a new key under an unused alias, or failure with the cause. */
     fun addKeystoreKey(keystore: Keystore, keyAlias: String, keyPassword: String, algorithm: KeystoreKeyAlgorithm): Result<Boolean>
+
     fun deleteKeystore(keystore: Keystore): Boolean
     fun deleteKeyStoreKey(keystore: Keystore, keyAlias: String): Boolean
     fun changeKeystorePassword(

@@ -6,6 +6,7 @@ import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.crypto.io.ArtifactDirectoryLock
 import ai.passman.crypto.io.DurableFiles
 import ai.passman.keystore.KeystoreClient
+import ai.passman.keystore.exception.KeystoreAliasConflict
 import ai.passman.keystore.model.Keystore
 import ai.passman.cache.KeyCacheManager
 import ai.passman.cache.CachedKeystoreKey
@@ -38,9 +39,12 @@ import ai.passman.domain.settings.exception.TransferFailure
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.repository.UserPreferences
 import java.io.File
+import java.io.FileNotFoundException
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
+import java.security.GeneralSecurityException
 import java.security.Key
 import java.util.*
 import kotlinx.coroutines.CancellationException
@@ -420,11 +424,23 @@ class LocalKeystoreRepository(
                 // the fallback-free default only when nothing was chosen at all.
                 algorithm = newKeyAlgo ?: KeystoreKeyAlgorithm.RSA,
             )
-            if (isAdded.isSuccess) {
-                Outcome.Success(Unit)
-            } else {
-                val exception = isAdded.exceptionOrNull()
-                Outcome.Error(exception?.message ?: "Error adding key", KeystoreFailure.KeyGenerationFailure)
+            if (isAdded.getOrNull() == true) return@withContext Outcome.Success(Unit)
+
+            when (val failure = isAdded.exceptionOrNull()) {
+                is CancellationException -> throw failure
+                is KeystoreAliasConflict -> Outcome.Error(
+                    "A key named \"${failure.alias}\" already exists in this keystore.",
+                    KeystoreFailure.AliasAlreadyExists,
+                )
+                is FileNotFoundException -> Outcome.Error(
+                    "Could not open the keystore file. Check that it still exists.",
+                    KeystoreFailure.KeyGenerationFailure,
+                )
+                is IOException, is GeneralSecurityException -> Outcome.Error(
+                    "Could not update the keystore. Check the password and file permissions.",
+                    KeystoreFailure.KeyGenerationFailure,
+                )
+                else -> Outcome.Error(failure?.message ?: "Error adding key", KeystoreFailure.KeyGenerationFailure)
             }
         } else {
             Outcome.Error("Error adding key", KeystoreFailure.KeyGenerationFailure)

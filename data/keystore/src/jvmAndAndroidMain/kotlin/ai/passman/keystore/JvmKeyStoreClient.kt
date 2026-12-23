@@ -5,8 +5,10 @@ import ai.passman.crypto.io.ArtifactDirectoryLock
 import ai.passman.crypto.io.DurableFiles
 import ai.passman.crypto.io.DurableWriter
 import ai.passman.crypto.vault.IdentityStorePassword
+import ai.passman.keystore.exception.KeystoreAliasConflict
 import ai.passman.keystore.model.Keystore
 import ai.passman.logging.KLogger
+import ai.passman.domain.base.catchingCancellable
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.base.model.isSuccessful
 import ai.passman.domain.crypto.exception.CryptoFailure
@@ -20,6 +22,7 @@ import ai.passman.domain.user.exception.AuthFailure
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.math.BigInteger
 import java.security.*
@@ -457,66 +460,57 @@ class JvmKeyStoreClient(
     }
 
     /**
-     * Load, edit and store under one lock — see [inArtifactDirectory] for why the load is inside it.
+     * Load, edit and store under one lock - see [inArtifactDirectory] for why the load is inside it.
      *
-     * The lock is taken **inside** the `runCatching`, not around it. This method reports failure as a
-     * `Result`, and the lock can refuse when the directory is busy; taken outside, that refusal would
-     * be thrown at callers who are only prepared for a failed `Result` —
-     * `LocalKeystoreRepository.updateKeystore` does not catch, and `AddKeystoreKeyViewModel` calls it
-     * from a bare `viewModelScope.launch`. A sync holding the lock past its budget would then be a
-     * crash on the Add Key button instead of the error the contract promises.
+     * The lock is taken inside [catchingCancellable], so a directory a sync is holding becomes a
+     * failed `Result` rather than a throw at callers prepared only for the former.
      */
-    override fun addKeystoreKey(keystore: Keystore, keyAlias: String, keyPassword: String, algorithm: KeystoreKeyAlgorithm): Result<Boolean> =
-        runCatching {
-            inArtifactDirectory(keystore.path) {
-                addKeystoreKeyLocked(keystore, keyAlias, keyPassword, algorithm).getOrThrow()
-            }
+    override fun addKeystoreKey(
+        keystore: Keystore,
+        keyAlias: String,
+        keyPassword: String,
+        algorithm: KeystoreKeyAlgorithm,
+    ): Result<Boolean> = catchingCancellable {
+        inArtifactDirectory(keystore.path) {
+            addKeystoreKeyLocked(keystore, keyAlias, keyPassword, algorithm)
         }
+        true
+    }
 
-    private fun addKeystoreKeyLocked(keystore: Keystore, keyAlias: String, keyPassword: String, algorithm: KeystoreKeyAlgorithm): Result<Boolean> {
-        return runCatching {
-            loadKeyStoreFromPath(
-                keystorePath = keystore.path,
-                keystoreName = keystore.name,
-                keystorePassword = keystore.password,
-            )?.let { kStore ->
-                withProviderMatching(kStore) {
-                    when (algorithm) {
-                        KeystoreKeyAlgorithm.RSA -> {
-                            val keyPair = KeyService.createRSAKeys()
-                            val certificate = createRootCertificate(keyPair)
+    private fun addKeystoreKeyLocked(
+        keystore: Keystore,
+        keyAlias: String,
+        keyPassword: String,
+        algorithm: KeystoreKeyAlgorithm,
+    ) {
+        val file = File(keystore.path, keystore.name)
+        if (!file.exists()) throw FileNotFoundException("The keystore file does not exist")
+        val store = loadPkcs12(file, keystore.password.toCharArray())
+        withProviderMatching(store) {
+            if (store.containsAlias(keyAlias)) throw KeystoreAliasConflict(keyAlias)
 
-                            val certChain = arrayOfNulls<Certificate>(1)
-                            certChain[0] = certificate
-                            kStore.setKeyEntry(
-                                keyAlias,
-                                keyPair.private,
-                                keyPassword.toCharArray(),
-                                certChain
-                            )
-                        }
-
-                        KeystoreKeyAlgorithm.AES -> {
-                            val encryptionKey = KeyService.createAESKey()
-                            kStore.setKeyEntry(
-                                keyAlias,
-                                encryptionKey,
-                                keyPassword.toCharArray(),
-                                null,
-                            )
-                        }
-
-                        KeystoreKeyAlgorithm.UNKNOWN -> error("unknown keystore key algorithm")
-                    }
-
-                    durable.write(File(keystore.path, keystore.name)) { out ->
-                        kStore.store(out, keystore.password.toCharArray())
-                    }
+            when (algorithm) {
+                KeystoreKeyAlgorithm.RSA -> {
+                    val keyPair = KeyService.createRSAKeys()
+                    store.setKeyEntry(
+                        keyAlias,
+                        keyPair.private,
+                        keyPassword.toCharArray(),
+                        arrayOf<Certificate>(createRootCertificate(keyPair)),
+                    )
                 }
-                true
-            } ?: false
-        }.onFailure {
-            KLogger.i { "new default keystore: ${it.message}" }
+
+                KeystoreKeyAlgorithm.AES -> store.setKeyEntry(
+                    keyAlias,
+                    KeyService.createAESKey(),
+                    keyPassword.toCharArray(),
+                    null,
+                )
+
+                KeystoreKeyAlgorithm.UNKNOWN -> error("unknown keystore key algorithm")
+            }
+
+            durable.write(file) { out -> store.store(out, keystore.password.toCharArray()) }
         }
     }
 

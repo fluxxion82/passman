@@ -3,8 +3,10 @@ package ai.passman.viewmodel.keystore.create
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.keystore.AddKeystoreKey
 import ai.passman.domain.keystore.GetKeystore
-import ai.passman.domain.password.AddPassword
+import ai.passman.domain.keystore.model.KeyStoreInfo
+import ai.passman.domain.keystore.model.KeyStoreType
 import ai.passman.domain.keystore.model.KeystoreLookup
+import ai.passman.domain.password.AddPassword
 import ai.passman.domain.user.exception.AuthFailure
 import ai.passman.viewvo.navigation.Back
 import ai.passman.viewvo.navigation.ErrorCreation
@@ -15,6 +17,8 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -64,6 +68,30 @@ class AddKeystoreKeyViewModelTest {
             ErrorCreation("the keystore could not be read"),
             vm.navigation.tryReceive().getOrNull(),
         )
+    }
+
+    @Test
+    fun `a failed add reports only the error and skips saving the password`() = runTest {
+        val store = KeyStoreInfo("/tmp/store.pfx", "store", "", emptyList(), KeyStoreType.PKCS12)
+        coEvery { getKeystore.invoke(any()) } returns flowOf(KeystoreLookup.Found(store))
+        val error = Outcome.Error("Alias already exists", AuthFailure.KeystoreCreationFailure)
+        coEvery { addKeystoreKey.invoke(any()) } returns error
+        val vm = newVm()
+        vm.onKeyAliasChanged("existing")
+        vm.onKeyPasswordChanged("key-password")
+        vm.onKeystorePasswordChanged("store-password")
+        vm.onSavePasswordClicked(true)
+        runCurrent()
+        assertTrue(vm.isSavePassToListChecked.value)
+
+        vm.onAddKeyClick()
+        runCurrent()
+
+        assertEquals(ErrorCreation(error.message), vm.navigation.tryReceive().getOrNull())
+        advanceUntilIdle()
+        assertTrue(vm.navigation.tryReceive().isFailure)
+        coVerify(exactly = 0) { addPassword.invoke(any()) }
+        assertFalse(vm.isLoading.value)
     }
 
     private fun newVm() = AddKeystoreKeyViewModel(
