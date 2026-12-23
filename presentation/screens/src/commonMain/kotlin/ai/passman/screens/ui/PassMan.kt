@@ -146,7 +146,9 @@ fun PassMan(
         // The bar's height is deliberately NOT applied to the content: the back button
         // floats over the screen so the login/signup title keeps the same 100dp offset as
         // the welcome screen instead of dropping by the bar height. The only screens that
-        // show this bar (Login/Signup) are non-scrolling and start their content below it.
+        // show this bar (Login/Signup) start their content below it. They scroll in a short
+        // window, and the bar takes pointer input across its full width, so a form scrolled
+        // up under the bar cannot be tapped there.
         PassManContent(navController, snackbarHostState, showBack, onThemeModeChanged)
     }
 }
