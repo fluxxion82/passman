@@ -3,14 +3,32 @@ package ai.passman.platform.transfer
 import ai.passman.crypto.io.ArtifactDirectoryLock
 import ai.passman.crypto.io.DurableFiles
 import ai.passman.keystore.KeystoreClient
+import ai.passman.logging.KLogger
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.UncheckedIOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.FileVisitOption.FOLLOW_LINKS
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.zip.ZipEntry
+import java.util.zip.ZipException
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import kotlin.io.path.ExperimentalPathApi
+import kotlin.io.path.deleteRecursively
 
 object DirectoryBundler {
     const val HYBRID_KEY_FILE_NAME = "hybrid.key"
@@ -183,16 +201,56 @@ object DirectoryBundler {
         val exclusions = exclusionsFor(sourceDir, excludeBaseNames)
         val out = ByteArrayOutputStream()
         ZipOutputStream(out).use { zip ->
-            sourceDir.walkTopDown()
-                .filter { it.isFile && !exclusions.excludes(it) }
-                .forEach { file ->
-                    val entryName = file.relativeTo(sourceDir).invariantSeparatorsPath
-                    zip.putNextEntry(ZipEntry(entryName))
-                    file.inputStream().use { it.copyTo(zip) }
-                    zip.closeEntry()
+            val root = sourceDir.toPath()
+            val visitor = object : SimpleFileVisitor<Path>() {
+                override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
+                    // The keyring writer renames its publishing temp without taking our lock, so an
+                    // excluded file may be gone by now. Any other failure could hide eligible keys.
+                    val vanished = exc is NoSuchFileException && file != root
+                    if (vanished && exclusions.excludesName(file.fileName.toString())) return FileVisitResult.CONTINUE
+                    throw exc
                 }
+
+                override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                    val candidate = file.toFile()
+                    if (exclusions.excludes(candidate)) return FileVisitResult.CONTINUE
+                    // FOLLOW_LINKS can fall back to the link's own attributes when its target
+                    // cannot be read. Only a dangling link is safe to skip.
+                    if (attrs.isSymbolicLink && !Files.notExists(file)) {
+                        throw IOException("Cannot read bundle source link target: $file")
+                    }
+                    if (attrs.isRegularFile) {
+                        val entryName = candidate.relativeTo(sourceDir).invariantSeparatorsPath
+                        zip.putNextEntry(ZipEntry(entryName))
+                        candidate.inputStream().use { it.copyTo(zip) }
+                        zip.closeEntry()
+                    }
+                    return FileVisitResult.CONTINUE
+                }
+            }
+            Files.walkFileTree(root, setOf(FOLLOW_LINKS), Int.MAX_VALUE, visitor)
         }
         return out.toByteArray()
+    }
+
+    private fun walkFiles(directory: File, visit: (File) -> Unit) {
+        try {
+            Files.walk(directory.toPath(), FOLLOW_LINKS).use { paths ->
+                for (path in paths.iterator()) {
+                    // A directory can be listable while its children's attributes are inaccessible.
+                    // File.isFile silently drops those entries. Only a dangling link may be missing.
+                    val attributes = try {
+                        Files.readAttributes(path, BasicFileAttributes::class.java)
+                    } catch (missing: NoSuchFileException) {
+                        if (Files.isSymbolicLink(path)) continue
+                        throw missing
+                    }
+                    if (attributes.isRegularFile) visit(path.toFile())
+                }
+            }
+        } catch (failure: UncheckedIOException) {
+            throw failure.cause ?: failure
+        }
     }
 
     /**
@@ -229,10 +287,8 @@ object DirectoryBundler {
      *
      * Two unbundles into one directory are reachable on their own: two peers pushing the same
      * artifact at once (the receive server registers plain Ktor routes and serialises nothing), or
-     * a peer's push overlapping a locally started pull. They would otherwise share one staging
-     * directory — its name is derived from the destination — and the second one's entry-time wipe
-     * would delete the first one's extracted files mid-flight, leaving the first to commit a file
-     * the second is still writing.
+     * a peer's push overlapping a locally started pull. Without exclusion, cleanup could mistake
+     * another extraction in progress for an interrupted one.
      *
      * But the writers that matter most are outside this file. [preserveDisplaced] renames the live
      * artifact away and the caller then renames the inbound version in, and a foreground key edit
@@ -253,36 +309,76 @@ object DirectoryBundler {
     private fun <T> withDestinationLock(destDir: File, body: () -> T): T =
         ArtifactDirectoryLock.withLock(destDir, body)
 
-    private fun unbundleLocked(
+    /** The caller must hold the destination lock through cleanup, extraction and promotion. */
+    internal fun unbundleLocked(
         bundleBytes: ByteArray,
         destDir: File,
         excludeBaseNames: Set<String>,
         maxEntries: Int,
         maxTotalBytes: Long,
+        force: (FileOutputStream) -> Unit = { it.fd.sync() },
+        replace: (File, File) -> Unit = DurableFiles::replace,
     ) {
-        destDir.mkdirs()
+        val expected = expectedEntryCount(bundleBytes)
+        if (expected == 0) return
+
+        // Writing straight to the destination left earlier entries committed and the current one
+        // truncated when a bundle failed partway through. The key listing silently skips a truncated
+        // PGP ring, while a truncated keystore still lists and later looks like a wrong password.
+        // Stage, force and validate the entire archive before touching any live file.
+        //
+        // A sibling keeps the staged files off the outbound walk and on the same filesystem.
+        val staging = createStaging(destDir)
+        try {
+            cleanInterruptedExtractions(destDir.name, staging.toPath())
+            val entries = extract(bundleBytes, destDir, staging, excludeBaseNames, maxEntries, maxTotalBytes, force)
+            if (entries != expected) {
+                throw ZipException("ZIP end record declares $expected entries but read $entries")
+            }
+
+            // Finish the walk before any rename. A late listing failure must reject the entire bundle.
+            val files = buildList<File> { walkFiles(staging) { add(it) } }
+            // This is a merge into an existing directory, so atomicity is per file. Each rename
+            // publishes a complete file, but a later rename failure cannot undo earlier ones.
+            for (source in files) {
+                val relative = source.relativeTo(staging).path
+                val target = File(destDir, relative)
+                // Unchanged is the common case. Preserving identical bytes would fill the conflict
+                // store with needless copies, and replacing them would reopen a window in which
+                // a foreground edit could land and then be overwritten.
+                if (isUnchanged(target, source)) continue
+                createParents(target.absoluteFile.parentFile)
+                preserveDisplaced(target, destDir, relative)
+                replace(source, target)
+            }
+        } finally {
+            removeStaging(staging.toPath())
+        }
+    }
+
+    private fun createParents(directory: File) {
+        if (directory.isDirectory) return
+        val parent = directory.parentFile
+        if (parent != null) createParents(parent)
+        Files.createDirectory(directory.toPath())
+        // replace syncs the file's parent. Each new directory also needs its own entry persisted.
+        DurableFiles.syncDirectory(parent)
+    }
+
+    private fun extract(
+        bundleBytes: ByteArray,
+        destDir: File,
+        staging: File,
+        excludeBaseNames: Set<String>,
+        maxEntries: Int,
+        maxTotalBytes: Long,
+        force: (FileOutputStream) -> Unit,
+    ): Int {
         val destRoot = destDir.canonicalFile.toPath()
         val exclusions = exclusionsFor(destDir, excludeBaseNames)
         var entries = 0
         var total = 0L
 
-        // Extract to a staging directory first, and only move files into place once the whole
-        // bundle has been read. Writing straight to the final paths meant a bundle that failed
-        // partway - the size caps below throw from *inside* an open output stream - left the
-        // previous entries committed and the current one truncated. That is not a visible failure
-        // afterwards: a truncated PGP ring is silently skipped by the key listing, so the key just
-        // disappears, and a truncated keystore still lists (getAllKeystores filters by extension,
-        // it does not parse) and fails later looking like a wrong password.
-        //
-        // A SIBLING of destDir, never a child: this same object bundles destDir, so staging inside
-        // it would make the half-written copies candidates for the next outbound bundle. Sibling
-        // also keeps staging on the same filesystem, which is what lets the commit below be an
-        // atomic rename rather than a copy.
-        val staging = sibling(destDir, UNBUNDLE_STAGING_SUFFIX)
-        staging.deleteRecursively()
-        staging.mkdirs()
-
-        try {
         ZipInputStream(bundleBytes.inputStream()).use { zip ->
             var entry: ZipEntry? = zip.nextEntry
             while (entry != null) {
@@ -304,9 +400,9 @@ object DirectoryBundler {
                 }
                 val staged = File(staging, safeRelative)
                 if (entry.isDirectory) {
-                    staged.mkdirs()
+                    Files.createDirectories(staged.toPath())
                 } else {
-                    staged.parentFile?.mkdirs()
+                    Files.createDirectories(staged.parentFile.toPath())
                     staged.outputStream().use { out ->
                         val buffer = ByteArray(8_192)
                         var read = zip.read(buffer)
@@ -318,43 +414,107 @@ object DirectoryBundler {
                             out.write(buffer, 0, read)
                             read = zip.read(buffer)
                         }
+                        force(out)
                     }
                 }
                 zip.closeEntry()
                 entry = zip.nextEntry
             }
         }
+        return entries
+    }
 
-            // Every entry read and validated. Commit each file with an atomic rename, so a file
-            // in destDir is either its old contents or its new contents and never a prefix of the
-            // new ones. This is a merge into an existing directory rather than a replacement of
-            // it, so per-file atomicity is the guarantee on offer: nothing lands unless the whole
-            // bundle validated, and each file that lands, lands whole.
-            staging.walkTopDown()
-                .filter { it.isFile }
-                .forEach { source ->
-                    val relative = source.relativeTo(staging).path
-                    val target = File(destDir, relative)
-                    // Unchanged is the common case by far, and skipping BOTH steps is the point:
-                    // rewriting a file with its own bytes still opens a window for a foreground
-                    // write to land and be overwritten, and the preserve would have found nothing
-                    // displaced to save. Nearly every file in every bundle takes this path.
-                    if (isUnchanged(target, source)) return@forEach
-                    target.parentFile?.mkdirs()
-                    preserveDisplaced(target, destDir, relative)
-                    DurableFiles.replace(source, target)
+    // ZipInputStream stops at a missing local header even when the archive was cut short.
+    // The single-disk ZIP end record is 22 bytes followed by a variable-length comment.
+    private fun expectedEntryCount(bytes: ByteArray): Int {
+        val zip = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        fun unsignedShort(offset: Int) = zip.getShort(offset).toInt() and 0xffff
+
+        val last = bytes.size - 22
+        for (end in last downTo maxOf(0, last - 0xffff)) {
+            if (zip.getInt(end) != 0x06054b50 || unsignedShort(end + 20) != last - end) continue
+
+            val count = unsignedShort(end + 10)
+            val size = zip.getInt(end + 12)
+            val start = zip.getInt(end + 16)
+            // Negative 32-bit fields cannot fit in a ByteArray and include the ZIP64 sentinels.
+            if (count == 0xffff || size < 0 || start < 0) {
+                throw ZipException("ZIP64 or oversized central directory is unsupported")
+            }
+            if (unsignedShort(end + 4) != 0 || unsignedShort(end + 6) != 0 || unsignedShort(end + 8) != count) {
+                throw ZipException("ZIP end record has inconsistent entry counts or spans multiple disks")
+            }
+            if (size != end - start || (count == 0 && start != 0)) {
+                throw ZipException("Invalid ZIP central directory offset or size")
+            }
+            var record = start
+            repeat(count) { index ->
+                if (end - record < 46 || zip.getInt(record) != 0x02014b50) {
+                    throw ZipException("Invalid ZIP central directory header at entry ${index + 1}")
                 }
-        } finally {
-            staging.deleteRecursively()
+                // Each fixed header is followed by its name, extra field and comment.
+                val length = 46 + unsignedShort(record + 28) + unsignedShort(record + 30) + unsignedShort(record + 32)
+                if (length > end - record) throw ZipException("Truncated ZIP central directory entry ${index + 1}")
+                record += length
+            }
+            if (record != end) throw ZipException("ZIP central directory does not end at the end record")
+            return count
         }
+        throw ZipException("Missing ZIP end record or invalid comment length")
     }
 
     /**
      * Suffix for the staging directory [unbundle] extracts into. Distinct from [TEMP_FILE_SUFFIX],
-     * which names transient *files inside* an artifact directory; this names a whole directory
-     * beside one.
+     * which names transient files inside an artifact directory. Both legacy and numbered siblings
+     * must end in this suffix because sign-up reserves it against use as an account name.
+     * The leading dot also separates new staging from a dotted account's legacy staging directory.
      */
     private const val UNBUNDLE_STAGING_SUFFIX = ".unbundle-staging"
+
+    private fun createStaging(destDir: File): File {
+        val random = SecureRandom()
+        val ownerOnly = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+        repeat(8) {
+            val number = random.nextLong().ushr(1)
+            val path = sibling(destDir, ".$number$UNBUNDLE_STAGING_SUFFIX", prefix = ".").toPath()
+            try {
+                return try {
+                    Files.createDirectory(path, ownerOnly).toFile()
+                } catch (_: UnsupportedOperationException) {
+                    Files.createDirectory(path).toFile()
+                }
+            } catch (_: FileAlreadyExistsException) {
+                // Leave the existing path alone and try a fresh name.
+            }
+        }
+        throw IOException("Could not allocate a fresh bundle staging directory after 8 attempts")
+    }
+
+    private fun cleanInterruptedExtractions(destName: String, active: Path) {
+        val legacy = "$destName$UNBUNDLE_STAGING_SUFFIX"
+        val numbered = Regex("${Regex.escape(".$destName.")}[0-9]+${Regex.escape(UNBUNDLE_STAGING_SUFFIX)}")
+        try {
+            Files.newDirectoryStream(active.parent).use { siblings ->
+                for (entry in siblings) {
+                    val name = entry.fileName.toString()
+                    if (entry == active || (name != legacy && !numbered.matches(name))) continue
+                    if (Files.isDirectory(entry, NOFOLLOW_LINKS)) removeStaging(entry)
+                }
+            }
+        } catch (failure: Exception) {
+            KLogger.w(failure) { "Could not enumerate interrupted bundle extractions" }
+        }
+    }
+
+    @OptIn(ExperimentalPathApi::class)
+    private fun removeStaging(directory: Path) {
+        try {
+            // Path deletion never follows links into another directory.
+            directory.deleteRecursively()
+        } catch (failure: Exception) {
+            KLogger.w(failure) { "Could not remove bundle staging directory $directory" }
+        }
+    }
 
     /**
      * Sibling of the artifact directory holding every version sync has displaced.
@@ -371,7 +531,7 @@ object DirectoryBundler {
     fun conflictStore(destDir: File): File = sibling(destDir, CONFLICT_STORE_SUFFIX)
 
     /**
-     * `<destDir><suffix>`, resolved as a true **sibling** of [destDir].
+     * `<prefix><destDir><suffix>`, resolved as a true **sibling** of [destDir].
      *
      * Both scratch directories this bundler keeps — staging and the conflict store — must sit
      * outside the tree being bundled, because [bundle] walks every descendant of its root and would
@@ -379,10 +539,10 @@ object DirectoryBundler {
      * single-segment relative path has a null parent, and the obvious `?: destDir` fallback then
      * places the directory *inside* the very tree it must stay out of, failing toward the leak.
      */
-    private fun sibling(destDir: File, suffix: String): File {
+    private fun sibling(destDir: File, suffix: String, prefix: String = ""): File {
         val resolved = destDir.absoluteFile
         val parent = requireNotNull(resolved.parentFile) { "artifact directory has no parent: $destDir" }
-        return File(parent, "${resolved.name}$suffix")
+        return File(parent, "$prefix${resolved.name}$suffix")
     }
 
     /**
@@ -456,13 +616,15 @@ object DirectoryBundler {
         private val paths: Set<String>,
         private val fileKeys: Set<Any>,
     ) {
-        fun excludes(candidate: File): Boolean {
-            val resolvedBaseName = candidate.name.trimEnd('.', ' ').lowercase()
-            return resolvedBaseName in names ||
-                resolvedBaseName.endsWith(TEMP_FILE_SUFFIX) ||
+        internal fun excludesName(name: String): Boolean {
+            val resolvedBaseName = name.trimEnd('.', ' ').lowercase()
+            return resolvedBaseName in names || resolvedBaseName.endsWith(TEMP_FILE_SUFFIX)
+        }
+
+        fun excludes(candidate: File): Boolean =
+            excludesName(candidate.name) ||
                 resolvedPathOf(candidate) in paths ||
                 fileKeyOf(candidate)?.let { it in fileKeys } == true
-        }
     }
 
     /**
@@ -488,8 +650,7 @@ object DirectoryBundler {
             .sortedByDescending { it.lastModified() }
 
     /**
-     * Distinct from [UNBUNDLE_STAGING_SUFFIX], which names a directory that is wiped on every
-     * unbundle. This one is never wiped by anything except the user.
+     * Unlike interrupted extractions, preserved copies are only removed by the user.
      */
     private const val CONFLICT_STORE_SUFFIX = ".conflicts"
 

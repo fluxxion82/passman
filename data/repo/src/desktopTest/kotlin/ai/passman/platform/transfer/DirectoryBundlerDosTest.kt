@@ -19,16 +19,18 @@ import kotlin.test.assertTrue
  * total-bytes cap (zip-bomb), and path-traversal / escape confinement.
  */
 class DirectoryBundlerDosTest {
+    private lateinit var root: File
     private lateinit var destDir: File
 
     @BeforeTest
     fun setUp() {
-        destDir = Files.createTempDirectory("bundler-dos-test").toFile()
+        root = Files.createTempDirectory("bundler-dos-test").toFile()
+        destDir = File(root, "keys").apply { mkdirs() }
     }
 
     @AfterTest
     fun tearDown() {
-        destDir.deleteRecursively()
+        root.deleteRecursively()
     }
 
     private fun zipOf(entries: List<Pair<String, ByteArray>>): ByteArray {
@@ -45,10 +47,10 @@ class DirectoryBundlerDosTest {
 
     @Test
     fun concurrentUnbundlesIntoOneDirectoryDoNotCorruptEachOther() {
-        // Two peers pushing the same artifact at once, or a push overlapping a pull. The staging
-        // directory's name is derived from the destination, so without serialisation the second
-        // unbundle's entry-time wipe deletes the first one's extracted files mid-flight and the
-        // first commits whatever is left — up to renaming a half-written key over a live one.
+        // Two peers can push the same artifact at once, or a push can overlap a local pull.
+        // Each extraction has its own directory, but without the destination lock the second
+        // run could mistake the first one's staging directory for an interrupted extraction
+        // and delete files that the first run is still writing or about to promote.
         val first = zipOf((0 until 40).map { "first-$it.asc" to ByteArray(2_048) { 1 } })
         val second = zipOf((0 until 40).map { "second-$it.asc" to ByteArray(2_048) { 2 } })
 
@@ -75,9 +77,9 @@ class DirectoryBundlerDosTest {
             assertContentEquals(ByteArray(2_048) { 2 }, b.readBytes(), "second-$i.asc truncated")
         }
         // And no staging directory survives either run.
-        val siblings = destDir.parentFile.listFiles().orEmpty().map { it.name }
+        val siblings = checkNotNull(root.list()).toList()
         assertFalse(
-            siblings.any { it == "${destDir.name}.unbundle-staging" },
+            siblings.any { it.endsWith(".unbundle-staging") },
             "staging left behind: $siblings",
         )
     }
@@ -133,9 +135,9 @@ class DirectoryBundlerDosTest {
 
         // Staging is a sibling of destDir, so a leaked one would sit next to the artifact directory
         // and, worse, be a candidate for the next outbound bundle of the parent.
-        val siblings = destDir.parentFile.listFiles().orEmpty().map { it.name }
+        val siblings = checkNotNull(root.list()).toList()
         assertFalse(
-            siblings.any { it == "${destDir.name}.unbundle-staging" },
+            siblings.any { it.endsWith(".unbundle-staging") },
             "no staging directory may remain: $siblings",
         )
         assertContentEquals(ByteArray(8) { 3 }, File(destDir, "a.asc").readBytes())

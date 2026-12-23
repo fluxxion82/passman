@@ -59,7 +59,7 @@ class UsernameFileSafetyTest {
         val suffix = DirectoryBundler.conflictStore(artifactDir).name.removePrefix(ACCOUNT)
 
         assertEquals(".conflicts", suffix, "sanity: the observed suffix should look like one")
-        assertRefusesUsernameEndingIn(suffix)
+        assertRefusesUsername("$ACCOUNT$suffix")
     }
 
     @Test
@@ -72,35 +72,30 @@ class UsernameFileSafetyTest {
         }
 
         assertEquals(".lock", suffix, "sanity: the observed suffix should look like one")
-        assertRefusesUsernameEndingIn(suffix)
+        assertRefusesUsername("$ACCOUNT$suffix")
     }
 
     /**
-     * The staging suffix, observed by the one behaviour that reveals it: `unbundle` wipes its staging
-     * directory on entry, so a marker planted at that path does not survive.
-     *
-     * Indirect because nothing exposes the name — but it is the only way to read the real constant
-     * rather than a second copy of it.
+     * Cleanup recognizes both the legacy suffix reserved at sign-up and its numbered staging variant.
      */
     @Test
     fun theStagingSuffixIsRefusedAsAUsername() {
         val suffix = ".unbundle-staging"
         val artifactDir = File(tempDir, ACCOUNT).apply { mkdirs() }
-        val marker = File(File(tempDir, "$ACCOUNT$suffix").apply { mkdirs() }, "marker")
-            .apply { writeText("planted") }
+        val markers = listOf("$ACCOUNT$suffix", ".$ACCOUNT.123$suffix").map { name ->
+            File(File(tempDir, name).apply { mkdirs() }, "marker").apply { writeText("planted") }
+        }
 
         DirectoryBundler.unbundle(zipOf("ring.asc" to "bytes"), artifactDir)
 
-        assertFalse(
-            marker.exists(),
-            "unbundle must have wiped its staging directory at this path — if it did not, the suffix " +
-                "spelled here is no longer the one DirectoryBundler uses",
-        )
-        assertRefusesUsernameEndingIn(suffix)
+        for (marker in markers) {
+            val name = marker.parentFile.name
+            assertFalse(marker.exists(), "unbundle must clean up the staging directory $name")
+            assertRefusesUsername(name)
+        }
     }
 
-    private fun assertRefusesUsernameEndingIn(suffix: String) {
-        val username = "alice$suffix"
+    private fun assertRefusesUsername(username: String) {
         assertTrue(
             ValidateSignUpCredentials.Issue.UsernameHasIllegalCharacters in
                 validate(username, STRONG_PASSWORD).issues,
