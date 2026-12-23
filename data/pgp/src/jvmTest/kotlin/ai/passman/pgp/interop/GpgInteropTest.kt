@@ -4,6 +4,7 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.model.PgpKeyRef
 import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.pgp.service.PgpClient
+import ai.passman.pgp.service.addRsaSubkey
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
@@ -11,6 +12,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import org.bouncycastle.bcpg.sig.KeyFlags
 
 /** Run explicitly with ./gradlew -PpgpInterop=true :data:pgp:gpgInteropTest. */
 class GpgInteropTest {
@@ -20,16 +22,46 @@ class GpgInteropTest {
     @Test
     fun ed25519AndCurve25519() = exchange("ed25519", "cv25519")
 
-    private fun exchange(signingAlgorithm: String, encryptionAlgorithm: String) {
+    @Test
+    fun addSubKey_gpgVerifiesNewRsaSignerOnRsaPrimary() = verifyAddedSigner("rsa3072", "rsa3072")
+
+    @Test
+    fun addSubKey_gpgVerifiesNewRsaSignerOnEd25519Primary() = verifyAddedSigner("ed25519", "cv25519")
+
+    private fun verifyAddedSigner(primary: String, encryption: String) = withHomes { _, alice, bob ->
+        val client = PgpClient()
+        val sender = alice.generate("Alice", primary, encryption, withSigningSubkey = false)
+        val recipient = bob.generate("Bob", primary, encryption, withSigningSubkey = false)
+        val added = client.addRsaSubkey(sender.public, sender.secret, "", KeyFlags.SIGN_DATA)
+        val fingerprint = added.fingerprint.toHexString().uppercase()
+        bob.run("--import", sender.public.path)
+
+        val fromAlice = PgpKeyRef(sender.secret.path, sender.primary)
+        val toBob = PgpKeyRef(recipient.public.path, recipient.primary)
+        val clear = client.clearSign("Announcement", fromAlice, "").success("The added RSA subkey must clear-sign")
+        bob.run("--verify", input = clear.encodeToByteArray()).assertSigner(sender, fingerprint)
+
+        val message = client.signAndEncrypt("Message", toBob, fromAlice, "")
+            .success("The added RSA subkey must sign the message encrypted for Bob")
+        val decrypted = bob.run("--decrypt", input = message.encodeToByteArray())
+        decrypted.assertRecipient(recipient)
+        decrypted.assertSigner(sender, fingerprint)
+    }
+
+    private fun exchange(signingAlgorithm: String, encryptionAlgorithm: String) = withHomes { dir, alice, bob ->
+        val sender = alice.generate("Alice", signingAlgorithm, encryptionAlgorithm)
+        val recipient = bob.generate("Bob", signingAlgorithm, encryptionAlgorithm)
+        alice.run("--import", recipient.public.path)
+        bob.run("--import", sender.public.path)
+        roundTrips(dir, alice, bob, sender, recipient)
+    }
+
+    private fun withHomes(block: (File, Gpg, Gpg) -> Unit) {
         val dir = Files.createTempDirectory("pgp-").toFile()
         try {
             Gpg(File(dir, "a")).use { alice ->
                 Gpg(File(dir, "b")).use { bob ->
-                    val sender = alice.generate("Alice", signingAlgorithm, encryptionAlgorithm)
-                    val recipient = bob.generate("Bob", signingAlgorithm, encryptionAlgorithm)
-                    alice.run("--import", recipient.public.path)
-                    bob.run("--import", sender.public.path)
-                    roundTrips(dir, alice, bob, sender, recipient)
+                    block(dir, alice, bob)
                 }
             }
         } finally {
@@ -89,11 +121,11 @@ class GpgInteropTest {
         assertIs<Outcome.Error>(client.verifyClearSignature(signed.replace(announcement, "Changed"), chosen))
     }
 
-    private fun <T : Any> Outcome<T>.success(): T = assertIs<Outcome.Success<T>>(this).value
+    private fun <T : Any> Outcome<T>.success(message: String? = null): T = assertIs<Outcome.Success<T>>(this, message).value
 
     private class Keys(
         val primary: String,
-        val signing: String,
+        val signing: String?,
         val encryption: String,
         val public: File,
         val secret: File,
@@ -101,7 +133,7 @@ class GpgInteropTest {
         fun assertVerified(status: PgpSignatureStatus) {
             val verified = assertIs<PgpSignatureStatus.Verified>(status)
             assertEquals(primary, verified.primaryFingerprint)
-            assertEquals(signing.takeLast(16).toULong(16).toLong(), verified.signingKeyId)
+            assertEquals(requireNotNull(signing).takeLast(16).toULong(16).toLong(), verified.signingKeyId)
         }
     }
 
@@ -109,10 +141,10 @@ class GpgInteropTest {
         fun status(name: String): List<String> =
             statuses.single { it.startsWith("[GNUPG:] $name ") }.split(' ').drop(2)
 
-        fun assertSigner(sender: Keys) {
+        fun assertSigner(sender: Keys, signing: String = requireNotNull(sender.signing)) {
             val signature = status("VALIDSIG")
-            assertEquals(sender.signing, signature.first())
-            assertEquals(sender.primary, signature.last())
+            assertEquals(signing, signature.first(), "VALIDSIG must identify the exact signing subkey")
+            assertEquals(sender.primary, signature.last(), "VALIDSIG must identify the sender's primary")
         }
 
         fun assertRecipient(recipient: Keys) {
@@ -126,10 +158,12 @@ class GpgInteropTest {
             Files.createDirectory(home.toPath())
         }
 
-        fun generate(name: String, sign: String, encrypt: String): Keys {
+        fun generate(name: String, sign: String, encrypt: String, withSigningSubkey: Boolean = true): Keys {
             val uid = "$name <$name@example.test>"
             val primary = run("--quick-generate-key", uid, sign, "cert", "0").status("KEY_CREATED")[1]
-            val signing = run("--quick-add-key", primary, sign, "sign", "0").status("KEY_CREATED")[1]
+            val signing = if (withSigningSubkey) {
+                run("--quick-add-key", primary, sign, "sign", "0").status("KEY_CREATED")[1]
+            } else null
             val encryption = run("--quick-add-key", primary, encrypt, "encr", "0").status("KEY_CREATED")[1]
             val public = File(home, "public.pgp").apply { writeBytes(run("--export", primary).bytes) }
             val secret = File(home, "secret.pgp").apply { writeBytes(run("--export-secret-keys", primary).bytes) }
@@ -138,7 +172,7 @@ class GpgInteropTest {
 
         fun encrypt(bytes: ByteArray, recipient: Keys, sender: Keys) = run(
             "--armor", "--trust-model", "always", "--recipient", recipient.encryption + "!",
-            "--local-user", sender.signing + "!", "--sign", "--encrypt", input = bytes,
+            "--local-user", requireNotNull(sender.signing) + "!", "--sign", "--encrypt", input = bytes,
         ).bytes
 
         // File redirection prevents pipe deadlocks. Never print argv, diagnostics or document bytes.

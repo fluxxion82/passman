@@ -31,6 +31,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.util.*
 import org.bouncycastle.bcpg.ArmoredOutputStream
 import org.bouncycastle.bcpg.HashAlgorithmTags
+import org.bouncycastle.bcpg.sig.KeyFlags
 import org.bouncycastle.bcpg.sig.RevocationReasonTags
 import org.bouncycastle.openpgp.*
 import org.bouncycastle.openpgp.operator.PGPContentSignerBuilder
@@ -587,6 +588,18 @@ class PgpClient(
         subPacketGenerator.setKeyFlags(false, keyFlags)
         if (expirationTimeInSeconds > 0) {
             subPacketGenerator.setKeyExpirationTime(false, expirationTimeInSeconds)
+        }
+        if (keyFlags and KeyFlags.SIGN_DATA != 0) {
+            // BC treats RSA_GENERAL as encryption-capable and skips the automatic back signature.
+            val subkey = newKeyPair.publicKey
+            val signer = BcPGPContentSignerBuilder(subkey.algorithm, HashAlgorithmTags.SHA512)
+            val back = PGPSignatureGenerator(signer, subkey).apply {
+                init(PGPSignature.PRIMARYKEY_BINDING, newKeyPair.privateKey)
+                setHashedSubpackets(PGPSignatureSubpacketGenerator().apply {
+                    setSignatureCreationTime(false, subkey.creationTime)
+                }.generate())
+            }.generateCertification(publicKey, subkey)
+            subPacketGenerator.addEmbeddedSignature(false, back)
         }
 
         // bcpg only supports SHA-1 for the secret-key checksum; the S2K digest is SHA-256.
