@@ -128,7 +128,7 @@ val viewModelModule = module {
             getAppUser = get(),
         )
     }
-    viewModel { CreateKeyStoreViewModel(createKeyStore = get(), addPassword = get()) }
+    viewModel { CreateKeyStoreViewModel(createKeyStore = get(), addPassword = get(), copyToClipboard = get()) }
     viewModel { params ->
         KeystoreDetailsViewModel(
             keystorePath = params[0],

@@ -43,7 +43,7 @@ class CreateKeyStoreViewModelTest {
             Outcome.Error("boom", AuthFailure.KeystoreCreationFailure)
         }
 
-        val vm = CreateKeyStoreViewModel(createKeyStore = createKeyStore, addPassword = addPassword)
+        val vm = CreateKeyStoreViewModel(createKeyStore = createKeyStore, addPassword = addPassword, copyToClipboard = mockk())
         vm.onCreate()
         runCurrent()
         vm.onCreate()

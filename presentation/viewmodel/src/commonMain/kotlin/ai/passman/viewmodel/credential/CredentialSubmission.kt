@@ -33,18 +33,16 @@ internal class PasswordProvenance {
     private var typed = ""
     private var sawGenerated = false
 
-    private fun observe(value: String) {
+    fun hasSeenGenerated(value: String): Boolean {
         if (value.isNotEmpty() && value != typed) sawGenerated = true
+        return sawGenerated
     }
 
-    fun isGenerated(value: String): Boolean {
-        observe(value)
-        return sawGenerated && value.isNotEmpty()
-    }
+    fun isGenerated(value: String): Boolean = hasSeenGenerated(value) && value.isNotEmpty()
 
     fun onTyped(previous: String, next: String) {
         // Undo can restore any earlier generated value, even after clearing the field.
-        observe(previous)
+        hasSeenGenerated(previous)
         typed = next
     }
 

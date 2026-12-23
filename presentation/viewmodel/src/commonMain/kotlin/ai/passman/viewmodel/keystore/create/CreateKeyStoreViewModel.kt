@@ -1,25 +1,41 @@
 package ai.passman.viewmodel.keystore.create
 
-import ai.passman.logging.KLogger
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.keystore.CreateKeyStore
 import ai.passman.domain.keystore.model.KeyStoreType
 import ai.passman.domain.keystore.model.KeystoreKeyAlgorithm
 import ai.passman.domain.password.AddPassword
+import ai.passman.domain.settings.CopyToClipboard
+import ai.passman.viewmodel.credential.CredentialPrompt
+import ai.passman.viewmodel.credential.CredentialSubmission
+import ai.passman.viewmodel.credential.PasswordProvenance
+import ai.passman.viewmodel.credential.SubmittedCredential
+import ai.passman.viewmodel.passphrase.PasswordViewModel
 import ai.passman.viewvo.navigation.CreateKeyStoreNavigation
 import ai.passman.viewvo.navigation.ErrorCreation
 import ai.passman.viewvo.navigation.SuccessCreation
-import ai.passman.viewmodel.passphrase.PasswordViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 open class CreateKeyStoreViewModel(
-    val createKeyStore: CreateKeyStore,
-    private val addPassword: AddPassword,
+    private val createKeyStore: CreateKeyStore,
+    addPassword: AddPassword,
+    copyToClipboard: CopyToClipboard,
 ) : PasswordViewModel() {
+    private val submission = CredentialSubmission(addPassword, copyToClipboard)
+    private val storeProvenance = PasswordProvenance()
+    private val keyProvenance = PasswordProvenance()
+    private val generation = Mutex()
+    val credentialPrompt = submission.prompt
+    val copyFailed = submission.copyFailed
     val navigation = Channel<CreateKeyStoreNavigation>(Channel.RENDEZVOUS)
 
     val keyStoreName = MutableStateFlow("") // androidKeyStore.jks  myKeyStore.pfx
@@ -27,113 +43,155 @@ open class CreateKeyStoreViewModel(
     val keyAlgorithm = MutableStateFlow(KeystoreKeyAlgorithm.RSA)
     val keyAlias = MutableStateFlow("")
     val aliasPassword = MutableStateFlow("")
-
     val isSaveStorePassToListChecked = MutableStateFlow(false)
     val isSaveKeyPassToListChecked = MutableStateFlow(false)
 
-    /** Keystore creation runs a slow keygen; a double-tap would mint two stores. */
+    /** Stays set once the store exists, so the form cannot create it again while it is still showing. */
     val isLoading = MutableStateFlow(false)
 
-    fun onCreate() {
-        if (isLoading.value) return
-        isLoading.value = true
-        viewModelScope.launch {
-            when (
-                val outcome = createKeyStore(
-                    CreateKeyStore.CreateRequest(
-                        keystoreName = keyStoreName.value,
-                        keystorePassword = keystorePassword.value,
-                        keyAlgorithm = keyAlgorithm.value,
-                        keyAlias = keyAlias.value,
-                        aliasPassword = aliasPassword.value,
-                        keystoreType = KeyStoreType.PKCS12,
-                    )
-                )
-            ) {
-                is Outcome.Error -> {
-                    isLoading.value = false
-                    navigation.send(ErrorCreation(outcome.message))
-                }
-                is Outcome.Success -> {
-                    if (isSaveStorePassToListChecked.value) {
-                        addPassword(
-                            AddPassword.EntryData(
-                                entryName = keyStoreName.value,
-                                userName = keyStoreName.value,
-                                password = keystorePassword.value,
-                                website = "",
-                                notes = "",
-                            )
-                        )
-                    }
+    fun confirmCredentialPrompt(prompt: CredentialPrompt) = submission.confirm(prompt)
 
-                    if (isSaveKeyPassToListChecked.value) {
-                        addPassword(
-                            AddPassword.EntryData(
-                                entryName = "${keyStoreName.value}: ${keyAlias.value}",
-                                userName = keyAlias.value,
-                                password = aliasPassword.value,
-                                website = "",
-                                notes = "",
-                            )
-                        )
-                    }
-                    navigation.send(SuccessCreation)
+    fun cancelCredentialPrompt() = submission.cancel()
+
+    fun copyCredential(value: String) = submission.copy(viewModelScope, value)
+
+    @OptIn(DelicateCoroutinesApi::class)
+    fun onCreate() {
+        if (isLoading.value || credentialPrompt.value != null || submission.cleared) return
+        val request = CreateKeyStore.CreateRequest(
+            keystoreName = keyStoreName.value,
+            keystorePassword = keystorePassword.value,
+            keyAlgorithm = keyAlgorithm.value,
+            keyAlias = keyAlias.value,
+            aliasPassword = aliasPassword.value,
+            keystoreType = KeyStoreType.PKCS12,
+        )
+        // A generated password can be pasted into the other field and look typed there.
+        val generated = storeProvenance.hasSeenGenerated(request.keystorePassword) ||
+            keyProvenance.hasSeenGenerated(request.aliasPassword)
+        val credentials = listOf(
+            SubmittedCredential(
+                label = "Keystore password",
+                value = request.keystorePassword,
+                generated = generated && request.keystorePassword.isNotEmpty(),
+                entry = if (isSaveStorePassToListChecked.value) {
+                    AddPassword.EntryData(
+                        entryName = request.keystoreName,
+                        userName = request.keystoreName,
+                        password = request.keystorePassword,
+                        website = "",
+                        notes = "",
+                    )
+                } else null,
+            ),
+            SubmittedCredential(
+                label = "Alias password",
+                value = request.aliasPassword,
+                generated = generated && request.aliasPassword.isNotEmpty(),
+                entry = if (isSaveKeyPassToListChecked.value) {
+                    AddPassword.EntryData(
+                        entryName = "${request.keystoreName}: ${request.keyAlias}",
+                        userName = request.keyAlias,
+                        password = request.aliasPassword,
+                        website = "",
+                        notes = "",
+                    )
+                } else null,
+            ),
+        )
+        submission.start(credentials) {
+            isLoading.value = true
+            viewModelScope.launch(start = CoroutineStart.ATOMIC) {
+                if (!isActive) {
+                    isLoading.value = false
+                    return@launch
+                }
+                createStore(request, credentials)
+            }
+        }
+    }
+
+    private suspend fun createStore(request: CreateKeyStore.CreateRequest, credentials: List<SubmittedCredential>) {
+        // The event notification can fail after the store has been written.
+        val outcome = runCatching { createKeyStore(request) }.getOrNull()
+        if (submission.cleared) return
+        when (outcome) {
+            is Outcome.Success -> submission.saveAfterPublication(credentials, "The keystore was created.") {
+                navigate(SuccessCreation)
+            }
+            is Outcome.Error -> {
+                isLoading.value = false
+                navigate(ErrorCreation("Failed to create: ${outcome.message}"))
+            }
+            null -> {
+                isLoading.value = false
+                val message = "The keystore may or may not have been created, so check the keystore list."
+                val requested = credentials.filter { it.entry != null }
+                if (requested.isEmpty()) {
+                    navigate(ErrorCreation(message))
+                } else {
+                    submission.showUnconfirmed(requested, message, saveAttempted = false)
                 }
             }
         }
     }
 
+    private fun navigate(event: CreateKeyStoreNavigation) {
+        viewModelScope.launch { navigation.send(event) }
+    }
+
     fun onKeyAlgorithmPicked(keyAlgo: KeystoreKeyAlgorithm) {
-        KLogger.d {
-            "onKeyAlgorithmPicked: ${keyAlgo.name}"
-        }
-        viewModelScope.launch {
-            keyAlgorithm.emit(keyAlgo)
-        }
+        keyAlgorithm.value = keyAlgo
     }
 
     fun onKeystoreNameChanged(name: String) {
-        viewModelScope.launch { keyStoreName.emit(name) }
+        keyStoreName.value = name
     }
 
     fun onKeystorePasswordChanged(password: String) {
-        viewModelScope.launch { keystorePassword.emit(password) }
+        storeProvenance.onTyped(keystorePassword.value, password)
+        keystorePassword.value = password
     }
 
     fun onKeyAliasChanged(alias: String) {
-        viewModelScope.launch { keyAlias.emit(alias) }
+        keyAlias.value = alias
     }
 
     fun onKeyPasswordChanged(keyPass: String) {
-        viewModelScope.launch { aliasPassword.emit(keyPass) }
+        keyProvenance.onTyped(aliasPassword.value, keyPass)
+        aliasPassword.value = keyPass
     }
 
     fun onSaveStorePasswordClicked(isChecked: Boolean) {
-        viewModelScope.launch {
-            isSaveStorePassToListChecked.emit(isChecked)
-        }
+        isSaveStorePassToListChecked.value = isChecked
     }
 
     fun onSaveKeyPasswordClicked(isChecked: Boolean) {
+        isSaveKeyPassToListChecked.value = isChecked
+    }
+
+    fun onReGenStorePass() = regenerate(keystorePassword)
+
+    fun onReGenKeyPass() = regenerate(aliasPassword)
+
+    private fun regenerate(target: MutableStateFlow<String>) {
         viewModelScope.launch {
-            isSaveKeyPassToListChecked.emit(isChecked)
+            // The base generator writes to one shared flow. Only this click may consume its next value.
+            generation.withLock {
+                password.value = ""
+                onReGenPass()
+                target.value = password.first { it.isNotEmpty() }
+            }
         }
     }
 
-    fun onReGenStorePass() {
-        viewModelScope.launch {
-            onReGenPass()
-            val pass = password.first { it.isNotEmpty() && it != aliasPassword.value }
-            keystorePassword.emit(pass)
-        }
-    }
-
-    fun onReGenKeyPass() {
-        viewModelScope.launch {
-            onReGenPass()
-            val pass = password.first { it.isNotEmpty() && it != keystorePassword.value}
-            aliasPassword.emit(pass)
-        }
+    override fun onCleared() {
+        submission.clear()
+        storeProvenance.clear()
+        keyProvenance.clear()
+        keystorePassword.value = ""
+        aliasPassword.value = ""
+        password.value = ""
+        super.onCleared()
     }
 }

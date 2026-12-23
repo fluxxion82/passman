@@ -1,6 +1,7 @@
 package ai.passman.screens.ui.keystore.create
 
 import ai.passman.design.keystore.CreateKeyStoreContent
+import ai.passman.screens.ui.password.CredentialPromptDialog
 import ai.passman.viewmodel.keystore.create.CreateKeyStoreViewModel
 import ai.passman.viewvo.navigation.ErrorCreation
 import ai.passman.viewvo.navigation.SuccessCreation
@@ -16,15 +17,13 @@ fun CreateKeyStore(
     presenter: CreateKeyStoreViewModel,
     snackbarHostState: SnackbarHostState,
 ) {
-    val scope = rememberCoroutineScope()
-
-    LaunchedEffect(scope) {
+    LaunchedEffect(presenter, snackbarHostState) {
         presenter.navigation.receiveAsFlow().collect { navState ->
             when (navState) {
                 SuccessCreation -> navController.popBackStack()
 
                 is ErrorCreation -> launch {
-                    snackbarHostState.showSnackbar("Failed to create: ${navState.message}")
+                    snackbarHostState.showSnackbar(navState.message)
                 }
             }
         }
@@ -38,6 +37,14 @@ fun CreateKeyStore(
     val saveKeystorePassChecked by presenter.isSaveStorePassToListChecked.collectAsState()
     val saveKeyPassChecked by presenter.isSaveKeyPassToListChecked.collectAsState()
     val isLoading by presenter.isLoading.collectAsState()
+
+    CredentialPromptDialog(
+        prompt = presenter.credentialPrompt,
+        copyFailed = presenter.copyFailed,
+        onConfirm = presenter::confirmCredentialPrompt,
+        onCopy = presenter::copyCredential,
+        onCancel = presenter::cancelCredentialPrompt,
+    )
 
     CreateKeyStoreContent(
         keyStoreName = keyStoreName,
