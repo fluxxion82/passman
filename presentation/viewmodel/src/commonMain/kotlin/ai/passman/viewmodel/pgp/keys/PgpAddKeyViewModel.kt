@@ -1,9 +1,12 @@
 package ai.passman.viewmodel.pgp.keys
 
-import ai.passman.domain.base.model.isSuccessful
+import ai.passman.domain.base.catchingCancellable
+import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.password.AddPassword
 import ai.passman.domain.pgp.CreatePgpKeyPair
+import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpKeyAlgorithm
+import ai.passman.viewmodel.pgp.launchPgpSubmission
 import ai.passman.viewvo.navigation.Back
 import ai.passman.viewvo.navigation.ErrorMessage
 import ai.passman.viewvo.navigation.PgpCreateKeyNavigation
@@ -23,7 +26,7 @@ class PgpAddKeyViewModel(
     private val createPgpKey: CreatePgpKeyPair,
     private val addPassword: AddPassword,
 ): PasswordViewModel() {
-    val navigation = Channel<PgpCreateKeyNavigation>(Channel.RENDEZVOUS)
+    val navigation = Channel<PgpCreateKeyNavigation>(Channel.BUFFERED)
     val nameState = MutableStateFlow("")
     val emailState = MutableStateFlow("")
     val currentAlgorithm = MutableStateFlow(PgpKeyAlgorithm.RSA_ENCRYPT)
@@ -31,6 +34,7 @@ class PgpAddKeyViewModel(
     val lengthOptions = MutableStateFlow(rsaLengths)
     val lengthState = MutableStateFlow(rsaLengths.first())
     val isLoading = MutableStateFlow(false)
+    val creationBlocked = MutableStateFlow(false)
 
     val isExpirationChecked = MutableStateFlow(false)
     val isSavePassToListChecked = MutableStateFlow(false)
@@ -73,6 +77,7 @@ class PgpAddKeyViewModel(
 
     fun onAlgorithmSelected(algorithm: PgpKeyAlgorithm) {
         viewModelScope.launch {
+            if (currentAlgorithm.value != algorithm) creationBlocked.value = false
             currentAlgorithm.emit(algorithm)
             when(algorithm) {
                 PgpKeyAlgorithm.RSA_SIGN,
@@ -91,12 +96,14 @@ class PgpAddKeyViewModel(
 
     fun onNameChange(name: String) {
         viewModelScope.launch {
+            if (nameState.value != name) creationBlocked.value = false
             nameState.emit(name)
         }
     }
 
     fun onEmailChange(email: String) {
         viewModelScope.launch {
+            if (emailState.value != email) creationBlocked.value = false
             emailState.emit(email)
         }
     }
@@ -120,26 +127,35 @@ class PgpAddKeyViewModel(
     }
 
     fun onCreateSubkeyClick() {
-        // Synchronous guard: the flag used to flip inside the coroutine, which left a race
-        // window before it ran — the widest one in the app, since RSA-4096 keygen takes seconds.
-        if (isLoading.value) return
-        isLoading.value = true
-        viewModelScope.launch {
-            val outcome = createPgpKey(
-                param = CreatePgpKeyPair.CreatePgpKey(
-                    name = nameState.value,
-                    email = emailState.value,
-                    length = lengthState.value.toInt(),
-                    algorithm = currentAlgorithm.value,
-                    expirationSeconds = if (isExpirationChecked.value) {
-                        ((dateMillis - Clock.System.now().toEpochMilliseconds()) / 1000).coerceAtLeast(0L)
-                    } else 0L,
-                    password = password.value,
-                )
+        if (creationBlocked.value) return
+        launchPgpSubmission(isLoading) {
+            val request = CreatePgpKeyPair.CreatePgpKey(
+                name = nameState.value,
+                email = emailState.value,
+                length = lengthState.value.toInt(),
+                algorithm = currentAlgorithm.value,
+                expirationSeconds = if (isExpirationChecked.value) {
+                    ((dateMillis - Clock.System.now().toEpochMilliseconds()) / 1000).coerceAtLeast(0L)
+                } else 0L,
+                password = password.value,
             )
+            val outcome = catchingCancellable { createPgpKey(request) }.getOrElse {
+                navigation.send(ErrorMessage("Could not create the PGP key"))
+                return@launchPgpSubmission
+            }
+            if (outcome is Outcome.Error) {
+                val fallback = if (outcome.cause == PgpFailure.PublicKeyFileNotWritten) {
+                    blockDuplicateCreation(request)
+                    "Key created, but the public key file could not be written"
+                } else {
+                    "Could not create the PGP key"
+                }
+                navigation.send(ErrorMessage(outcome.message.ifBlank { fallback }))
+                return@launchPgpSubmission
+            }
 
-            if (outcome.isSuccessful()) {
-                if (isSavePassToListChecked.value) {
+            if (isSavePassToListChecked.value) {
+                catchingCancellable {
                     addPassword(
                         AddPassword.EntryData(
                             entryName = "${nameState.value} PGP Key",
@@ -149,14 +165,19 @@ class PgpAddKeyViewModel(
                             notes = "",
                         )
                     )
+                }.onFailure {
+                    blockDuplicateCreation(request)
+                    navigation.send(ErrorMessage("Key created, but the password could not be saved"))
+                    return@launchPgpSubmission
                 }
-
-                navigation.send(Back)
-            } else {
-                navigation.send(ErrorMessage(outcome.message))
             }
-
-            isLoading.emit(false)
+            navigation.send(Back)
         }
+    }
+
+    private fun blockDuplicateCreation(request: CreatePgpKeyPair.CreatePgpKey) {
+        // The key exists. Keep the password available without creating the same key again.
+        creationBlocked.value = request.name == nameState.value && request.email == emailState.value &&
+            request.algorithm == currentAlgorithm.value
     }
 }

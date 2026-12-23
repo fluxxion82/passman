@@ -26,10 +26,12 @@ fun DeleteKeyScreen(navController: NavController, presenter: DeleteKeyViewModel)
         }
     }
 
+    val isLoading by presenter.isLoading.collectAsState()
     val isError by presenter.isError.collectAsState()
     val errorMessage by presenter.errorMessage.collectAsState()
 
     DeleteKeyContent(
+        isLoading = isLoading,
         isError = isError,
         errorMessage = errorMessage,
         onConfirmDeleteClick = presenter::onConfirmDeleteClick,

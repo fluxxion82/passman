@@ -6,13 +6,21 @@ import ai.passman.domain.pgp.ExportPgpPrivateKey
 import ai.passman.domain.pgp.GetPgpKey
 import ai.passman.domain.pgp.GetPgpPublicKeyPath
 import ai.passman.domain.pgp.exception.PgpFailure
+import ai.passman.domain.pgp.model.PgpEvent
 import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.PgpKeyType
+import ai.passman.domain.pgp.model.SubKeyAction
 import ai.passman.domain.pgp.model.UserId
+import ai.passman.domain.pgp.model.UserIdAction
 import ai.passman.domain.pgp.persistence.PgpEventPersistence
 import ai.passman.domain.settings.ShareFile
 import ai.passman.domain.settings.model.ShareFileKind
+import ai.passman.viewvo.navigation.KeyDeleted
+import ai.passman.viewvo.navigation.ModifySubKey
+import ai.passman.viewvo.navigation.RemoveUserId
+import ai.passman.viewvo.navigation.RevokeUserId
+import androidx.lifecycle.viewModelScope
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -21,15 +29,19 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 
@@ -94,6 +106,207 @@ class PgpKeyDetailsViewModelTest {
                 type = PgpKeyType.Secret,
             ),
         )
+    }
+
+    @Test
+    fun onDeleteKeyClick_refreshesUserIdsAfterCancelledDeletion() = runTest {
+        val events = MutableSharedFlow<PgpEvent>()
+        every { pgpEventPersistence.events() } returns events
+        val vm = newVm()
+        val original = keyPair()
+        assertEquals(original, vm.pgpKey.value, "Details should start with the original key")
+
+        vm.onDeleteKeyClick()
+        assertEquals(KeyDeleted(42L), vm.navigation.tryReceive().getOrNull(), "Delete should open confirmation")
+
+        // Dismissing confirmation leaves the key in place and sends no deletion event.
+        val added = UserId("Ada", "work@example.com", isRevoked = false)
+        val updated = original.copy(publicKey = original.publicKey.copy(userIds = original.publicKey.userIds + added))
+        coEvery { getPgpKey.invoke(42L) } returns updated
+        events.emit(PgpEvent.UserIdModification)
+
+        assertEquals(updated, vm.pgpKey.value, "Cancelling deletion must keep details listening for added user IDs")
+    }
+
+    @Test
+    fun onKeyDeleted_clearsDetailsAndDiscardsPendingActions() = runTest {
+        val events = MutableSharedFlow<PgpEvent>()
+        every { pgpEventPersistence.events() } returns events
+        coEvery { getPgpPublicKeyPath(42L) } returns Outcome.Success("/keys/public.asc")
+        val vm = newVm()
+        vm.onShareKeyClick()
+        vm.onExportPrivateKeyClick()
+        assertNotNull(vm.pendingShare.value, "Sharing should be staged before deletion")
+        assertTrue(vm.exportPassphraseRequested.value, "Export should be offered before deletion")
+
+        coEvery { getPgpKey(42L) } returns null
+        events.emit(PgpEvent.KeyModified)
+
+        assertNull(vm.pgpKey.value, "A deleted key must disappear from details")
+        assertTrue(vm.keyUnavailable.value, "The open screen must report that the key is unavailable")
+        assertNull(vm.pendingShare.value, "A deleted key must no longer be offered for sharing")
+        assertEquals(false, vm.exportPassphraseRequested.value, "Deletion must close the export prompt")
+        vm.onShareConfirmed()
+        vm.onShareKeyClick()
+        vm.onExportPrivateKeyClick()
+        vm.onExportPassphraseEntered("password")
+        vm.onAddUserId()
+        val displayed = keyPair().publicKey
+        vm.onRemoveUserId(displayed, displayed.userIds.first())
+        vm.onRemoveSubKey(displayed, displayed.copy(keyId = 7L, isMaster = false))
+        assertNull(vm.navigation.tryReceive().getOrNull(), "Stale edit clicks must not open a form")
+        assertEquals(false, vm.exportPassphraseRequested.value, "A stale click must not reopen export")
+        coVerify(exactly = 1) { getPgpPublicKeyPath(42L) }
+        coVerify(exactly = 0) { shareFile(any()) }
+        coVerify(exactly = 0) { exportPgpPrivateKey(any()) }
+
+        coEvery { getPgpKey(42L) } returns keyPair()
+        events.emit(PgpEvent.KeyCreated)
+        assertEquals(keyPair(), vm.pgpKey.value, "A restored key should be available again")
+        assertEquals(false, vm.keyUnavailable.value, "Restoration must remove the unavailable state")
+    }
+
+    @Test
+    fun userIdActions_ignoreReorderedRowsUntilReselected() = runTest {
+        val events = MutableSharedFlow<PgpEvent>()
+        every { pgpEventPersistence.events() } returns events
+        val key = keyPair()
+        val first = key.publicKey.userIds.single()
+        val second = UserId("Ada", "work@example.com", isRevoked = false, raw = "Ada  <work@example.com>")
+        val displayed = key.publicKey.copy(userIds = listOf(first, second))
+        val reordered = displayed.copy(userIds = listOf(second, first))
+        coEvery { getPgpKey(42L) } returns key.copy(publicKey = displayed) andThen key.copy(publicKey = reordered)
+        val vm = newVm()
+
+        events.emit(PgpEvent.UserIdModification)
+        vm.onRemoveUserId(displayed, second)
+        vm.onRevokeUserId(displayed, second)
+        assertNull(vm.navigation.tryReceive().getOrNull(), "Reordering user IDs must invalidate old remove and revoke actions")
+
+        vm.onRemoveUserId(reordered, second)
+        assertEquals(
+            RemoveUserId(42L, second.wireForm(), UserIdAction.REMOVE), vm.navigation.tryReceive().getOrNull(),
+            "Removing a newly selected identity must use its exact wire form",
+        )
+        vm.onRevokeUserId(reordered, first)
+        assertEquals(
+            RevokeUserId(42L, first.wireForm(), UserIdAction.REVOKE), vm.navigation.tryReceive().getOrNull(),
+            "Revoking a newly selected identity must target that entry",
+        )
+    }
+
+    @Test
+    fun userIdActions_stillWorkForAUserIdListedTwice() = runTest {
+        val key = keyPair()
+        val repeated = UserId("Ada", "ada@example.com", isRevoked = false, raw = "Ada <ada@example.com>")
+        val displayed = key.publicKey.copy(userIds = listOf(repeated, repeated))
+        coEvery { getPgpKey(42L) } returns key.copy(publicKey = displayed)
+        val vm = newVm()
+
+        vm.onRemoveUserId(displayed, repeated)
+
+        assertEquals(
+            RemoveUserId(42L, repeated.wireForm(), UserIdAction.REMOVE), vm.navigation.tryReceive().getOrNull(),
+            "The edit goes by the user ID text, so a repeated entry must stay removable",
+        )
+    }
+
+    @Test
+    fun subKeyActions_ignoreRemovedRowEvenWhenAnotherSubkeyTakesItsPlace() = runTest {
+        val events = MutableSharedFlow<PgpEvent>()
+        every { pgpEventPersistence.events() } returns events
+        val key = keyPair()
+        val first = key.publicKey.copy(keyId = 7L, fingerprint = "FIRST", isMaster = false)
+        val second = first.copy(keyId = 8L, fingerprint = "SECOND")
+        val displayed = key.publicKey.copy(subKeys = listOf(first, second))
+        val shortened = displayed.copy(subKeys = listOf(second))
+        coEvery { getPgpKey(42L) } returns key.copy(publicKey = displayed) andThen key.copy(publicKey = shortened)
+        val vm = newVm()
+
+        events.emit(PgpEvent.KeyModified)
+        vm.onRemoveSubKey(displayed, first)
+        vm.onRevokeSubKey(displayed, first)
+        assertNull(vm.navigation.tryReceive().getOrNull(), "A shortened list must not redirect actions to the next subkey")
+
+        vm.onRemoveSubKey(shortened, second)
+        assertEquals(
+            ModifySubKey(42L, "8", SubKeyAction.REMOVE), vm.navigation.tryReceive().getOrNull(),
+            "Removal must target the reselected subkey",
+        )
+        vm.onRevokeSubKey(shortened, second)
+        assertEquals(
+            ModifySubKey(42L, "8", SubKeyAction.REVOKE), vm.navigation.tryReceive().getOrNull(),
+            "Revocation must target the reselected subkey",
+        )
+    }
+
+    @Test
+    fun refreshKey_readFailureKeepsTheLastKeyAndReportsIt() = runTest {
+        val events = MutableSharedFlow<PgpEvent>()
+        every { pgpEventPersistence.events() } returns events
+        val vm = newVm()
+        coEvery { getPgpKey(42L) } throws IllegalStateException()
+
+        events.emit(PgpEvent.KeyModified)
+
+        assertEquals(keyPair(), vm.pgpKey.value, "A failed read must keep the last known key")
+        assertEquals(false, vm.keyUnavailable.value, "A failed read does not establish deletion")
+        assertEquals("Could not load this key", vm.userMessages.tryReceive().getOrNull(), "A failed refresh must be reported")
+    }
+
+    @Test
+    fun exportPrivateKey_completionAfterDeletionDoesNotOfferSharing() = runTest {
+        val events = MutableSharedFlow<PgpEvent>()
+        every { pgpEventPersistence.events() } returns events
+        val export = CompletableDeferred<Outcome<String>>()
+        coEvery { exportPgpPrivateKey(any()) } coAnswers { export.await() }
+        val vm = newVm()
+        vm.onExportPrivateKeyClick()
+        vm.onExportPassphraseEntered("password")
+        coEvery { getPgpKey(42L) } returns null
+        events.emit(PgpEvent.KeyModified)
+        export.complete(Outcome.Success("/keys/export.asc"))
+
+        coVerify(exactly = 1) { exportPgpPrivateKey(any()) }
+        assertNull(vm.pendingShare.value, "A late export must not reopen sharing for a deleted key")
+    }
+
+    @Test
+    fun onCreatePublicKeyFile_cancellationBeforeDispatchReleasesLoading() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        coEvery { getPgpKey(42L) } returns keyPair().copy(hasPublicKeyFile = false)
+        val vm = newVm()
+        runCurrent()
+
+        vm.onCreatePublicKeyFile()
+        assertTrue(vm.creatingPublicKeyFile.value, "Public file creation must be guarded before dispatch")
+        vm.viewModelScope.cancel()
+        runCurrent()
+
+        assertFalse(vm.creatingPublicKeyFile.value, "Cancellation before dispatch must release the public file button")
+        assertNull(vm.userMessages.tryReceive().getOrNull(), "Cancellation must not report a write failure")
+        coVerify(exactly = 0) { createPublicKeyFile(any()) }
+    }
+
+    @Test
+    fun onCreatePublicKeyFile_exceptionReportsFailureAndAllowsRetry() = runTest {
+        coEvery { getPgpKey(42L) } returns keyPair().copy(hasPublicKeyFile = false)
+        coEvery { createPublicKeyFile(42L) } throws IllegalStateException() andThen Outcome.Success(Unit)
+        val vm = newVm()
+
+        vm.onCreatePublicKeyFile()
+        assertEquals(
+            "Could not create the public key file.", vm.userMessages.tryReceive().getOrNull(),
+            "A thrown write failure must reach the user",
+        )
+        assertFalse(vm.creatingPublicKeyFile.value, "A thrown write failure must release the public file button")
+
+        vm.onCreatePublicKeyFile()
+        assertEquals(
+            "Public key file created.", vm.userMessages.tryReceive().getOrNull(),
+            "A successful retry must report the created file",
+        )
+        assertFalse(vm.creatingPublicKeyFile.value, "A successful write must release the public file button")
     }
 
     @Test

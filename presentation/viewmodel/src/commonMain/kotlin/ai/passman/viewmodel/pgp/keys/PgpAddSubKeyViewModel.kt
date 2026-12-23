@@ -1,11 +1,13 @@
 package ai.passman.viewmodel.pgp.keys
 
-import ai.passman.domain.base.model.isSuccessful
+import ai.passman.domain.base.catchingCancellable
+import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.AddSubKey
 import ai.passman.domain.pgp.GetPgpKey
 import ai.passman.domain.pgp.model.PgpKeyAlgorithm
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.viewmodel.base.BaseViewModel
+import ai.passman.viewmodel.pgp.launchPgpSubmission
 import ai.passman.viewvo.navigation.Back
 import ai.passman.viewvo.navigation.ErrorMessage
 import ai.passman.viewvo.navigation.PgpAddSubkeyNavigation
@@ -27,13 +29,14 @@ class PgpAddSubKeyViewModel(
     private val getPgpKey: GetPgpKey,
     private val addSubKey: AddSubKey,
 ): BaseViewModel() {
-    val navigation = Channel<PgpAddSubkeyNavigation>()
+    val navigation = Channel<PgpAddSubkeyNavigation>(Channel.BUFFERED)
     val currentAlgorithm = MutableStateFlow(PgpKeyAlgorithm.RSA_ENCRYPT)
     val dateState = MutableStateFlow("")
     val lengthOptions = MutableStateFlow(rsaLengths)
     val lengthState = MutableStateFlow(rsaLengths.first())
     val passwordState = MutableStateFlow("")
     val isLoading = MutableStateFlow(false)
+    val keyError = MutableStateFlow("")
     val pgpKey = MutableStateFlow<PgpKeyPair?>(null)
     var expirationSet = MutableStateFlow(false)
 
@@ -47,7 +50,8 @@ class PgpAddSubKeyViewModel(
         viewModelScope.launch {
             dateState.emit(formatInstant(nextYear))
 
-            pgpKey.emit(getPgpKey(keyId))
+            pgpKey.value = catchingCancellable { getPgpKey(keyId) }.getOrNull()
+            if (pgpKey.value == null) keyError.value = "This key could not be found"
         }
     }
 
@@ -113,28 +117,32 @@ class PgpAddSubKeyViewModel(
     }
 
     fun onCreateSubkeyClick() {
-        viewModelScope.launch {
-            val key = pgpKey.value ?: return@launch
-            isLoading.emit(true)
-            val outcome = addSubKey(
-                param = AddSubKey.AddSubKeyRequest(
-                    keyPair = key,
-                    password = passwordState.value,
-                    length = lengthState.value.toInt(),
-                    algorithm = currentAlgorithm.value,
-                    expirationSeconds = if (expirationSet.value) {
-                        ((dateMillis - Clock.System.now().toEpochMilliseconds()) / 1000).coerceAtLeast(0L)
-                    } else 0L,
+        launchPgpSubmission(isLoading) {
+            val key = pgpKey.value
+            if (key == null) {
+                navigation.send(ErrorMessage("This key could not be found"))
+                return@launchPgpSubmission
+            }
+            val outcome = catchingCancellable {
+                addSubKey(
+                    AddSubKey.AddSubKeyRequest(
+                        keyPair = key,
+                        password = passwordState.value,
+                        length = lengthState.value.toInt(),
+                        algorithm = currentAlgorithm.value,
+                        expirationSeconds = if (expirationSet.value) {
+                            ((dateMillis - Clock.System.now().toEpochMilliseconds()) / 1000).coerceAtLeast(0L)
+                        } else 0L,
+                    )
                 )
-            )
+            }.getOrNull()
 
-            if (outcome.isSuccessful()) {
+            if (outcome is Outcome.Success) {
                 navigation.send(Back)
             } else {
-                navigation.send(ErrorMessage(outcome.message))
+                val message = (outcome as? Outcome.Error)?.message.orEmpty()
+                navigation.send(ErrorMessage(message.ifBlank { "Could not add the subkey" }))
             }
-
-            isLoading.emit(false)
         }
     }
 }

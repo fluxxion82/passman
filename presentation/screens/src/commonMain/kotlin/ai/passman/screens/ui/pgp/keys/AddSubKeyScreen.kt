@@ -6,27 +6,28 @@ import ai.passman.viewvo.navigation.Back
 import ai.passman.viewvo.navigation.ErrorMessage
 import ai.passman.viewmodel.pgp.keys.PgpAddSubKeyViewModel
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.navigation.NavController
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 
 @Composable
 fun AddSubKeyScreen(navController: NavController, snackbarHostState: SnackbarHostState, presenter: PgpAddSubKeyViewModel) {
-    val scope = rememberCoroutineScope()
-
-    LaunchedEffect(scope) {
+    var errorJob by remember { mutableStateOf<Job?>(null) }
+    LaunchedEffect(presenter, snackbarHostState) {
         presenter.navigation.receiveAsFlow().collect { event ->
+            errorJob?.cancel()
             when (event) {
                 Back -> navController.navigateUp()
-                is ErrorMessage -> {
-                    snackbarHostState.showSnackbar(event.message)
-                    navController.navigateUp()
-                }
+                is ErrorMessage -> errorJob = launch { snackbarHostState.showSnackbar(event.message) }
             }
         }
     }
 
     val key by presenter.pgpKey.collectAsState()
+    val keyError by presenter.keyError.collectAsState()
     val currentAlgorithm by presenter.currentAlgorithm.collectAsState()
     val currentLength by presenter.lengthState.collectAsState()
     val lengthOptions by presenter.lengthOptions.collectAsState()
@@ -35,6 +36,12 @@ fun AddSubKeyScreen(navController: NavController, snackbarHostState: SnackbarHos
     val expirationChecked by presenter.expirationSet.collectAsState()
     val isLoading by presenter.isLoading.collectAsState()
 
+    fun <T> onEdit(change: (T) -> Unit): (T) -> Unit = { value ->
+        errorJob?.cancel()
+        change(value)
+    }
+
+    if (key == null && keyError.isNotBlank()) Text(keyError)
     key?.let {
         AddSubKeyContent(
             keyPair = it,
@@ -47,12 +54,15 @@ fun AddSubKeyScreen(navController: NavController, snackbarHostState: SnackbarHos
             password = password,
             isExpirationEnabled = expirationChecked,
             isLoading = isLoading,
-            onExpirationChecked = presenter::onExpirationEnabled,
-            onDateSelected = presenter::onDateSelected,
-            onAlgorithmSelected = presenter::onAlgorithmSelected,
-            onLengthSelected = presenter::onLengthSelected,
-            onPasswordChange = presenter::onPasswordChanged,
-            onCreateClick = presenter::onCreateSubkeyClick,
+            onExpirationChecked = onEdit(presenter::onExpirationEnabled),
+            onDateSelected = onEdit(presenter::onDateSelected),
+            onAlgorithmSelected = onEdit(presenter::onAlgorithmSelected),
+            onLengthSelected = onEdit(presenter::onLengthSelected),
+            onPasswordChange = onEdit(presenter::onPasswordChanged),
+            onCreateClick = {
+                errorJob?.cancel()
+                presenter.onCreateSubkeyClick()
+            },
         )
     }
 }

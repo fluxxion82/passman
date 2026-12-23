@@ -34,6 +34,8 @@ fun AddUserIdContent(
     name: String,
     email: String,
     password: String,
+    isLoading: Boolean,
+    errorMessage: String,
     onNameChange: (String) -> Unit,
     onEmailChange: (String) -> Unit,
     onPasswordChange: (String) -> Unit,
@@ -47,7 +49,7 @@ fun AddUserIdContent(
             .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(16.dp)
-            .formKeyboardNavigation(onSubmit = { onCreateClick(); true }),
+            .formKeyboardNavigation(onSubmit = { if (!isLoading) { onCreateClick(); true } else false }),
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
         Text(
@@ -100,7 +102,12 @@ fun AddUserIdContent(
             )
         }
 
+        if (errorMessage.isNotBlank()) {
+            Text(errorMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+
         PassmanPrimaryButton(
+            enabled = !isLoading,
             text = "Add user ID",
             onClick = onCreateClick,
             modifier = Modifier.fillMaxWidth(),

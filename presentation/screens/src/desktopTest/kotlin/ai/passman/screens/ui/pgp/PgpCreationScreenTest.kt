@@ -1,0 +1,333 @@
+package ai.passman.screens.ui.pgp
+
+import ai.passman.domain.base.model.Outcome
+import ai.passman.domain.pgp.AddSubKey
+import ai.passman.domain.pgp.CreatePgpKeyPair
+import ai.passman.domain.pgp.GetPgpKey
+import ai.passman.domain.pgp.ModifySubKey
+import ai.passman.domain.pgp.UpdateUserId
+import ai.passman.domain.pgp.exception.PgpFailure
+import ai.passman.domain.pgp.model.PgpKeyPair
+import ai.passman.domain.pgp.model.SubKeyAction
+import ai.passman.domain.pgp.model.UserId
+import ai.passman.domain.pgp.model.UserIdAction
+import ai.passman.screens.ui.pgp.keys.AddPgpKeyScreen
+import ai.passman.screens.ui.pgp.keys.AddSubKeyScreen
+import ai.passman.screens.ui.pgp.keys.ModifySubKeyScreen
+import ai.passman.screens.ui.pgp.userid.add.AddUserIdScreen
+import ai.passman.screens.ui.pgp.userid.remove.RemoveUserIdScreen
+import ai.passman.viewmodel.pgp.keys.ModifyPgpSubkeyViewModel
+import ai.passman.viewmodel.pgp.keys.PgpAddKeyViewModel
+import ai.passman.viewmodel.pgp.keys.PgpAddSubKeyViewModel
+import ai.passman.viewmodel.pgp.userid.add.AddUserIdViewModel
+import ai.passman.viewmodel.pgp.userid.remove.RemoveUserIdViewModel
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.ComposeUiTest
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.text.AnnotatedString
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import io.mockk.coEvery
+import io.mockk.every
+import io.mockk.mockk
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlinx.coroutines.CompletableDeferred
+
+@OptIn(ExperimentalTestApi::class)
+class PgpCreationScreenTest {
+    @Test
+    fun addPgpKey_keepsFormAfterErrorSnackbarDismissal() = runComposeUiTest {
+        val create = mockk<CreatePgpKeyPair>()
+        coEvery { create.invoke(any()) } returns Outcome.Error("Disk full", PgpFailure.GeneralPgpError("Disk full"))
+        val vm = PgpAddKeyViewModel(create, mockk())
+        val host = SnackbarHostState()
+        val nav = openForm { AddPgpKeyScreen(it, host, vm) }
+
+        field("Name").performTextInput("Ada")
+        field("Email").performTextInput("ada@example.com")
+        field("Password").performTextInput("key passphrase")
+        onNodeWithText("Create Key").performClick()
+
+        checkFormAcrossDismissal(host, nav, "Disk full") {
+            assertFieldValue("Name", "Ada")
+            assertFieldValue("Email", "ada@example.com")
+            assertFieldValue("Password", "key passphrase")
+        }
+    }
+
+    @Test
+    fun addSubKey_keepsFormAfterErrorSnackbarDismissal() = runComposeUiTest {
+        val add = mockk<AddSubKey>()
+        coEvery { add.invoke(any()) } returns Outcome.Error("Wrong password", PgpFailure.WrongPassword)
+        val vm = PgpAddSubKeyViewModel(42L, keyLookup(), add)
+        val host = SnackbarHostState()
+        val nav = openForm { AddSubKeyScreen(it, host, vm) }
+
+        field("Password").performTextInput("subkey passphrase")
+        onNodeWithText("Add subkey").performClick()
+
+        checkFormAcrossDismissal(host, nav, "Wrong password") {
+            assertFieldValue("Password", "subkey passphrase")
+        }
+    }
+
+    @Test
+    fun addUserId_showsDuplicateEmailError() = runComposeUiTest {
+        val vm = AddUserIdViewModel(42L, keyLookup(), mockk())
+        openForm { AddUserIdScreen(it, vm) }
+
+        field("Name").performTextInput("Ada")
+        field("Email address").performTextInput("ada@example.com")
+        field("Password").performTextInput("key passphrase")
+        onNodeWithText("Add user ID").performClick()
+
+        onNodeWithText("A user ID with this email already exists")
+            .assertExists("Add User ID must explain that this email is already on the key")
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun addUserId_showsFailureAndKeepsIdentityForRetry() = runComposeUiTest {
+        val update = mockk<UpdateUserId>()
+        val result = CompletableDeferred<Outcome<Unit>>()
+        coEvery { update(any()) } coAnswers { result.await() } andThen Outcome.Success(Unit)
+        val vm = AddUserIdViewModel(42L, keyLookup(), update)
+        val nav = openForm { AddUserIdScreen(it, vm) }
+        field("Name").performTextInput("Ada")
+        field("Email address").performTextInput("work@example.com")
+
+        checkInlineFailure(nav, "Add user ID", result) {
+            assertFieldValue("Name", "Ada")
+            assertFieldValue("Email address", "work@example.com")
+        }
+    }
+
+    @Test
+    fun removeUserId_showsFailureAndKeepsPasswordForRetry() = runComposeUiTest {
+        val update = mockk<UpdateUserId>()
+        val result = CompletableDeferred<Outcome<Unit>>()
+        coEvery { update(any()) } coAnswers { result.await() } andThen Outcome.Success(Unit)
+        val vm = RemoveUserIdViewModel(42L, "Ada <ada@example.com>", UserIdAction.REMOVE, keyLookup(), update)
+        val nav = openForm { RemoveUserIdScreen(it, vm) }
+
+        checkInlineFailure(nav, "Remove user ID", result)
+    }
+
+    @Test
+    fun revokeUserId_showsFailureAndKeepsPasswordForRetry() = runComposeUiTest {
+        val update = mockk<UpdateUserId>()
+        val result = CompletableDeferred<Outcome<Unit>>()
+        coEvery { update(any()) } coAnswers { result.await() } andThen Outcome.Success(Unit)
+        val vm = RemoveUserIdViewModel(42L, "Ada <ada@example.com>", UserIdAction.REVOKE, keyLookup(), update)
+        val nav = openForm { RemoveUserIdScreen(it, vm) }
+
+        checkInlineFailure(nav, "Revoke user ID", result)
+    }
+
+    @Test
+    fun modifySubkey_showsFailureAndKeepsPasswordForRetry() = runComposeUiTest {
+        val modify = mockk<ModifySubKey>()
+        val result = CompletableDeferred<Outcome<Unit>>()
+        coEvery { modify(any()) } coAnswers { result.await() } andThen Outcome.Success(Unit)
+        val vm = ModifyPgpSubkeyViewModel(42L, "7", SubKeyAction.REVOKE, keyLookup(), modify)
+        val nav = openForm { ModifySubKeyScreen(it, vm) }
+
+        checkInlineFailure(nav, "Save changes", result)
+    }
+
+    private fun ComposeUiTest.checkInlineFailure(
+        nav: NavHostController,
+        button: String,
+        result: CompletableDeferred<Outcome<Unit>>,
+        checkIdentity: () -> Unit = {},
+    ) {
+        field("Password").performTextInput("typo")
+        onNodeWithText(button).performClick()
+        onNodeWithText(button).assertIsNotEnabled()
+        runOnIdle { result.complete(Outcome.Error("Wrong password", PgpFailure.WrongPassword)) }
+        onNodeWithText("Wrong password").assertExists("$button must explain a failed edit inline").assertIsDisplayed()
+        assertFieldValue("Password", "typo")
+        checkIdentity()
+
+        field("Password").performTextReplacement("corrected")
+        onNodeWithText("Wrong password").assertDoesNotExist()
+        onNodeWithText(button).assertIsEnabled().performClick()
+        runOnIdle { assertEquals("keys", nav.currentDestination?.route, "$button should close after a successful retry") }
+    }
+
+    @Test
+    fun addUserId_missingKeyIsReportedOnlyAfterLookupFinishes() = runComposeUiTest {
+        val lookup = mockk<GetPgpKey>()
+        val result = CompletableDeferred<PgpKeyPair?>()
+        coEvery { lookup(42L) } coAnswers { result.await() }
+        val vm = AddUserIdViewModel(42L, lookup, mockk())
+        openForm { AddUserIdScreen(it, vm) }
+
+        onNodeWithText("This key could not be found").assertDoesNotExist()
+        runOnIdle { result.complete(null) }
+        onNodeWithText("This key could not be found")
+            .assertExists("A finished lookup without a key must explain why the form cannot open")
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun addSubKey_successWhileErrorIsShowingClosesTheForm() = runComposeUiTest {
+        val add = mockk<AddSubKey>()
+        coEvery { add(any()) } returns Outcome.Error("Wrong password", PgpFailure.WrongPassword) andThen Outcome.Success(Unit)
+        val vm = PgpAddSubKeyViewModel(42L, keyLookup(), add)
+        val host = SnackbarHostState()
+        val nav = openForm { AddSubKeyScreen(it, host, vm) }
+
+        onNodeWithText("Add subkey").performClick()
+        waitUntil(timeoutMillis = 10_000L) { host.currentSnackbarData != null }
+        onNodeWithText("Add subkey").performClick()
+        runOnIdle {
+            assertEquals("keys", nav.currentDestination?.route, "A snackbar must not delay navigation on success")
+        }
+    }
+
+    @Test
+    fun addPgpKey_failureAfterEditingPendingFormStaysVisible() = runComposeUiTest {
+        val create = mockk<CreatePgpKeyPair>()
+        val result = CompletableDeferred<Outcome<String>>()
+        coEvery { create(any()) } coAnswers { result.await() }
+        val vm = PgpAddKeyViewModel(create, mockk())
+        val host = SnackbarHostState()
+        openForm { AddPgpKeyScreen(it, host, vm) }
+
+        onNodeWithText("Create Key").performClick()
+        editBeforeFailure("Email", "edited@example.com") {
+            result.complete(Outcome.Error("Disk full", PgpFailure.GeneralPgpError("Disk full")))
+        }
+        runOnIdle {
+            assertEquals("Disk full", host.currentSnackbarData?.visuals?.message, "An earlier edit must not dismiss a new key failure")
+        }
+    }
+
+    @Test
+    fun addSubKey_failureAfterEditingPendingFormStaysVisible() = runComposeUiTest {
+        val add = mockk<AddSubKey>()
+        val result = CompletableDeferred<Outcome<Unit>>()
+        coEvery { add(any()) } coAnswers { result.await() }
+        val vm = PgpAddSubKeyViewModel(42L, keyLookup(), add)
+        val host = SnackbarHostState()
+        openForm { AddSubKeyScreen(it, host, vm) }
+
+        onNodeWithText("Add subkey").performClick()
+        editBeforeFailure("Password", "edited") {
+            result.complete(Outcome.Error("Wrong password", PgpFailure.WrongPassword))
+        }
+        runOnIdle {
+            assertEquals("Wrong password", host.currentSnackbarData?.visuals?.message, "An earlier edit must not dismiss a new subkey failure")
+        }
+    }
+
+    private fun ComposeUiTest.editBeforeFailure(label: String, value: String, fail: () -> Unit) {
+        // Deliver the failure before the edit has had a chance to recompose the form.
+        val setText = field(label).fetchSemanticsNode().config[SemanticsActions.SetText].action!!
+        runOnIdle {
+            setText(AnnotatedString(value))
+            fail()
+        }
+        assertFieldValue(label, value)
+    }
+
+    @Test
+    fun addPgpKey_editClearsTheErrorSnackbar() = runComposeUiTest {
+        val create = mockk<CreatePgpKeyPair>()
+        coEvery { create(any()) } returns Outcome.Error("Disk full", PgpFailure.GeneralPgpError("Disk full"))
+        val vm = PgpAddKeyViewModel(create, mockk())
+        val host = SnackbarHostState()
+        openForm { AddPgpKeyScreen(it, host, vm) }
+
+        onNodeWithText("Create Key").performClick()
+        waitUntil(timeoutMillis = 10_000L) { host.currentSnackbarData != null }
+        field("Email").performTextInput("ada@example.com")
+        runOnIdle { assertEquals(null, host.currentSnackbarData, "Editing the form must clear the previous failure") }
+    }
+
+    @Test
+    fun addPgpKey_partialWriteDisablesCreationUntilIdentityChanges() = runComposeUiTest {
+        val create = mockk<CreatePgpKeyPair>()
+        coEvery { create(any()) } returns Outcome.Error("Public file missing", PgpFailure.PublicKeyFileNotWritten)
+        val vm = PgpAddKeyViewModel(create, mockk())
+        val host = SnackbarHostState()
+        val nav = openForm { AddPgpKeyScreen(it, host, vm) }
+
+        field("Password").performTextInput("keep this")
+        onNodeWithText("Create Key").performClick()
+        checkFormAcrossDismissal(host, nav, "Public file missing") {
+            assertFieldValue("Password", "keep this")
+            onNodeWithText("Create Key").assertIsNotEnabled()
+        }
+        field("Name").performTextInput("New identity")
+        onNodeWithText("Create Key").assertIsEnabled()
+    }
+
+    private fun keyLookup(): GetPgpKey {
+        val key = mockk<PgpKeyPair>(relaxed = true)
+        every { key.publicKey.keyId } returns 42L
+        every { key.publicKey.userIds } returns listOf(UserId("Ada", "ada@example.com", isRevoked = false))
+        val getPgpKey = mockk<GetPgpKey>()
+        coEvery { getPgpKey.invoke(42L) } returns key
+        return getPgpKey
+    }
+
+    private fun ComposeUiTest.openForm(content: @Composable (NavHostController) -> Unit): NavHostController {
+        lateinit var nav: NavHostController
+        setContent {
+            nav = rememberNavController()
+            NavHost(navController = nav, startDestination = "keys") {
+                composable("keys") { Text("Keys") }
+                composable("form") { content(nav) }
+            }
+        }
+        runOnIdle { nav.navigate("form") }
+        waitForIdle()
+        return nav
+    }
+
+    private fun ComposeUiTest.checkFormAcrossDismissal(
+        host: SnackbarHostState,
+        nav: NavHostController,
+        message: String,
+        checkFields: () -> Unit,
+    ) {
+        waitUntil(timeoutMillis = 10_000L) { host.currentSnackbarData != null }
+        runOnIdle {
+            assertEquals(message, host.currentSnackbarData?.visuals?.message, "Creation must report the error")
+            assertEquals("form", nav.currentDestination?.route, "Reporting the error must keep the form open")
+        }
+        checkFields()
+        runOnIdle { host.currentSnackbarData?.dismiss() }
+        waitUntil(timeoutMillis = 10_000L) { host.currentSnackbarData == null }
+        runOnIdle {
+            assertEquals("form", nav.currentDestination?.route, "Dismissing the error must keep the creation form open")
+        }
+        checkFields()
+    }
+
+    private fun ComposeUiTest.field(label: String) = onNode(hasText(label) and hasSetTextAction())
+
+    private fun ComposeUiTest.assertFieldValue(label: String, expected: String) {
+        val value = field(label).fetchSemanticsNode().config[SemanticsProperties.InputText].text
+        assertEquals(expected, value, "A failed submission must preserve the typed $label")
+    }
+}

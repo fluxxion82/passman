@@ -8,20 +8,19 @@ import ai.passman.viewmodel.pgp.keys.PgpAddKeyViewModel
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.*
 import androidx.navigation.NavController
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 
 @Composable
 fun AddPgpKeyScreen(navController: NavController, snackbarHostState: SnackbarHostState, presenter: PgpAddKeyViewModel) {
-    val scope = rememberCoroutineScope()
-
-    LaunchedEffect(scope) {
+    var errorJob by remember { mutableStateOf<Job?>(null) }
+    LaunchedEffect(presenter, snackbarHostState) {
         presenter.navigation.receiveAsFlow().collect { event ->
+            errorJob?.cancel()
             when (event) {
                 Back -> navController.navigateUp()
-                is ErrorMessage -> {
-                    snackbarHostState.showSnackbar(event.message)
-                    navController.navigateUp()
-                }
+                is ErrorMessage -> errorJob = launch { snackbarHostState.showSnackbar(event.message) }
             }
         }
     }
@@ -36,6 +35,12 @@ fun AddPgpKeyScreen(navController: NavController, snackbarHostState: SnackbarHos
     val expirationChecked by presenter.isExpirationChecked.collectAsState()
     val isSavePassToListChecked by presenter.isSavePassToListChecked.collectAsState()
     val isLoading by presenter.isLoading.collectAsState()
+    val creationBlocked by presenter.creationBlocked.collectAsState()
+
+    fun <T> onEdit(change: (T) -> Unit): (T) -> Unit = { value ->
+        errorJob?.cancel()
+        change(value)
+    }
 
     AddPgpKeyContent(
         algorithmItems = listOf(
@@ -55,15 +60,22 @@ fun AddPgpKeyScreen(navController: NavController, snackbarHostState: SnackbarHos
         isExpirationChecked = expirationChecked,
         isSavePassToListChecked = isSavePassToListChecked,
         isLoading = isLoading,
-        onNameChanged = presenter::onNameChange,
-        onEmailChange = presenter::onEmailChange,
-        onExpirationChecked = presenter::onExpirationEnabled,
-        onDateSelected = presenter::onDateSelected,
-        onAlgorithmSelected = presenter::onAlgorithmSelected,
-        onLengthSelected = presenter::onLengthSelected,
-        onPasswordChange = presenter::onPasswordChanged,
-        onReGenPass = presenter::onReGenPass,
-        onSavePasswordChecked = presenter::onSavePasswordClicked,
-        onCreateClick = presenter::onCreateSubkeyClick,
+        creationBlocked = creationBlocked,
+        onNameChanged = onEdit(presenter::onNameChange),
+        onEmailChange = onEdit(presenter::onEmailChange),
+        onExpirationChecked = onEdit(presenter::onExpirationEnabled),
+        onDateSelected = onEdit(presenter::onDateSelected),
+        onAlgorithmSelected = onEdit(presenter::onAlgorithmSelected),
+        onLengthSelected = onEdit(presenter::onLengthSelected),
+        onPasswordChange = onEdit(presenter::onPasswordChanged),
+        onReGenPass = {
+            errorJob?.cancel()
+            presenter.onReGenPass()
+        },
+        onSavePasswordChecked = onEdit(presenter::onSavePasswordClicked),
+        onCreateClick = {
+            errorJob?.cancel()
+            presenter.onCreateSubkeyClick()
+        },
     )
 }

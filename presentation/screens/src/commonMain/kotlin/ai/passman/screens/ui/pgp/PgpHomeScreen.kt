@@ -21,12 +21,20 @@ import ai.passman.viewmodel.sync.rememberNowMs
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.navigation.NavController
 import kotlinx.coroutines.flow.receiveAsFlow
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PgpHomeScreen(
     navController: NavController,
@@ -55,6 +63,7 @@ fun PgpHomeScreen(
 
     val pgpKeys by presenter.keys.collectAsState()
     val isLoading by presenter.isLoading.collectAsState()
+    val isDeleting by presenter.isDeleting.collectAsState()
     val syncState by presenter.syncSessionState.collectAsState()
     val syncTargetPicker by presenter.syncTargetPicker.state.collectAsState()
     val selectedIds by presenter.selectedIds.collectAsState()
@@ -83,11 +92,22 @@ fun PgpHomeScreen(
     LaunchedEffect(inSelectionMode, selectedIds.size) {
         topBarOverride.value = if (inSelectionMode) {
             {
-                ContextualActionBar(
-                    selectedCount = selectedIds.size,
-                    onExit = presenter::exitSelection,
-                    onDelete = { showDeleteConfirm = true },
-                )
+                if (isDeleting) {
+                    CenterAlignedTopAppBar(
+                        title = { Text("Deleting…") },
+                        actions = {
+                            IconButton(enabled = false, onClick = {}) {
+                                Icon(Icons.Default.Delete, contentDescription = "Delete selected")
+                            }
+                        },
+                    )
+                } else {
+                    ContextualActionBar(
+                        selectedCount = selectedIds.size,
+                        onExit = presenter::exitSelection,
+                        onDelete = { showDeleteConfirm = true },
+                    )
+                }
             }
         } else null
     }

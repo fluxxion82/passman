@@ -3,13 +3,14 @@ package ai.passman.design.pgp
 import ai.passman.design.core.button.passmanButtonBorder
 import ai.passman.design.passmanColors
 import ai.passman.design.util.formatDate
+import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.model.PgpKeyPair
+import ai.passman.domain.pgp.model.UserId
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
@@ -43,15 +44,16 @@ fun PgpKeyDisplay(
     pgpKeyPair: PgpKeyPair,
     onToolsClicked: () -> Unit,
     onAddUserId: () -> Unit,
-    onRemoveUserId: (Int) -> Unit,
-    onRevokeUserId: (Int) -> Unit,
+    onRemoveUserId: (displayed: PgpKey, selected: UserId) -> Unit,
+    onRevokeUserId: (displayed: PgpKey, selected: UserId) -> Unit,
     onAddSubKey: () -> Unit,
-    onRevokeSubKey: (Int) -> Unit,
-    onRemoveSubKey: (Int) -> Unit,
+    onRevokeSubKey: (displayed: PgpKey, selected: PgpKey) -> Unit,
+    onRemoveSubKey: (displayed: PgpKey, selected: PgpKey) -> Unit,
     onChangeExpirationDate: () -> Unit,
-    onChangeExpirationDateSub: (Int) -> Unit,
+    onChangeExpirationDateSub: (displayed: PgpKey, selected: PgpKey) -> Unit,
     onChangePassword: () -> Unit,
     onShareKeyClick: () -> Unit,
+    creatingPublicKeyFile: Boolean,
     onCreatePublicKeyFile: () -> Unit,
     onExportPrivateKey: () -> Unit,
     onDeleteKeyClick: () -> Unit,
@@ -97,6 +99,7 @@ fun PgpKeyDisplay(
                     onChangeExpirationDate = onChangeExpirationDate,
                     onChangePassword = onChangePassword,
                     onShareKeyClick = onShareKeyClick,
+                    creatingPublicKeyFile = creatingPublicKeyFile,
                     onCreatePublicKeyFile = onCreatePublicKeyFile,
                     onExportPrivateKey = onExportPrivateKey,
                     onDeleteKeyClick = onDeleteKeyClick,
@@ -128,6 +131,7 @@ fun PgpKeyDetails(
     onChangeExpirationDate: () -> Unit,
     onChangePassword: () -> Unit,
     onShareKeyClick:() -> Unit,
+    creatingPublicKeyFile: Boolean,
     onCreatePublicKeyFile: () -> Unit,
     onExportPrivateKey: () -> Unit,
     onDeleteKeyClick: () -> Unit,
@@ -192,6 +196,7 @@ fun PgpKeyDetails(
             if (!pgpKeyPair.hasPublicKeyFile) {
                 TextButton(
                     modifier = Modifier.align(Alignment.CenterHorizontally),
+                    enabled = !creatingPublicKeyFile,
                     onClick = onCreatePublicKeyFile,
                 ) {
                     Text("Create public key file")
@@ -212,11 +217,12 @@ val userIdHeaders = mutableListOf("Name", "Email")
 fun UserIds(
     keyPair: PgpKeyPair,
     onAddUserId: () -> Unit,
-    onRemoveUserId: (Int) -> Unit,
-    onRevokeUserId: (Int) -> Unit,
+    onRemoveUserId: (displayed: PgpKey, selected: UserId) -> Unit,
+    onRevokeUserId: (displayed: PgpKey, selected: UserId) -> Unit,
 ) {
-    val selectedRow = remember { mutableStateOf(-1) }  // -1 means no selection
     val key = keyPair.publicKey
+    val selection = remember(key.fingerprint, key.userIds) { mutableStateOf<UserId?>(null) }
+    val selected = selection.value
 
     Column(
         modifier = Modifier.padding(16.dp),
@@ -239,11 +245,11 @@ fun UserIds(
         HorizontalDivider()
 
         LazyColumn {
-            itemsIndexed(key.userIds) { index, userId ->
-                val isSelected = selectedRow.value == index
+            items(key.userIds) { userId ->
+                val isSelected = selected == userId
                 Row(
                     modifier = Modifier
-                        .clickable { selectedRow.value = if (isSelected) -1 else index }
+                        .clickable { selection.value = if (isSelected) null else userId }
                         .background(
                             if (isSelected) MaterialTheme.colorScheme.secondary.copy(alpha = 0.3f) else Color.Transparent,
                         )
@@ -271,12 +277,12 @@ fun UserIds(
                 modifier = Modifier.fillMaxWidth().padding(8.dp),
                 horizontalArrangement = Arrangement.End,
             ) {
-                if (selectedRow.value > -1) {
+                if (selected != null) {
                     // Outlined icon buttons: the old transparent-container Buttons had zero
                     // affordance — nothing marked the icons as pressable.
                     OutlinedIconButton(
                         onClick = {
-                            onRemoveUserId(selectedRow.value)
+                            onRemoveUserId(key, selected)
                         },
                         border = passmanButtonBorder(),
                     ) {
@@ -285,7 +291,7 @@ fun UserIds(
 
                     OutlinedIconButton(
                         onClick = {
-                            onRevokeUserId(selectedRow.value)
+                            onRevokeUserId(key, selected)
                         },
                         modifier = Modifier.padding(start = 8.dp),
                         border = passmanButtonBorder(),
@@ -310,12 +316,13 @@ fun UserIds(
 fun SubKeyDetails(
     keyPair: PgpKeyPair,
     onAddSubKey: () -> Unit,
-    onRemoveSubKey: (Int) -> Unit,
-    onRevokeSubKey: (Int) -> Unit,
-    onChangeExpirationDateSub: (Int) -> Unit,
+    onRemoveSubKey: (displayed: PgpKey, selected: PgpKey) -> Unit,
+    onRevokeSubKey: (displayed: PgpKey, selected: PgpKey) -> Unit,
+    onChangeExpirationDateSub: (displayed: PgpKey, selected: PgpKey) -> Unit,
 ) {
-    val selectedRow = remember { mutableStateOf(-1) }  // -1 means no selection
     val key = keyPair.publicKey
+    val selection = remember(key.fingerprint, key.subKeys) { mutableStateOf<PgpKey?>(null) }
+    val selected = selection.value
 
     Column(
         modifier = Modifier
@@ -327,12 +334,11 @@ fun SubKeyDetails(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             items(key.subKeys) {
-                val index = key.subKeys.indexOf(it)
-                val isSelected = selectedRow.value == index
+                val isSelected = selected == it
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { selectedRow.value = if (isSelected) -1 else index },
+                        .clickable { selection.value = if (isSelected) null else it },
                     colors = CardDefaults.cardColors(
                         containerColor = if (isSelected) {
                             MaterialTheme.colorScheme.secondary.copy(alpha = 0.3f)
@@ -398,9 +404,9 @@ fun SubKeyDetails(
                     .padding(top = 8.dp),
                 horizontalArrangement = Arrangement.End,
             ) {
-                if (selectedRow.value > -1) {
+                if (selected != null) {
                     TextButton(
-                        onClick = { onRemoveSubKey(selectedRow.value) },
+                        onClick = { onRemoveSubKey(key, selected) },
                     ) {
                         Text(
                             text = "Remove",
@@ -409,7 +415,7 @@ fun SubKeyDetails(
                     }
 
                     TextButton(
-                        onClick = { onRevokeSubKey(selectedRow.value) },
+                        onClick = { onRevokeSubKey(key, selected) },
                     ) {
                         Text("Revoke")
                     }

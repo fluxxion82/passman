@@ -1,66 +1,38 @@
 package ai.passman.viewmodel.pgp.userid.add
 
-import ai.passman.domain.base.model.isSuccessful
+import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.GetPgpKey
 import ai.passman.domain.pgp.UpdateUserId
-import ai.passman.domain.pgp.model.PgpKeyPair
+import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.UserId
 import ai.passman.domain.pgp.model.UserIdAction
-import ai.passman.viewmodel.base.BaseViewModel
-import ai.passman.viewvo.navigation.Back
-import ai.passman.viewvo.navigation.PgpAddUserIdNavigation
-import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.channels.Channel
+import ai.passman.viewmodel.pgp.keys.PgpKeyEditViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.launch
 
 class AddUserIdViewModel(
-    private val keyId: Long,
-    private val getPgpKey: GetPgpKey,
+    keyId: Long,
+    getPgpKey: GetPgpKey,
     private val updateUserId: UpdateUserId,
-): BaseViewModel() {
-    val navigation = Channel<PgpAddUserIdNavigation>(Channel.RENDEZVOUS)
+) : PgpKeyEditViewModel(keyId, getPgpKey) {
     val nameState = MutableStateFlow("")
     val emailState = MutableStateFlow("")
-    val passwordState = MutableStateFlow("")
-    val pgpKey = MutableStateFlow<PgpKeyPair?>(null)
-    val isError = MutableStateFlow(false)
-    val errorMessage = MutableStateFlow("")
-
-    init {
-        viewModelScope.launch {
-            pgpKey.emit(getPgpKey(keyId))
-        }
-    }
 
     fun onNameChange(name: String) {
-        viewModelScope.launch {
-            nameState.emit(name)
-        }
+        nameState.value = name
+        setError("")
     }
 
     fun onEmailChange(email: String) {
-        viewModelScope.launch {
-            emailState.emit(email)
-        }
-    }
-
-    fun onPasswordChange(password: String) {
-        viewModelScope.launch {
-            passwordState.emit(password)
-        }
+        emailState.value = email
+        setError("")
     }
 
     fun onCreateClick() {
-        val key = pgpKey.value ?: return
-        if (key.publicKey.userIds.any { it.email == emailState.value }) {
-            errorMessage.value = "A user ID with this email already exists"
-            isError.value = true
-            return
-        }
-
-        viewModelScope.launch {
-            val outcome = updateUserId(
+        submit("Could not add this user ID") { key ->
+            if (key.publicKey.userIds.any { it.email == emailState.value }) {
+                return@submit Outcome.Error("A user ID with this email already exists", PgpFailure.AddUserIdFailure)
+            }
+            updateUserId(
                 UpdateUserId.UpdateUserIdRequest(
                     keyPair = key,
                     password = passwordState.value,
@@ -72,13 +44,6 @@ class AddUserIdViewModel(
                     userIdAction = UserIdAction.ADD,
                 )
             )
-
-            if (outcome.isSuccessful()) {
-                navigation.send(Back)
-            } else {
-                errorMessage.emit(outcome.message)
-                isError.emit(true)
-            }
         }
     }
 }

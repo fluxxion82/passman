@@ -23,12 +23,15 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -217,6 +220,70 @@ class PgpHomeViewModelTest {
         assertEquals(emptySet(), vm.selectedIds.value)
         vm.onKeyClicked(second)
         assertEquals(null, vm.navigation.tryReceive().getOrNull())
+    }
+
+    @Test
+    fun deleteSelected_ignoresSecondClickAndAllowsRetryAfterFailure() = runTest {
+        val key = keyPair(1L)
+        coEvery { getAllKeys.invoke(Unit) } returns flowOf(listOf(key))
+        val result = CompletableDeferred<Outcome<Unit>>()
+        val ids = mutableListOf<Long>()
+        coEvery { deletePgpKey.invoke(capture(ids)) } coAnswers { result.await() }
+        val vm = newVm()
+        vm.toggleSelect(key)
+
+        vm.deleteSelected()
+        vm.deleteSelected()
+        runCurrent()
+        val pending = ids.toList()
+        result.complete(Outcome.Error("locked", PgpFailure.DeleteKeyPairFailure))
+        runCurrent()
+
+        if (vm.selectedIds.value.isEmpty()) vm.toggleSelect(key)
+        vm.deleteSelected()
+        runCurrent()
+        assertEquals(listOf(1L), pending, "A second click must not delete the same selection twice")
+        assertEquals(listOf(1L, 1L), ids, "A failed selection deletion must allow a retry")
+    }
+
+    @Test
+    fun deleteSelected_preservesKeysSelectedWhileDeletionIsPending() = runTest {
+        val first = keyPair(1L)
+        val second = keyPair(2L)
+        val result = CompletableDeferred<Outcome<Unit>>()
+        coEvery { getAllKeys.invoke(Unit) } returns flowOf(listOf(first, second))
+        coEvery { deletePgpKey(1L) } coAnswers { result.await() }
+        val vm = newVm()
+        vm.toggleSelect(first)
+        vm.deleteSelected()
+        vm.toggleSelect(second)
+        assertEquals(true, vm.isDeleting.value, "Delete must stay disabled until the submitted batch completes")
+        assertEquals(setOf(1L, 2L), vm.selectedIds.value, "Another key can be selected during deletion")
+
+        result.complete(Outcome.Success(Unit))
+        runCurrent()
+
+        assertEquals(setOf(2L), vm.selectedIds.value, "Only the submitted selection should be removed")
+        assertEquals(false, vm.isDeleting.value, "Delete must become available for the new selection")
+    }
+
+    @Test
+    fun deleteSelected_cancellationKeepsSelectionAndAllowsRetry() = runTest {
+        val key = keyPair(1L)
+        coEvery { getAllKeys.invoke(Unit) } returns flowOf(listOf(key))
+        coEvery { deletePgpKey(1L) } throws CancellationException()
+        val vm = newVm()
+        vm.toggleSelect(key)
+        vm.deleteSelected()
+        runCurrent()
+
+        assertEquals(false, vm.isDeleting.value, "A cancelled deletion must release the selection guard")
+        assertEquals(setOf(1L), vm.selectedIds.value, "Cancellation must keep the selection available for retry")
+        assertEquals(null, vm.userMessages.tryReceive().getOrNull(), "Cancellation must not report a failed deletion")
+        coEvery { deletePgpKey(1L) } returns Outcome.Error("locked", PgpFailure.DeleteKeyPairFailure)
+        vm.deleteSelected()
+        runCurrent()
+        assertEquals("locked", vm.userMessages.tryReceive().getOrNull(), "Retry must reach the deletion use case")
     }
 
     @Test

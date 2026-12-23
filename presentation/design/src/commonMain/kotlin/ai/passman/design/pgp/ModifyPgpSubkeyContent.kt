@@ -34,6 +34,8 @@ fun ModifyPgpSubkeyContent(
     pgpKey: PgpKey,
     subKeyId: String,
     password: String,
+    isLoading: Boolean,
+    errorMessage: String,
     subKeyAction: SubKeyAction,
     onPasswordChange: (String) -> Unit,
     onActionClicked: () -> Unit,
@@ -50,7 +52,7 @@ fun ModifyPgpSubkeyContent(
             .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(16.dp)
-            .formKeyboardNavigation(onSubmit = { onActionClicked(); true }),
+            .formKeyboardNavigation(onSubmit = { if (!isLoading) { onActionClicked(); true } else false }),
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
         Text(
@@ -81,7 +83,12 @@ fun ModifyPgpSubkeyContent(
             )
         }
 
+        if (errorMessage.isNotBlank()) {
+            Text(errorMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+
         PassmanPrimaryButton(
+            enabled = !isLoading,
             text = "Save changes",
             onClick = onActionClicked,
             modifier = Modifier.fillMaxWidth(),

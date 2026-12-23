@@ -34,6 +34,8 @@ fun RemoveUserIdContent(
     pgpKey: PgpKey,
     userId: String,
     password: String,
+    isLoading: Boolean,
+    errorMessage: String,
     action: UserIdAction,
     onPasswordChange: (String) -> Unit,
     onRemoveUser: () -> Unit,
@@ -56,7 +58,7 @@ fun RemoveUserIdContent(
             .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(16.dp)
-            .formKeyboardNavigation(onSubmit = { onRemoveUser(); true }),
+            .formKeyboardNavigation(onSubmit = { if (!isLoading) { onRemoveUser(); true } else false }),
         verticalArrangement = Arrangement.spacedBy(24.dp),
     ) {
         Text(
@@ -87,7 +89,12 @@ fun RemoveUserIdContent(
             )
         }
 
+        if (errorMessage.isNotBlank()) {
+            Text(errorMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+
         PassmanPrimaryButton(
+            enabled = !isLoading,
             text = actionLabel,
             onClick = onRemoveUser,
             modifier = Modifier.fillMaxWidth(),

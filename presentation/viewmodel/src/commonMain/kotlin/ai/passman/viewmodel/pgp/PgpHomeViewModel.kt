@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 open class PgpHomeViewModel(
@@ -45,6 +46,7 @@ open class PgpHomeViewModel(
     val isLoading = MutableStateFlow(true)
     val syncSessionState = MutableStateFlow<SyncSessionState>(SyncSessionState.Idle)
     val syncTargetPicker = SyncTargetPicker(getSyncTargets, updateTrustedDeviceHost)
+    val isDeleting = MutableStateFlow(false)
     val selectedIds = MutableStateFlow<Set<Long>>(emptySet())
     val inSelectionMode: StateFlow<Boolean> = selectedIds
         .map { it.isNotEmpty() }
@@ -103,13 +105,13 @@ open class PgpHomeViewModel(
     fun deleteSelected() {
         val ids = selectedIds.value
         if (ids.isEmpty()) return
-        viewModelScope.launch {
+        launchPgpSubmission(isDeleting) {
             val failures = ids.mapNotNull { id ->
                 catchingCancellable { deletePgpKey(id) }.getOrElse {
                     Outcome.Error("Could not delete the PGP key.", PgpFailure.DeleteKeyPairFailure)
                 } as? Outcome.Error
             }
-            selectedIds.value = emptySet()
+            selectedIds.update { it - ids }
             val summary = buildDeleteMessage(ids.size - failures.size, failures.size, ids.size, "PGP key")
             val first = failures.firstOrNull()
             val message = when {

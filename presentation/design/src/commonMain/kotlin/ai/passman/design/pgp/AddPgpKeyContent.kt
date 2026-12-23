@@ -11,7 +11,6 @@ import ai.passman.design.mapper.toPrimaryKeyName
 import ai.passman.domain.pgp.model.PgpKeyAlgorithm
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,7 +27,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDatePickerState
-import androidx.compose.material3.ripple
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +52,7 @@ fun AddPgpKeyContent(
     isExpirationChecked: Boolean,
     isSavePassToListChecked: Boolean,
     isLoading: Boolean,
+    creationBlocked: Boolean,
     onExpirationChecked: (Boolean) -> Unit,
     onNameChanged: (String) -> Unit,
     onEmailChange:(String) -> Unit,
@@ -77,7 +76,7 @@ fun AddPgpKeyContent(
             .verticalScroll(rememberScrollState())
             .padding(16.dp)
             .formKeyboardNavigation(
-                onSubmit = { if (!isLoading) { onCreateClick(); true } else false },
+                onSubmit = { if (!isLoading && !creationBlocked) { onCreateClick(); true } else false },
             ),
         verticalArrangement = Arrangement.spacedBy(10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -239,15 +238,11 @@ fun AddPgpKeyContent(
             // surface-painted form screen in light mode.
             PassmanPrimaryButton(
                 text = "Create Key",
+                enabled = !creationBlocked,
                 onClick = onCreateClick,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 50.dp, top = 50.dp, end = 50.dp)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = ripple(bounded = false),
-                        onClick = {}
-                    ),
+                    .padding(start = 50.dp, top = 50.dp, end = 50.dp),
                 shape = RoundedCornerShape(80),
                 fontSize = 18.sp,
             )

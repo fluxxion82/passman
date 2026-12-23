@@ -1,6 +1,7 @@
 package ai.passman.design.pgp
 
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -14,21 +15,22 @@ fun DeleteKeyContent(
     onConfirmDeleteClick: () -> Unit,
     onCancelClick: () -> Unit,
     modifier: Modifier = Modifier,
+    isLoading: Boolean = false,
 ) {
     if (isError || errorMessage.isNotBlank()) {
         AlertDialog(
             modifier = modifier,
-            onDismissRequest = onCancelClick,
+            onDismissRequest = { if (!isLoading) onCancelClick() },
             title = { Text("Couldn't delete key") },
             text = { Text(errorMessage) },
             confirmButton = {
-                TextButton(onClick = onCancelClick) { Text("Close") }
+                TextButton(onClick = onCancelClick, enabled = !isLoading) { Text("Close") }
             },
         )
     } else {
         AlertDialog(
             modifier = modifier,
-            onDismissRequest = onCancelClick,
+            onDismissRequest = { if (!isLoading) onCancelClick() },
             title = { Text("Delete key pair?") },
             text = {
                 Text(
@@ -37,12 +39,12 @@ fun DeleteKeyContent(
                 )
             },
             confirmButton = {
-                TextButton(onClick = onConfirmDeleteClick) {
-                    Text("Delete key", color = MaterialTheme.colorScheme.error)
+                TextButton(onClick = onConfirmDeleteClick, enabled = !isLoading) {
+                    Text("Delete key", color = if (isLoading) LocalContentColor.current else MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = onCancelClick) { Text("Cancel") }
+                TextButton(onClick = onCancelClick, enabled = !isLoading) { Text("Cancel") }
             },
         )
     }
