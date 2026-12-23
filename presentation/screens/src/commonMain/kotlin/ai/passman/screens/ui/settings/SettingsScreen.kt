@@ -55,6 +55,7 @@ fun SettingsScreen(
 
     val oldPass by presenter.oldPassword.collectAsState()
     val newPass by presenter.newPassword.collectAsState()
+    val confirmNewPass by presenter.confirmNewPassword.collectAsState()
     val changePasswordDialogVisible by presenter.changePasswordDialogVisible.collectAsState()
     val isChangingPassword by presenter.isChangingPassword.collectAsState()
     val changePasswordError by presenter.changePasswordError.collectAsState()
@@ -75,6 +76,7 @@ fun SettingsScreen(
     SettingsContent(
         oldPassword = oldPass,
         newPassword = newPass,
+        confirmNewPassword = confirmNewPass,
         changePasswordDialogVisible = changePasswordDialogVisible,
         isChangingPassword = isChangingPassword,
         changePasswordError = changePasswordError,
@@ -88,6 +90,7 @@ fun SettingsScreen(
         appVersion = appVersion,
         onOldPassUpdated = presenter::onOldPasswordChanged,
         onNewPassUpdated = presenter::onNewPasswordChanged,
+        onConfirmNewPassUpdated = presenter::onConfirmNewPasswordChanged,
         onChangePasswordDialogOpened = presenter::onChangePasswordDialogOpened,
         onChangePasswordDialogDismissed = presenter::onChangePasswordDialogDismissed,
         changePassIcon = rememberVectorPainter(image = Icons.Filled.ChangeHistory),
@@ -141,6 +144,7 @@ fun PreviewSettings() {
     SettingsContent(
         oldPassword = "",
         newPassword = "",
+        confirmNewPassword = "",
         changePasswordDialogVisible = false,
         isChangingPassword = false,
         changePasswordError = null,
@@ -154,6 +158,7 @@ fun PreviewSettings() {
         appVersion = "v1.0.0 (6)",
         onOldPassUpdated = {},
         onNewPassUpdated = {},
+        onConfirmNewPassUpdated = {},
         onChangePasswordDialogOpened = {},
         onChangePasswordDialogDismissed = {},
         changePassIcon = rememberVectorPainter(image = Icons.Filled.ChangeHistory),

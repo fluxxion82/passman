@@ -49,6 +49,7 @@ open class SettingsViewModel(
     val userMessages = Channel<String>(Channel.BUFFERED)
     val oldPassword = MutableStateFlow("")
     val newPassword = MutableStateFlow("")
+    val confirmNewPassword = MutableStateFlow("")
 
     /**
      * Whether the change-password dialog is up, held here rather than in the composable because the
@@ -195,6 +196,11 @@ open class SettingsViewModel(
         newPassword.value = newPass
     }
 
+    fun onConfirmNewPasswordChanged(confirmNewPass: String) {
+        changePasswordError.value = null
+        confirmNewPassword.value = confirmNewPass
+    }
+
     fun onClipboardExpiryToggled(enabled: Boolean) {
         expiryChangedByUser = true
         clipboardExpiryEnabled.value = enabled
@@ -274,6 +280,7 @@ open class SettingsViewModel(
     }
 
     fun onChangePasswordDialogOpened() {
+        clearPasswordFields()
         changePasswordError.value = null
         changePasswordDialogVisible.value = true
     }
@@ -285,23 +292,35 @@ open class SettingsViewModel(
     fun onChangePasswordDialogDismissed() {
         if (isChangingPassword.value) return
         changePasswordDialogVisible.value = false
+        clearPasswordFields()
+        changePasswordError.value = null
+    }
+
+    private fun clearPasswordFields() {
+        oldPassword.value = ""
+        newPassword.value = ""
+        confirmNewPassword.value = ""
     }
 
     fun onChangePasswordClicked() {
         // A second submit would run a second change against credentials the first one is in the
         // middle of replacing.
         if (isChangingPassword.value) return
+        val request = ChangeUserPassword.ChangePasswordRequest(oldPassword.value, newPassword.value)
+        if (request.newPassword != confirmNewPassword.value) {
+            changePasswordError.value = "Passwords do not match"
+            return
+        }
         changePasswordError.value = null
         isChangingPassword.value = true
         viewModelScope.launch {
             try {
-                when (val outcome = changeUserPassword(ChangeUserPassword.ChangePasswordRequest(oldPassword.value, newPassword.value))) {
+                when (val outcome = changeUserPassword(request)) {
                     is Outcome.Success -> {
                         // Only a success closes the dialog: an error has to stay in front of the
                         // user with the fields they typed and the reason it failed.
                         changePasswordDialogVisible.value = false
-                        oldPassword.value = ""
-                        newPassword.value = ""
+                        clearPasswordFields()
                         // The repository retires the biometric enrolment as part of a successful
                         // change — the wrapped copy holds the password that was just replaced. Say
                         // so here, or the switch keeps claiming an enrolment that no longer exists.

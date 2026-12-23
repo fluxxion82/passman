@@ -175,6 +175,106 @@ class SettingsViewModelTest {
         assertEquals(90, vm.clipboardExpirySeconds.value)
     }
 
+    @Test
+    fun `dismissing a failed change clears all passwords and the error before reopening`() = runTest {
+        val repository = GatedUserRepository()
+        val vm = newVm(repository)
+        vm.onChangePasswordDialogOpened()
+        vm.typeAcceptablePasswords()
+        vm.onChangePasswordClicked()
+        repository.finish(Outcome.Error("Password is incorrect", TestFailure))
+        runCurrent()
+        assertEquals("Password is incorrect", vm.changePasswordError.value)
+        vm.assertPasswordFields(MASTER_PASSWORD, NEW_PASSWORD)
+
+        vm.onChangePasswordDialogDismissed()
+        assertFalse(vm.changePasswordDialogVisible.value)
+        vm.assertPasswordFields("", "")
+        assertNull(vm.changePasswordError.value)
+
+        vm.onChangePasswordDialogOpened()
+        assertTrue(vm.changePasswordDialogVisible.value)
+        vm.assertPasswordFields("", "")
+        assertNull(vm.changePasswordError.value)
+    }
+
+    @Test
+    fun `reopening the dialog clears late password updates after dismissal`() = runTest {
+        val vm = newVm()
+        vm.onChangePasswordDialogOpened()
+        vm.onChangePasswordDialogDismissed()
+        vm.typeAcceptablePasswords()
+
+        vm.onChangePasswordDialogOpened()
+
+        assertTrue(vm.changePasswordDialogVisible.value)
+        vm.assertPasswordFields("", "")
+    }
+
+    @Test
+    fun `edits after submit do not change the passwords sent to the repository`() = runTest {
+        val repository = mockk<UserRepository>()
+        coEvery { repository.changeUserPassword(any(), any()) } returns
+            Outcome.Success(AppUser.LoggedIn("alice", Password("h", "s", null)))
+        val vm = newVm(repository)
+        vm.onChangePasswordDialogOpened()
+        vm.typeAcceptablePasswords()
+
+        vm.onChangePasswordClicked()
+        vm.onNewPasswordChanged("different-new-password")
+        vm.onOldPasswordChanged("different-old-password")
+        runCurrent()
+
+        coVerify(exactly = 1) { repository.changeUserPassword(MASTER_PASSWORD, NEW_PASSWORD) }
+    }
+
+    @Test
+    fun `a mismatched confirmation blocks the change until corrected`() = runTest {
+        val repository = GatedUserRepository()
+        val vm = newVm(repository)
+        vm.onChangePasswordDialogOpened()
+        vm.typeAcceptablePasswords()
+        val mismatch = "$NEW_PASSWORD "
+        vm.onConfirmNewPasswordChanged(mismatch)
+
+        vm.onChangePasswordClicked()
+        assertFalse(vm.isChangingPassword.value)
+        runCurrent()
+        assertEquals(0, repository.calls)
+        assertFalse(vm.isChangingPassword.value)
+        assertTrue(vm.changePasswordDialogVisible.value)
+        assertEquals("Passwords do not match", vm.changePasswordError.value)
+        vm.assertPasswordFields(MASTER_PASSWORD, NEW_PASSWORD, mismatch)
+
+        vm.onConfirmNewPasswordChanged(NEW_PASSWORD)
+        assertNull(vm.changePasswordError.value)
+        vm.onChangePasswordClicked()
+        runCurrent()
+        assertEquals(1, repository.calls)
+        repository.finish(Outcome.Success(AppUser.LoggedIn("alice", Password("h", "s", null))))
+        runCurrent()
+        assertFalse(vm.isChangingPassword.value)
+        assertFalse(vm.changePasswordDialogVisible.value)
+        assertNull(vm.changePasswordError.value)
+    }
+
+    @Test
+    fun `a successful change clears all three password fields`() = runTest {
+        val repository = GatedUserRepository()
+        val vm = newVm(repository)
+        vm.onChangePasswordDialogOpened()
+        vm.typeAcceptablePasswords()
+        vm.assertPasswordFields(MASTER_PASSWORD, NEW_PASSWORD)
+
+        vm.onChangePasswordClicked()
+        repository.finish(Outcome.Success(AppUser.LoggedIn("alice", Password("h", "s", null))))
+        runCurrent()
+
+        assertEquals(1, repository.calls)
+        assertFalse(vm.changePasswordDialogVisible.value)
+        vm.assertPasswordFields("", "")
+    }
+
     /**
      * A master-password change is seconds of Argon2id, and this ViewModel dies with the back stack.
      * A user who dismissed the dialog and logged out mid-change had the job cancelled under them and
@@ -195,6 +295,8 @@ class SettingsViewModelTest {
         assertTrue(vm.isChangingPassword.value, "the change is running; the dialog must say so")
         vm.onChangePasswordDialogDismissed()
         assertTrue(vm.changePasswordDialogVisible.value, "a dismiss mid-change must be ignored")
+        assertTrue(vm.isChangingPassword.value)
+        vm.assertPasswordFields(MASTER_PASSWORD, NEW_PASSWORD)
 
         repository.finish(Outcome.Success(AppUser.LoggedIn("alice", Password("h", "s", null))))
         runCurrent()
@@ -236,6 +338,7 @@ class SettingsViewModelTest {
 
         assertFalse(vm.isChangingPassword.value)
         assertTrue(vm.changePasswordDialogVisible.value, "a failed change must not close the dialog")
+        vm.assertPasswordFields(MASTER_PASSWORD, NEW_PASSWORD)
         assertEquals("Password is incorrect", vm.userMessages.receive())
         assertEquals(
             "Password is incorrect",
@@ -263,6 +366,7 @@ class SettingsViewModelTest {
         vm.onChangePasswordDialogOpened()
         vm.onOldPasswordChanged("old-master-password")
         vm.onNewPasswordChanged("   ")
+        vm.onConfirmNewPasswordChanged("   ")
         vm.onChangePasswordClicked()
         runCurrent()
 
@@ -897,8 +1001,15 @@ class SettingsViewModelTest {
  * tests that exercise the repository have to type something it would accept first.
  */
 private fun SettingsViewModel.typeAcceptablePasswords() {
-    onOldPasswordChanged("old-master-password")
-    onNewPasswordChanged("correct-horse-battery-staple")
+    onOldPasswordChanged(MASTER_PASSWORD)
+    onNewPasswordChanged(NEW_PASSWORD)
+    onConfirmNewPasswordChanged(NEW_PASSWORD)
+}
+
+private fun SettingsViewModel.assertPasswordFields(old: String, new: String, confirmation: String = new) {
+    assertEquals(old, oldPassword.value)
+    assertEquals(new, newPassword.value)
+    assertEquals(confirmation, confirmNewPassword.value)
 }
 
 /** Takes the reveal through its master-password gate, which every later step is behind. */
@@ -908,6 +1019,7 @@ private fun SettingsViewModel.revealRecovery() {
 }
 
 private const val MASTER_PASSWORD = "old-master-password"
+private const val NEW_PASSWORD = "correct-horse-battery-staple"
 
 private fun legacyAccess() = PortableVaultAccess(
     profileDirectory = "/tmp/profile",

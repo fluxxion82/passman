@@ -52,6 +52,7 @@ fun SettingsContent(
     themeIcon: Painter,
     oldPassword: String,
     newPassword: String,
+    confirmNewPassword: String,
     changePasswordDialogVisible: Boolean,
     isChangingPassword: Boolean,
     changePasswordError: String?,
@@ -66,6 +67,7 @@ fun SettingsContent(
     appVersion: String,
     onOldPassUpdated: (String) -> Unit,
     onNewPassUpdated: (String) -> Unit,
+    onConfirmNewPassUpdated: (String) -> Unit,
     onChangePasswordDialogOpened: () -> Unit,
     onChangePasswordDialogDismissed: () -> Unit,
     onChangePasswordClicked: () -> Unit,
@@ -96,11 +98,13 @@ fun SettingsContent(
             name = "Change User Password",
             oldPassword = oldPassword,
             newPassword = newPassword,
+            confirmNewPassword = confirmNewPassword,
             isDialogShown = changePasswordDialogVisible,
             isChangingPassword = isChangingPassword,
             errorMessage = changePasswordError,
             onOldPassUpdated = onOldPassUpdated,
             onNewPassUpdated = onNewPassUpdated,
+            onConfirmNewPassUpdated = onConfirmNewPassUpdated,
             onOpen = onChangePasswordDialogOpened,
             onDismiss = onChangePasswordDialogDismissed,
             onSave = {
@@ -562,11 +566,13 @@ fun SettingsTextWithDialog(
     name: String,
     oldPassword: String,
     newPassword: String,
+    confirmNewPassword: String,
     isDialogShown: Boolean,
     isChangingPassword: Boolean,
     errorMessage: String?,
     onOldPassUpdated: (String) -> Unit,
     onNewPassUpdated: (String) -> Unit,
+    onConfirmNewPassUpdated: (String) -> Unit,
     onOpen: () -> Unit,
     onDismiss: () -> Unit,
     onSave: () -> Unit,
@@ -587,10 +593,12 @@ fun SettingsTextWithDialog(
                 name = name,
                 oldPassword = oldPassword,
                 newPassword = newPassword,
+                confirmNewPassword = confirmNewPassword,
                 isChangingPassword = isChangingPassword,
                 errorMessage = errorMessage,
                 onOldPassUpdated = onOldPassUpdated,
                 onNewPassUpdated = onNewPassUpdated,
+                onConfirmNewPassUpdated = onConfirmNewPassUpdated,
                 onSave = onSave,
             )
         }
@@ -632,14 +640,17 @@ private fun TextEditDialog(
     name: String,
     oldPassword: String,
     newPassword: String,
+    confirmNewPassword: String,
     isChangingPassword: Boolean,
     errorMessage: String?,
     onOldPassUpdated: (String) -> Unit,
     onNewPassUpdated: (String) -> Unit,
+    onConfirmNewPassUpdated: (String) -> Unit,
     onSave: () -> Unit,
 ) {
     var oldPasswordVisible by remember { mutableStateOf(false) }
     var newPasswordVisible by remember { mutableStateOf(false) }
+    var confirmNewPasswordVisible by remember { mutableStateOf(false) }
 
     Surface(
         color = MaterialTheme.colorScheme.primary,
@@ -712,6 +723,29 @@ private fun TextEditDialog(
                 onValueChange = {
                 onNewPassUpdated(it)
             })
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            TextField(
+                confirmNewPassword,
+                enabled = !isChangingPassword,
+                label = { Text("Confirm New Password", color = MaterialTheme.colorScheme.onSurface) },
+                singleLine = true,
+                visualTransformation = if (confirmNewPasswordVisible) {
+                    VisualTransformation.None
+                } else {
+                    PasswordVisualTransformation()
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                trailingIcon = {
+                    PasswordVisibilityToggle(
+                        visible = confirmNewPasswordVisible,
+                        onToggle = { confirmNewPasswordVisible = !confirmNewPasswordVisible },
+                        contentDescription = "Toggle confirm password visibility",
+                    )
+                },
+                onValueChange = onConfirmNewPassUpdated,
+            )
 
             if (isChangingPassword) {
                 Spacer(modifier = Modifier.height(8.dp))
