@@ -678,11 +678,14 @@ class PgpAddKeyCredentialTest {
 
     @Test
     fun copyCredential_cancelledCopyDoesNotShowFailure() = runTest {
-        coEvery { copyToClipboard(any()) } throws CancellationException("Copy cancelled")
+        val copied = mutableListOf<String>()
+        coEvery { copyToClipboard(capture(copied)) } throws CancellationException("Copy cancelled")
         val vm = viewModel()
         val prompt = submitGenerated(vm)
-        vm.copyCredential(prompt.credentials.single().value)
+        val value = prompt.credentials.single().value
+        vm.copyCredential(value)
         runCurrent()
+        assertTrue(copied == listOf(value))
         assertFalse(vm.copyFailed.value)
         assertSame(prompt, vm.credentialPrompt.value)
     }
