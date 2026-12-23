@@ -578,6 +578,132 @@ class TrustedDevicesViewModelTest {
     }
 
     @Test
+    fun `a failed re-pair exchange clears the prefilled name before retry`() = runTest {
+        val vm = failedRePair()
+
+        assertEquals("", vm.pairName.value)
+    }
+
+    @Test
+    fun `entering another address after a failed re-pair requires a new name`() = runTest {
+        val vm = failedRePair()
+        coEvery { beginDevicePairing.invoke(BeginDevicePairing.Parameters(QR_HOST)) } returns
+            Outcome.Success(pending(host = QR_HOST))
+        coEvery { confirmDevicePairing.invoke(ConfirmDevicePairing.Parameters("Tablet")) } returns
+            Outcome.Success(confirmedDevice("Tablet", host = QR_HOST))
+
+        vm.onEnterManualMode()
+        vm.onPairAddressChanged(QR_HOST)
+        vm.onBeginPairingClick()
+
+        val state = assertIs<TrustedDevicesViewModel.PairingState.CompareSafetyNumber>(vm.pairingState.value)
+        assertEquals(QR_HOST, state.peerAddress)
+        assertFalse(state.verifiedViaQr)
+        assertEquals("", vm.pairName.value)
+        vm.onSafetyNumberComparedChanged(true)
+        assertFalse(vm.canConfirm.value)
+        vm.onConfirmPairingClick()
+        coVerify(exactly = 0) { confirmDevicePairing.invoke(any()) }
+
+        vm.onPairNameChanged("Tablet")
+        assertTrue(vm.canConfirm.value)
+        vm.onConfirmPairingClick()
+
+        coVerify(exactly = 1) { confirmDevicePairing.invoke(ConfirmDevicePairing.Parameters("Tablet")) }
+        assertEquals(TrustedDevicesViewModel.PairingState.Confirmed("Tablet"), vm.pairingState.value)
+    }
+
+    @Test
+    fun `scanning from manual entry after a failed re-pair requires a new name`() = runTest {
+        val vm = failedRePair()
+        vm.onEnterManualMode()
+
+        assertScanRequiresNewName(vm)
+    }
+
+    @Test
+    fun `scanning directly after a failed re-pair requires a new name`() = runTest {
+        val vm = failedRePair(startInManualMode = true)
+        assertEquals(TrustedDevicesViewModel.PairingEntryMode.MANUAL, vm.entryMode.value)
+
+        assertScanRequiresNewName(vm)
+    }
+
+    private fun failedRePair(startInManualMode: Boolean = false): TrustedDevicesViewModel {
+        coEvery { beginDevicePairing.invoke(BeginDevicePairing.Parameters(PEER_HOST)) } returns
+            Outcome.Error("peer bundle is invalid", TransferFailure.GeneralTransferFailure)
+
+        val vm = newVm()
+        if (startInManualMode) vm.onEnterManualMode()
+        vm.onUpgradePairingClick(confirmedDevice("Laptop", host = PEER_HOST))
+        assertIs<TrustedDevicesViewModel.PairingState.Failed>(vm.pairingState.value)
+        return vm
+    }
+
+    private fun assertScanRequiresNewName(vm: TrustedDevicesViewModel) {
+        val payload = qrPayload()
+        val parameters = BeginDevicePairing.Parameters(host = QR_HOST, port = payload.port, qr = payload)
+        coEvery { beginDevicePairing.invoke(parameters) } returns
+            Outcome.Success(pending(host = QR_HOST, verifiedViaQr = true))
+
+        vm.onScanResult(payload.encode())
+
+        val state = assertIs<TrustedDevicesViewModel.PairingState.CompareSafetyNumber>(vm.pairingState.value)
+        assertEquals(QR_HOST, state.peerAddress)
+        assertTrue(state.verifiedViaQr)
+        assertEquals("", vm.pairName.value)
+        assertFalse(vm.canConfirm.value)
+        vm.onConfirmPairingClick()
+        coVerify(exactly = 0) { confirmDevicePairing.invoke(any()) }
+
+        vm.onPairNameChanged("Tablet")
+        assertTrue(vm.canConfirm.value)
+    }
+
+    @Test
+    fun `a failed re-pair confirmation clears the prefilled name`() = runTest {
+        coEvery { beginDevicePairing.invoke(any()) } returns Outcome.Success(pending())
+        coEvery { confirmDevicePairing.invoke(ConfirmDevicePairing.Parameters("Laptop")) } returns
+            Outcome.Error("pairing expired or cancelled", TransferFailure.GeneralTransferFailure)
+
+        val vm = newVm()
+        vm.onUpgradePairingClick(confirmedDevice("Laptop"))
+        assertIs<TrustedDevicesViewModel.PairingState.CompareSafetyNumber>(vm.pairingState.value)
+        vm.onSafetyNumberComparedChanged(true)
+        vm.onConfirmPairingClick()
+
+        assertIs<TrustedDevicesViewModel.PairingState.Failed>(vm.pairingState.value)
+        assertEquals("", vm.pairName.value)
+    }
+
+    @Test
+    fun `a re-pair with a blank stored address clears the prefilled name`() = runTest {
+        val vm = newVm()
+        vm.onUpgradePairingClick(confirmedDevice("Laptop", host = ""))
+
+        assertIs<TrustedDevicesViewModel.PairingState.Failed>(vm.pairingState.value)
+        assertEquals("", vm.pairName.value)
+        coVerify(exactly = 0) { beginDevicePairing.invoke(any()) }
+    }
+
+    @Test
+    fun `a name edited during a re-pair exchange survives failure`() = runTest {
+        val gate = CompletableDeferred<Outcome<PendingPairing>>()
+        coEvery { beginDevicePairing.invoke(any()) } coAnswers { gate.await() }
+
+        val vm = newVm()
+        vm.onUpgradePairingClick(confirmedDevice("Laptop"))
+        assertIs<TrustedDevicesViewModel.PairingState.Fetching>(vm.pairingState.value)
+        assertEquals("Laptop", vm.pairName.value)
+        vm.onPairNameChanged("Work Laptop")
+
+        gate.complete(Outcome.Error("peer bundle is invalid", TransferFailure.GeneralTransferFailure))
+
+        assertIs<TrustedDevicesViewModel.PairingState.Failed>(vm.pairingState.value)
+        assertEquals("Work Laptop", vm.pairName.value)
+    }
+
+    @Test
     fun `dismissing a failed re-pair clears the prefilled name`() = runTest {
         coEvery { beginDevicePairing.invoke(any()) } returns
             Outcome.Error("peer bundle is invalid", TransferFailure.GeneralTransferFailure)
@@ -585,7 +711,7 @@ class TrustedDevicesViewModelTest {
         val vm = newVm()
         vm.onUpgradePairingClick(confirmedDevice("Old Phone"))
         assertIs<TrustedDevicesViewModel.PairingState.Failed>(vm.pairingState.value)
-        assertEquals("Old Phone", vm.pairName.value)
+        assertEquals("", vm.pairName.value)
 
         vm.onPairingDismissed()
 
@@ -601,7 +727,7 @@ class TrustedDevicesViewModelTest {
         val vm = newVm()
         vm.onUpgradePairingClick(confirmedDevice("Old Phone"))
         assertIs<TrustedDevicesViewModel.PairingState.Failed>(vm.pairingState.value)
-        assertEquals("Old Phone", vm.pairName.value)
+        assertEquals("", vm.pairName.value)
 
         vm.onShowQrClick()
 

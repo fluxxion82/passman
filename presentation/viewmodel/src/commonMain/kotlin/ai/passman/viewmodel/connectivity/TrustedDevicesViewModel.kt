@@ -428,6 +428,7 @@ class TrustedDevicesViewModel(
         }
         val host = entered.trim()
         if (host.isBlank()) {
+            clearPrefilledPairName()
             pairingState.value = PairingState.Failed("Enter the peer's address first.")
             return
         }
@@ -581,6 +582,7 @@ class TrustedDevicesViewModel(
      * reading. Dismissal comes first for that reason: the state this publishes is a dead end.
      */
     private fun rejectScan(message: String) {
+        clearPrefilledPairName()
         viewModelScope.launch {
             dismissPairingQr()
             pairingState.value = PairingState.Failed(message)
@@ -625,7 +627,11 @@ class TrustedDevicesViewModel(
                     peerAddress = outcome.value.peerAddress,
                     verifiedViaQr = outcome.value.verifiedViaQr,
                 )
-                is Outcome.Error -> PairingState.Failed(outcome.message)
+                is Outcome.Error -> {
+                    // The failed card lets the user try another peer without dismissing it first.
+                    clearPrefilledPairName()
+                    PairingState.Failed(outcome.message)
+                }
             }
         }
     }
@@ -649,7 +655,10 @@ class TrustedDevicesViewModel(
                 }
                 // Covers the pending-pairing timeout as well: the expired exchange was discarded
                 // and the user must begin a fresh ceremony.
-                is Outcome.Error -> pairingState.value = PairingState.Failed(outcome.message)
+                is Outcome.Error -> {
+                    clearPrefilledPairName()
+                    pairingState.value = PairingState.Failed(outcome.message)
+                }
             }
         }
     }
