@@ -55,9 +55,14 @@ class KeystoreWithoutSessionTest : KeystoreDetailsTestFixture() {
 
         val tools = openTools(rsaAlias)
 
-        assertEquals(1, lockCount.value)
-        assertTrue(tools.availableActions.value.isEmpty())
-        assertFalse(tools.isError.value)
+        // The lock is emitted before the lookup finishes, but its collector is a separate coroutine
+        // and can still be queued behind it.
+        withTimeout(60_000) {
+            combine(tools.isError, lockCount) { error, count -> error || count > 0 }.first { it }
+        }
+        assertEquals(1, lockCount.value, "locks; error shown: ${tools.errorMessage.value}")
+        assertTrue(tools.availableActions.value.isEmpty(), "actions: ${tools.availableActions.value}")
+        assertFalse(tools.isError.value, "error shown: ${tools.errorMessage.value}")
         assertNull(tools.errorMessage.value)
     }
 
@@ -73,8 +78,11 @@ class KeystoreWithoutSessionTest : KeystoreDetailsTestFixture() {
 
         tools.onActionClick()
         withTimeout(60_000) { tools.isLoading.first { !it } }
+        withTimeout(60_000) {
+            combine(tools.isError, lockCount) { error, count -> error || count > 0 }.first { it }
+        }
 
-        assertEquals(1, lockCount.value)
+        assertEquals(1, lockCount.value, "locks; error shown: ${tools.errorMessage.value}")
         assertEquals("", tools.aliasPassword.value)
         assertEquals("", tools.outputData.value)
         assertFalse(tools.isError.value)
