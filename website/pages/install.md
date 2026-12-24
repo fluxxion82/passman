@@ -4,7 +4,7 @@
 
 Download Passman 1.0.5 for desktop below. For Android, follow the build-from-source instructions on this page.
 
-This site describes the current source, which will ship as 1.0.6. Some screens and messages in 1.0.5 differ from what these pages describe.
+This site describes the current source, which will ship as 1.0.7. Some screens and messages in 1.0.5 differ from what these pages describe.
 
 | Platform | File | Size |
 | --- | --- | --- |

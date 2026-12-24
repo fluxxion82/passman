@@ -1,6 +1,6 @@
 # Security model
 
-Passman is a local-only password manager. Your account and vault live on your devices. Devices open temporary listeners for direct pairing, sync, and password transfer. Passman has no hosted account service, cloud vault, or key escrow. This page describes the current source for 1.0.6, which is still unreleased. See [known limitations](#known-limitations) for the limits of the current design.
+Passman is a local-only password manager. Your account and vault live on your devices. Devices open temporary listeners for direct pairing, sync, and password transfer. Passman has no hosted account service, cloud vault, or key escrow. This page describes the current source for 1.0.7, which is still unreleased. See [known limitations](#known-limitations) for the limits of the current design.
 
 !!! warning
     The project's [security policy](https://github.com/fluxxion82/passman/blob/main/SECURITY.md) says the code has **not** had an independent security audit.
