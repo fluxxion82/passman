@@ -7,11 +7,18 @@ import ai.passman.crypto.vault.PasswordVaultCipher
 import ai.passman.crypto.vault.VaultCipher
 import ai.passman.crypto.vault.VaultSession
 import ai.passman.crypto.vault.VaultSessionKey
+import ai.passman.platform.crypto.JvmSecureRandomService
 import ai.passman.platform.crypto.JvmSha256Service
 import ai.passman.domain.settings.model.LocalAddress
 import ai.passman.platform.network.IpAddressProvider
+import ai.passman.platform.recovery.JvmPortableVaultRecovery
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.platform.storage.PasswordDatabaseStorage
+import ai.passman.platform.storage.VaultCopy
+import ai.passman.platform.vault.JvmPortableCmsVaultFormat
+import ai.passman.platform.vault.LegacyVaultWriter
+import ai.passman.platform.vault.PortableVaultFormat
+import ai.passman.platform.vault.VaultKind
 import ai.passman.repo.Platform
 import ai.passman.repo.crypto.HybridKeyManager
 import ai.passman.repo.crypto.MlDsaKeyManager
@@ -43,6 +50,7 @@ import ai.passman.domain.user.repository.UserPreferences
 import java.io.File
 import java.nio.file.Files
 import java.security.KeyPairGenerator
+import java.security.MessageDigest
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
 import kotlin.test.AfterTest
@@ -62,6 +70,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import org.bouncycastle.util.encoders.Hex
 import org.koin.core.context.startKoin
 import org.koin.core.context.stopKoin
 import org.koin.core.qualifier.named
@@ -768,7 +777,90 @@ class TransferVaultFormatTest {
         assertFalse(repository().hasStagedVault())
     }
 
-    private fun repository(storage: PasswordDatabaseStorage = this.storage) = FileTransferRepository(
+    @Test
+    fun mergeAndOverwriteRequireTheRsaCopyAndNeverFileCurrentVaults() = runBlocking<Unit> {
+        val recovery = JvmPortableVaultRecovery(platform, JvmSecureRandomService())
+        val format = JvmPortableCmsVaultFormat(recovery)
+        val writer = LegacyVaultWriter(root, user)
+        writer.install(2, sessionKey)
+        val repo = repository(portableVaultFormat = format)
+        val blocked = repository(FailingRetentionStorage(storage), format)
+        for (action in listOf(ReconcileAction.Merge, ReconcileAction.Overwrite)) {
+            val rsa = writer.seal(json(entry("local")))
+            storage.create(user, rsa)
+            stageInbound(vaultCipher.encryptVault(json(entry("peer")), sessionKey))
+            assertIs<Outcome.Error>(blocked.executeReconcileAction(action))
+            assertContentEquals(rsa, storage.read(user))
+            assertEquals(3.toByte(), recovery.readRecord(user, sessionKey).version)
+            assertIs<Outcome.Success<Unit>>(repo.executeReconcileAction(action))
+            val hash = Hex.toHexString(MessageDigest.getInstance("SHA-256").digest(rsa))
+            val name = "${user.hashCode()}_encrypted_passman.database.premigration.cms-rsa.$hash"
+            assertContentEquals(rsa, File(root, "database/$name").readBytes())
+            val current = storage.read(user)
+            assertEquals(VaultKind.Current, format.kind(current))
+            val plain = format.open(user, current, sessionKey)
+            val rows = Json.decodeFromString<List<PasswordEntry>>(plain.decodeToString())
+            val expected = if (action == ReconcileAction.Merge) listOf("local", "peer") else listOf("peer")
+            assertEquals(expected, rows.map { it.entryName }.sorted())
+            stageInbound(vaultCipher.encryptVault(json(entry("next")), sessionKey))
+            assertIs<Outcome.Success<Unit>>(blocked.executeReconcileAction(action))
+            assertFalse(File(root, "database/${user.hashCode()}_encrypted_passman.database.premigration.v2").exists())
+        }
+    }
+
+    @Test
+    fun overwriteAfterRecordDeletionKeepsBothFilesAndCreatesNothing() = runBlocking<Unit> {
+        val format = JvmPortableCmsVaultFormat(JvmPortableVaultRecovery(platform, JvmSecureRandomService()))
+        val live = format.seal(user, json(entry("local")), sessionKey)
+        storage.create(user, live)
+        val incoming = vaultCipher.encryptVault(json(entry("peer")), sessionKey)
+        stageInbound(incoming)
+        val record = File(root, "keystore/$user/portable-recovery.pmk")
+        assertTrue(record.delete())
+        val repo = repository(portableVaultFormat = format)
+        assertIs<Outcome.Error>(repo.executeReconcileAction(ReconcileAction.Overwrite))
+        assertContentEquals(live, storage.read(user))
+        assertContentEquals(incoming, File(root, "database/tmp/${VaultStaging.RECONCILING_VAULT}").readBytes())
+        assertFalse(record.exists())
+        assertFalse(File(root, "database").listFiles()!!.any { ".unreadable." in it.name })
+    }
+
+    @Test
+    fun reconcileRefusesASealThatOpensToDifferentEntries() = runBlocking<Unit> {
+        val format = JvmPortableCmsVaultFormat(JvmPortableVaultRecovery(platform, JvmSecureRandomService()))
+        val live = format.seal(user, json(entry("local")), sessionKey)
+        storage.create(user, live)
+        val wrong = object : PortableVaultFormat by format {
+            override fun seal(username: String, plaintext: ByteArray, sessionKey: VaultSessionKey): ByteArray =
+                format.seal(username, json(entry("wrong")), sessionKey)
+        }
+        stageInbound(vaultCipher.encryptVault(json(entry("peer")), sessionKey))
+        val repo = repository(portableVaultFormat = wrong)
+        for (action in listOf(ReconcileAction.Merge, ReconcileAction.Overwrite)) {
+            assertIs<Outcome.Error>(repo.executeReconcileAction(action))
+            assertContentEquals(live, storage.read(user))
+        }
+    }
+
+    @Test
+    fun mergingASuiteFiveImportIntoPortableStorageRequiresTheOriginalCopy() = runBlocking<Unit> {
+        val format = JvmPortableCmsVaultFormat(JvmPortableVaultRecovery(platform, JvmSecureRandomService()))
+        val live = vaultCipher.encryptVault(json(entry("local")), sessionKey)
+        storage.create(user, live)
+        stageInbound(vaultCipher.encryptVault(json(entry("peer")), sessionKey))
+        val blocked = repository(FailingRetentionStorage(storage), format)
+        assertIs<Outcome.Error>(blocked.executeReconcileAction(ReconcileAction.Merge))
+        assertContentEquals(live, storage.read(user))
+        val repo = repository(portableVaultFormat = format)
+        assertIs<Outcome.Success<Unit>>(repo.executeReconcileAction(ReconcileAction.Merge))
+        assertContentEquals(live, File(root, "database/${user.hashCode()}_encrypted_passman.database.premigration.v2").readBytes())
+        assertEquals(VaultKind.Current, format.kind(storage.read(user)))
+    }
+
+    private fun repository(
+        storage: PasswordDatabaseStorage = this.storage,
+        portableVaultFormat: PortableVaultFormat? = null,
+    ) = FileTransferRepository(
         platform = platform,
         coroutineScopeFacade = ImmediateScopeFacade(),
         coroutinesContextFacade = UnconfinedFacade,
@@ -783,6 +875,7 @@ class TransferVaultFormatTest {
         hybridKeyManager = HybridKeyManager(platform, recorder, prefs, NoTrustedDevices),
         mlDsaKeyManager = MlDsaKeyManager(platform, recorder, prefs, NoTrustedDevices),
         vaultCipher = vaultCipher,
+        portableVaultFormat = portableVaultFormat,
         entryIdentity = PasswordEntryIdentity(JvmSha256Service()),
         qrPairingSession = unarmedQrPairingSession(),
     )
@@ -873,7 +966,7 @@ class TransferVaultFormatTest {
     /** Real storage that cannot write the one-generation downgrade copy. */
     private class FailingRetentionStorage(private val delegate: PasswordDatabaseStorage) :
         PasswordDatabaseStorage by delegate {
-        override fun retainPreMigration(username: String, ciphertext: ByteArray): Boolean =
+        override fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy): String =
             throw java.io.IOException("simulated retention failure")
     }
 

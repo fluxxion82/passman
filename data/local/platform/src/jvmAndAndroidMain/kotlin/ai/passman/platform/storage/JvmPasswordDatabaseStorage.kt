@@ -5,14 +5,19 @@ import ai.passman.repo.Platform
 import ai.passman.repo.io.SecureFiles
 import ai.passman.logging.KLogger
 import java.io.File
+import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
+import org.bouncycastle.util.encoders.Hex
 
 /**
  * Nothing filters this suffix out of a sync bundle. It is out of a peer's reach only because the
@@ -128,25 +133,50 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
         publish(target, encryptedBytes)
     }
 
-    /**
-     * Write-once: an existing downgrade copy is the older, and therefore more useful, one.
-     *
-     * What the lock covers here is exactly this method: "does a copy exist" and "write one" cannot be
-     * split by another writer. It does **not** make retain-then-convert one critical section — the
-     * caller's [replaceIfUnchanged] is a separate acquisition, and another writer can land between
-     * the two. That interleaving is harmless by *ordering*, not by exclusion: callers retain first
-     * and abort the conversion when retention fails, so the one state the compatibility policy
-     * forbids — a converted vault with no downgrade copy beside it — is unreachable even though the
-     * two steps are two lock regions.
-     */
     @Synchronized
-    override fun retainPreMigration(username: String, ciphertext: ByteArray): Boolean = withVaultLock {
-        require(ciphertext.isNotEmpty()) { "refusing to retain an empty pre-migration copy" }
-        val target = preMigrationFor(username)
-        if (target.exists() && target.length() > 0L) return@withVaultLock false
-        publish(target, ciphertext)
-        true
+    override fun <T> withExclusiveLock(block: () -> T): T? = withVaultLock {
+        if (lockState.fileLock?.isValid == true) block() else null
     }
+
+    @Synchronized
+    override fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy): String =
+        withVaultLock {
+            require(ciphertext.isNotEmpty()) { "refusing to retain an empty pre-migration copy" }
+            val base = when (copy) {
+                VaultCopy.V2 -> preMigrationFor(username)
+                else -> {
+                    val hash = Hex.toHexString(MessageDigest.getInstance("SHA-256").digest(ciphertext))
+                    val suffix = if (copy == VaultCopy.LegacyRsa) ".premigration.cms-rsa." else ".unreadable."
+                    File(fileFor(username).path + suffix + hash)
+                }
+            }
+            var target = base
+            var index = 1
+            while (true) {
+                val path = target.toPath()
+                if (Files.notExists(path, NOFOLLOW_LINKS)) {
+                    try {
+                        publish(target, ciphertext, replace = false)
+                        break
+                    } catch (_: FileAlreadyExistsException) {
+                        // Inspect the other writer's copy before deciding whether to reuse it.
+                    }
+                }
+                val regular = Files.isRegularFile(path, NOFOLLOW_LINKS)
+                if (copy == VaultCopy.V2) {
+                    check(regular) { "unusable pre-migration copy" }
+                    // An empty file holds nothing to keep, and refusing it would block every later save.
+                    if (target.length() == 0L) publish(target, ciphertext)
+                    break
+                }
+                if (regular && target.length() == ciphertext.size.toLong() &&
+                    target.readBytes().contentEquals(ciphertext)) break
+                check(Files.exists(path, NOFOLLOW_LINKS)) { "cannot inspect retained vault" }
+                index++
+                target = File(base.path + "-" + index)
+            }
+            target.name
+        }
 
     /**
      * Refuses rather than publishing when the cross-process lock was merely *contended*, because
@@ -161,21 +191,30 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
      * judgement `InstanceLock` makes when it lets the app start on a filesystem that cannot lock.
      */
     @Synchronized
-    override fun replaceIfUnchanged(username: String, expected: ByteArray, replacement: ByteArray): Boolean =
-        withVaultLock {
-            if (lockState.exclusion == VaultExclusion.CONTENDED) {
-                KLogger.w {
-                    "vault storage: refusing a conditional replace taken without cross-process " +
-                        "exclusion - the comparison would not be authoritative"
-                }
-                return@withVaultLock false
+    override fun replaceIfUnchanged(
+        username: String,
+        expected: ByteArray,
+        replacement: ByteArray,
+        rotateBackup: Boolean,
+    ): Boolean = withVaultLock {
+        if (lockState.exclusion == VaultExclusion.CONTENDED) {
+            KLogger.w {
+                "vault storage: refusing a conditional replace taken without cross-process " +
+                    "exclusion - the comparison would not be authoritative"
             }
-            val target = fileFor(username)
-            val current = if (target.isFile) target.readBytes() else ByteArray(0)
-            if (!current.contentEquals(expected)) return@withVaultLock false
-            write(username, replacement) // reentrant: the monitor and the file lock are already held
-            true
+            return@withVaultLock false
         }
+        val target = fileFor(username)
+        val current = if (target.isFile) target.readBytes() else ByteArray(0)
+        if (!current.contentEquals(expected)) return@withVaultLock false
+        if (rotateBackup) {
+            write(username, replacement)
+        } else {
+            if (lockState.fileLock?.isValid != true) return@withVaultLock false
+            publish(target, replacement)
+        }
+        true
+    }
 
     /**
      * Hold the shared in-JVM monitor *and* an advisory lock on `database/vault.lock` for the duration
@@ -269,16 +308,21 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
         state.channel = null
     }
 
-    /**
-     * Publish [bytes] at [target] without ever leaving it absent: unique temp file, fsync, atomic
-     * replace, then an fsync of the directory entry itself through [DurableFiles].
-     *
-     * Not `Files.move(..., ATOMIC_MOVE)` with a blanket `IOException` fallback, which is what this
-     * used to be: that fallback also caught genuine write failures and retried them as a plain
-     * replace, turning "the disk rejected this" into a second chance to half-apply it. [DurableFiles]
-     * narrows the fallback to the one case that means "this filesystem cannot promise atomicity".
-     */
-    private fun publish(target: File, bytes: ByteArray) {
+    private fun publishRetained(tmp: File, target: File) {
+        try {
+            Files.createLink(target.toPath(), tmp.toPath())
+        } catch (failure: FileAlreadyExistsException) {
+            throw failure
+        } catch (failure: Exception) {
+            if (failure !is IOException && failure !is UnsupportedOperationException && failure !is SecurityException) throw failure
+            // Android and some network volumes have no hard links. This move refuses an existing name.
+            // It must also work without a file lock, or a save there could never convert the vault.
+            Files.move(tmp.toPath(), target.toPath())
+        }
+        DurableFiles.syncDirectory(target.parentFile)
+    }
+
+    private fun publish(target: File, bytes: ByteArray, replace: Boolean = true) {
         val tmp = SecureFiles.ownerOnlyTempFile("${target.name}.", ".tmp", File(passwordDbDir))
         try {
             tmp.outputStream().use { out ->
@@ -286,8 +330,12 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
                 out.flush()
                 out.fd.sync() // fsync: force bytes to stable storage before the rename
             }
-            DurableFiles.replace(tmp, target)
-            SecureFiles.ownerOnly(target)
+            if (replace) {
+                DurableFiles.replace(tmp, target)
+                SecureFiles.ownerOnly(target)
+            } else {
+                publishRetained(tmp, target)
+            }
         } finally {
             tmp.delete()
         }

@@ -1591,8 +1591,13 @@ class EntryIdentityTest {
             delegate.write(username, encryptedBytes)
         }
 
-        override fun replaceIfUnchanged(username: String, expected: ByteArray, replacement: ByteArray): Boolean =
-            delegate.replaceIfUnchanged(username, expected, replacement).also { if (it) writeCount.incrementAndGet() }
+        override fun replaceIfUnchanged(
+            username: String,
+            expected: ByteArray,
+            replacement: ByteArray,
+            rotateBackup: Boolean,
+        ): Boolean =
+            delegate.replaceIfUnchanged(username, expected, replacement, rotateBackup).also { if (it) writeCount.incrementAndGet() }
     }
 
     /** Every conditional publish loses, as if another writer got there first every single time. */
@@ -1601,7 +1606,12 @@ class EntryIdentityTest {
         private val count = AtomicInteger()
         val attempts: Int get() = count.get()
 
-        override fun replaceIfUnchanged(username: String, expected: ByteArray, replacement: ByteArray): Boolean {
+        override fun replaceIfUnchanged(
+            username: String,
+            expected: ByteArray,
+            replacement: ByteArray,
+            rotateBackup: Boolean,
+        ): Boolean {
             count.incrementAndGet()
             return false
         }
@@ -1613,7 +1623,12 @@ class EntryIdentityTest {
         override fun write(username: String, encryptedBytes: ByteArray): Unit =
             throw java.io.IOException("simulated write failure")
 
-        override fun replaceIfUnchanged(username: String, expected: ByteArray, replacement: ByteArray): Boolean =
+        override fun replaceIfUnchanged(
+            username: String,
+            expected: ByteArray,
+            replacement: ByteArray,
+            rotateBackup: Boolean,
+        ): Boolean =
             throw java.io.IOException("simulated write failure")
     }
 

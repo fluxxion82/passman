@@ -4,7 +4,10 @@ import ai.passman.crypto.CryptoKey
 import ai.passman.crypto.vault.VaultCipher
 import ai.passman.crypto.vault.VaultSessionKey
 import ai.passman.platform.storage.PasswordDatabaseStorage
+import ai.passman.platform.storage.VaultCopy
 import ai.passman.platform.vault.PortableVaultFormat
+import ai.passman.platform.vault.VaultKind
+import ai.passman.platform.vault.sealAndVerify
 import ai.passman.logging.KLogger
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.password.model.PasswordEntry
@@ -79,7 +82,7 @@ internal class VaultReconciler(
                             return@forEach
                         }
                         val result = runCatching {
-                            val newJsonString = openVault(newDb.readBytes()).decodeToString()
+                            val newJsonString = openedJson(newDb.readBytes())
                             // Read, merge and publish under a compare-and-swap, retried - the shape
                             // LocalPasswordRepository.mutateVault uses for every other vault write.
                             // This path used to read the vault, spend a decrypt, a merge and an
@@ -98,7 +101,7 @@ internal class VaultReconciler(
                                 // carry, and handing the next rename a duplicate. Deriving here reaches
                                 // the same values the peer derives for itself.
                                 val entries = if (reconcileAction == ReconcileAction.Merge) {
-                                    val curJsonString = openVault(existing).decodeToString()
+                                    val curJsonString = openedJson(existing)
 
                                     // VaultJson (lenient on unknown keys): the staged file can come from
                                     // a build one field ahead of this one — see VaultJson's KDoc.
@@ -138,28 +141,14 @@ internal class VaultReconciler(
                                     entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(newJsonString))
                                 }
 
-                                // A reconcile that converts a legacy vault owes the user the same
-                                // downgrade copy a login does — this is the one write path that can
-                                // replace an RSA-wrapped vault without ever going through
-                                // LocalPasswordRepository.
-                                //
-                                // Merge aborts if the copy cannot be written. The local vault decrypted
-                                // a few lines above, so there is something to lose, and refusing costs
-                                // the user only a retry — which is the compatibility policy's rule: no
-                                // suite-5 vault replaces a legacy one without `.premigration.v2` beside
-                                // it. Overwrite stays best-effort because discarding the local vault is
-                                // the entire point of it: it may not decrypt at all, and failing the
-                                // action would leave the user unable to take the peer's copy.
-                                if (!isSuiteFiveVault(existing)) {
-                                    runCatching { passwordDatabaseStorage.retainPreMigration(user.userName, existing) }
-                                        .onFailure { failure ->
-                                            KLogger.e(failure) { "reconcile: could not retain the pre-migration vault" }
-                                            if (reconcileAction == ReconcileAction.Merge) throw failure
-                                        }
+                                val key = sessionKey()
+                                prepareReplacement(user.userName, existing, reconcileAction, key)
+                                val newData = VaultJson.encodeToString(entries).encodeToByteArray()
+                                val sealed = try {
+                                    sealAndVerify(user.userName, newData, key)
+                                } finally {
+                                    newData.fill(0)
                                 }
-
-                                val newData = VaultJson.encodeToString(entries)
-                                val sealed = sealAndVerify(user.userName, newData.toByteArray(), sessionKey())
                                 if (passwordDatabaseStorage.replaceIfUnchanged(user.userName, existing, sealed)) {
                                     published = true
                                 } else {
@@ -179,7 +168,7 @@ internal class VaultReconciler(
                             newDb.delete()
                         }.onFailure {
                             if (it is CancellationException) throw it
-                            KLogger.e(it) { "failed to reconcile staged password database ${newDb.name}" }
+                            KLogger.e { "failed to reconcile staged password database ${newDb.name} (${it::class.simpleName})" }
                         }
                         if (result.isFailure) failedCount++
                     }
@@ -194,7 +183,7 @@ internal class VaultReconciler(
                 }
             }.onFailure {
                 if (it is CancellationException) throw it
-                KLogger.e(it) { "failed to reconcile password databases" }
+                KLogger.e { "failed to reconcile password databases (${it::class.simpleName})" }
             }.getOrElse {
                 Outcome.Error("failed to reconcile password databases", TransferFailure.GeneralTransferFailure)
             }
@@ -257,7 +246,7 @@ internal class VaultReconciler(
                 subsumedByLiveVault(claimed, user.userName)
         }.onFailure {
             if (it is CancellationException) throw it
-            KLogger.e(it) { "staged vault check failed; leaving the staged copy for the user" }
+            KLogger.e { "staged vault check failed; leaving the staged copy for the user (${it::class.simpleName})" }
         }.getOrDefault(false)
 
         if (!redundant) {
@@ -278,8 +267,51 @@ internal class VaultReconciler(
         }
     }
 
+    private fun prepareReplacement(
+        username: String,
+        existing: ByteArray,
+        action: ReconcileAction,
+        key: VaultSessionKey,
+    ) {
+        val portable = portableVaultFormat
+        val kind = portable?.kind(existing) ?: VaultKind.NotPortable
+        val unreadable = if (portable != null && kind != VaultKind.NotPortable && action == ReconcileAction.Overwrite) {
+            try {
+                portable.open(username, existing, key).fill(0)
+                false
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                true
+            }
+        } else false
+
+        portable?.prepareSeal(username, key)
+        when {
+            unreadable -> passwordDatabaseStorage.retainPreMigration(username, existing, VaultCopy.Unreadable)
+            kind == VaultKind.LegacyRsa -> passwordDatabaseStorage.retainPreMigration(username, existing, VaultCopy.LegacyRsa)
+            kind == VaultKind.NotPortable && existing.isNotEmpty() &&
+                (portable != null || !isSuiteFiveVault(existing)) -> {
+                try {
+                    passwordDatabaseStorage.retainPreMigration(username, existing)
+                } catch (failure: Exception) {
+                    if (failure is CancellationException || action == ReconcileAction.Merge) throw failure
+                    KLogger.w { "reconcile could not retain the legacy vault (${failure::class.simpleName})" }
+                }
+            }
+        }
+    }
+
+    private suspend fun openedJson(bytes: ByteArray): String {
+        val plaintext = openVault(bytes)
+        try {
+            return if (plaintext.isEmpty()) "[]" else plaintext.decodeToString()
+        } finally {
+            plaintext.fill(0)
+        }
+    }
+
     private suspend fun entriesOf(sealed: ByteArray): List<PasswordEntry> =
-        entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(openVault(sealed).decodeToString()))
+        entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(openedJson(sealed)))
 
     private fun restoreClaimed(claimed: File) {
         runCatching {
@@ -300,7 +332,7 @@ internal class VaultReconciler(
      * failure instead of a crash.
      */
     suspend fun openVault(bytes: ByteArray): ByteArray {
-        if (portableVaultFormat?.isPortable(bytes) == true) {
+        if (portableVaultFormat != null && portableVaultFormat.kind(bytes) != VaultKind.NotPortable) {
             val user = userPreferences.getUser() as AppUser.LoggedIn
             return portableVaultFormat.open(user.userName, bytes, sessionKey())
         }
@@ -331,17 +363,17 @@ internal class VaultReconciler(
      * other writer of the live vault, so it owes the user the identical guarantee.
      */
     private fun sealAndVerify(username: String, plaintext: ByteArray, session: VaultSessionKey): ByteArray {
-        val portable = portableVaultFormat
-        val sealed = portable?.seal(username, plaintext, session) ?: vaultCipher.encryptVault(plaintext, session)
-        val reopened = portable?.open(username, sealed, session)
-            ?: vaultCipher.decryptVault(sealed, session) { null }.plaintext
-        check(reopened.contentEquals(plaintext)) {
-            "the sealed vault did not reopen to the plaintext it was built from"
+        portableVaultFormat?.let { return it.sealAndVerify(username, plaintext, session) }
+        val sealed = vaultCipher.encryptVault(plaintext, session)
+        val reopened = vaultCipher.decryptVault(sealed, session) { null }.plaintext
+        try {
+            check(reopened.contentEquals(plaintext)) { "sealed vault content changed" }
+            return sealed
+        } finally {
+            reopened.fill(0)
         }
-        return sealed
     }
 
-    /** True for a "PMNV" version-1 suite-5 envelope — the current at-rest vault format. */
     private fun isSuiteFiveVault(bytes: ByteArray): Boolean =
         bytes.size > SUITE_OFFSET &&
             bytes[0] == 'P'.code.toByte() && bytes[1] == 'M'.code.toByte() &&

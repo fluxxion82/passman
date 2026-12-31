@@ -12,8 +12,10 @@ class GetPasswordEntries(
     private val passwordEventPersistence: PasswordEventPersistence,
 ) : Usecase<Unit, Flow<List<PasswordEntry>>> {
 
-    override suspend fun invoke(param: Unit): Flow<List<PasswordEntry>> =
+    override suspend fun invoke(param: Unit): Flow<List<PasswordEntry>> = observe(null)
+
+    fun observe(onReadError: ((String) -> Unit)?): Flow<List<PasswordEntry>> =
         passwordEventPersistence.events().reloading {
-            passwordRepository.getPasswordEntries().sortedBy { it.entryName.lowercase() }
+            passwordRepository.getPasswordEntries(onReadError).sortedBy { it.entryName.lowercase() }
         }
 }

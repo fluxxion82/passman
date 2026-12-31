@@ -142,7 +142,13 @@ object ArtifactDirectoryLock {
      * the single-deadline property below — cost ten seconds apiece to exercise honestly. Production
      * has no reason to pass this and none of it does.
      */
-    fun <T> withLock(artifactDirectory: File, budgetMs: Long, block: () -> T): T {
+    fun <T> withLock(artifactDirectory: File, budgetMs: Long, block: () -> T): T =
+        locked(artifactDirectory, budgetMs, false, block)
+
+    fun <T> withStrictLock(artifactDirectory: File, block: () -> T): T =
+        locked(artifactDirectory, ARTIFACT_DIRECTORY_LOCK_BUDGET_MS, true, block)
+
+    private fun <T> locked(artifactDirectory: File, budgetMs: Long, strict: Boolean, block: () -> T): T {
         val lockFile = lockFileFor(artifactDirectory)
         val state = states.computeIfAbsent(canonicalKey(artifactDirectory)) { State() }
         // ONE deadline for both stages, not a fresh budget each. Waiting the full budget on the
@@ -171,6 +177,7 @@ object ArtifactDirectoryLock {
             if (state.depth == 0) acquire(state, lockFile, deadline)
             state.depth++
             try {
+                check(!strict || state.fileLock?.isValid == true) { "artifact directory requires a file lock" }
                 return block()
             } finally {
                 if (--state.depth == 0) release(state)

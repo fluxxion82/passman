@@ -15,13 +15,19 @@ import ai.passman.platform.crypto.JvmSecureRandomService
 import ai.passman.platform.prefs.BiometricUnlockStore
 import ai.passman.platform.prefs.EncryptionSettingsFactory
 import ai.passman.platform.prefs.impl.LocalBiometricUnlockPreferences
+import ai.passman.platform.recovery.JvmPortableVaultRecovery
 import ai.passman.platform.repository.BiometricUnlock
 import ai.passman.platform.repository.FakeBioAuthService
 import ai.passman.platform.repository.LocalUserRepository
 import ai.passman.platform.service.JvmKeystoreLifecycle
 import ai.passman.platform.service.KeystoreLifecycle
+import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.platform.storage.PasswordDatabaseStorage
+import ai.passman.platform.storage.VaultCopy
 import ai.passman.platform.transfer.DirectoryBundler
+import ai.passman.platform.vault.JvmPortableCmsVaultFormat
+import ai.passman.platform.vault.PortableVaultFormat
+import ai.passman.platform.vault.VaultKind
 import ai.passman.repo.Platform
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
@@ -171,6 +177,25 @@ class KeyringBootstrapTest {
     }
 
     // ---------------------------------------------------------------- signup
+
+    @Test
+    fun signupCreatesAnAuthenticatedEmptyVaultAndOnlyTheRecoveryRecord() = runBlocking<Unit> {
+        val recovery = JvmPortableVaultRecovery(platform, JvmSecureRandomService())
+        val format = JvmPortableCmsVaultFormat(recovery)
+        val files = JvmPasswordDatabaseStorage(platform)
+        assertIs<Outcome.Success<AppUser>>(signup(repository(portableVaultFormat = format, database = files)))
+        val session = vaultCipher.unlockSession(keyringFile().readBytes(), loginPassword)
+        try {
+            val bytes = files.read(user)
+            assertEquals(VaultKind.Current, format.kind(bytes))
+            assertContentEquals(ByteArray(0), format.open(user, bytes, session))
+            assertEquals(3.toByte(), recovery.readRecord(user, session).version)
+            assertFalse(File(accountDirectory(), "$user.recovery.p12").exists())
+            assertFalse(File(accountDirectory(), "$user.recovery.crt").exists())
+        } finally {
+            session.destroy()
+        }
+    }
 
     @Test
     fun `signup creates an owner-only keyring and seals the identity store with the derived password`() = runBlocking<Unit> {
@@ -1736,12 +1761,15 @@ class KeyringBootstrapTest {
         vaultCipher: VaultCipher = this.vaultCipher,
         keyringRepository: KeyringRepository = KeyringStore(platform),
         userPreferences: UserPreferences = prefs,
+        portableVaultFormat: PortableVaultFormat? = null,
+        database: PasswordDatabaseStorage = storage,
     ) = LocalUserRepository(
+        portableVaultFormat = portableVaultFormat,
         platform = platform,
         coroutinesContextFacade = UnconfinedFacade,
         userPreferences = userPreferences,
         keystoreLifecycle = keystoreLifecycle,
-        storage = storage,
+        storage = database,
         passwordHasher = hasher,
         secureRandom = JvmSecureRandomService(),
         biometricUnlock = biometricUnlock,
@@ -2083,9 +2111,17 @@ class KeyringBootstrapTest {
         override fun write(username: String, encryptedBytes: ByteArray) {
             vaults[username] = encryptedBytes
         }
-        override fun retainPreMigration(username: String, ciphertext: ByteArray): Boolean =
-            preMigration.putIfAbsent(username, ciphertext) == null
-        override fun replaceIfUnchanged(username: String, expected: ByteArray, replacement: ByteArray): Boolean {
+        override fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy): String {
+            preMigration.putIfAbsent(username, ciphertext)
+            return ".premigration.v2"
+        }
+        override fun <T> withExclusiveLock(block: () -> T): T = block()
+        override fun replaceIfUnchanged(
+            username: String,
+            expected: ByteArray,
+            replacement: ByteArray,
+            rotateBackup: Boolean,
+        ): Boolean {
             if (!vaults[username].contentEquals(expected)) return false
             vaults[username] = replacement
             return true

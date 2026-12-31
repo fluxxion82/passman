@@ -7,8 +7,12 @@ import ai.passman.crypto.vault.VaultSession
 import ai.passman.crypto.vault.VaultSessionKey
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.platform.storage.PasswordDatabaseStorage
+import ai.passman.platform.storage.VaultCopy
 import ai.passman.platform.transfer.PasswordTransferService
+import ai.passman.platform.vault.NewerRecoveryRecordRequired
 import ai.passman.platform.vault.PortableVaultFormat
+import ai.passman.platform.vault.VaultKind
+import ai.passman.platform.vault.sealAndVerify
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.VAULT_SESSION_HANDLE
 import ai.passman.logging.KLogger
@@ -24,7 +28,6 @@ import ai.passman.domain.user.repository.UserPreferences
 import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import org.koin.core.qualifier.named
 import org.koin.core.scope.Scope
 
@@ -35,22 +38,14 @@ import org.koin.core.scope.Scope
  * Bounded rather than unbounded because the loop's exit condition is another process standing still,
  * which is not something this side controls. Three is chosen against the shape of the contention this
  * guards: real losses come from a *migration* or a renumber-on-read racing a save, and both of those
- * are one-shot — after the first round the vault is suite 5 and settled, so the second attempt is
+ * are one-shot — after the first round the vault is current, so the second attempt is
  * almost always uncontended. A run that loses three times in a row is not contention, it is a writer
  * that never stops, and looping longer would only postpone telling the caller.
  */
 private const val PUBLISH_ATTEMPTS = 3
 
 /**
- * Attempts for the migration rollback specifically. Its `replaceIfUnchanged` can now answer false
- * for a *contended* cross-process lock as well as for a genuinely newer vault, and only the first of
- * those is worth trying again — three tries is enough to ride out a publish in another process
- * without turning a legitimate "somebody else won" into a spin.
- */
-private const val ROLLBACK_ATTEMPTS = 3
-
-/**
- * The vault's read/write path, and the migration that takes an RSA-wrapped vault to suite 5.
+ * The vault's read/write path, and migration to the current format.
  *
  * ## What migration must never cost
  *
@@ -67,9 +62,7 @@ private const val ROLLBACK_ATTEMPTS = 3
  *    the very bytes it is about to write* and compares them to the plaintext they were built from.
  *    "It wrote successfully" is not the property that matters; "it opens again" is, and the only
  *    moment it can be established without risk is before the old bytes are gone.
- * 3. **A legacy vault is never converted without its downgrade copy.** `<db>.premigration.v2` is
- *    written first, and a failure to write it aborts the conversion. Refusing to convert costs the
- *    user nothing; converting without it costs them the only thing an older build can read.
+ * 3. **A legacy vault is retained before conversion.** A failed copy aborts the write.
  * 4. **Every publish is conditional, and a save that loses is re-applied rather than dropped.** A
  *    read-modify-write here spans a decrypt, a re-encrypt and two disk round trips, and another one
  *    can land inside it. Publishing unconditionally overwrites the winner with the entry list this
@@ -84,7 +77,7 @@ private const val ROLLBACK_ATTEMPTS = 3
  *    But a conditional write on its own only moves the loss to the other writer, so a superseded
  *    mutation does not stand down — [mutateVault] re-reads the newer vault and applies the same
  *    change to it. Only the pure migration stands down on a lost race, because there is by then
- *    nothing left to re-apply: whoever won wrote suite 5.
+ *    nothing left to re-apply: the winner owns the latest bytes.
  *
  * ## Where the RSA identity still appears
  *
@@ -146,7 +139,6 @@ class LocalPasswordRepository(
 
     override suspend fun addPasswordEntry(entry: AddPassword.EntryData): Boolean =
         withContext(coroutinesContextFacade.io) {
-            KLogger.d { "addPasswordEntry ${entry.entryName}" }
             passmanSessionScope(userPreferences.getSessionId()) { scope ->
                 val user = userPreferences.getUser() as AppUser.LoggedIn
                 // Drawn once, outside the retry: "assigned once, never reused" is the whole contract of
@@ -186,27 +178,32 @@ class LocalPasswordRepository(
             } ?: false
         }
 
-    override suspend fun getPasswordEntries(): List<PasswordEntry> = withContext(coroutinesContextFacade.io) {
+    override suspend fun getPasswordEntries(
+        onReadError: ((String) -> Unit)?,
+    ): List<PasswordEntry> = withContext(coroutinesContextFacade.io) {
         KLogger.d { "getPasswordEntries" }
         passmanSessionScope(userPreferences.getSessionId()) { scope ->
             val user = userPreferences.getUser() as AppUser.LoggedIn
             var latest = emptyList<PasswordEntry>()
             repeat(PUBLISH_ATTEMPTS) { attempt ->
-                // The local DB could not be read (bad key, corruption, tampering).
-                // NEVER overwrite it — that would destroy the only local copy and,
-                // with no MAC, let a single flipped ciphertext byte wipe the vault.
-                // Surface an empty list for display but leave the ciphertext intact
-                // so it can be recovered (correct key, restore from `.bak`, or re-sync).
-                val vault = openVault(scope, user.userName, "getPasswordEntries")
+                // Never write over an unreadable vault, even if the list appears empty.
+                val vault = openVault(scope, user.userName, "getPasswordEntries", onReadError)
                     ?: return@passmanSessionScope emptyList()
-                val entries = parseEntries(vault, "getPasswordEntries")
+                if (vault.kind == VaultKind.Current) {
+                    runCatching { portableVaultFormat?.onCurrentRead(user.userName, sessionKey(scope)) }
+                        .onFailure {
+                            if (it is CancellationException) throw it
+                            KLogger.e { "could not raise the recovery record (${it::class.simpleName})" }
+                        }
+                }
+                val entries = parseEntries(vault, "getPasswordEntries", keepForMigration = vault.needsMigration)
                     ?: return@passmanSessionScope emptyList()
 
                 if (entries.isEmpty()) {
                     KLogger.d { "empty list" }
                     // An empty legacy vault is still a legacy vault, and it is the cheapest one to
                     // convert. Skipping it here would leave accounts stuck on RSA wrapping forever.
-                    migrateVault(scope, user.userName, vault)
+                    migrateVault(scope, user.userName, vault, onReadError)
                     return@passmanSessionScope emptyList()
                 }
 
@@ -228,11 +225,15 @@ class LocalPasswordRepository(
                 // parsed, tombstones included: an expiry that removed a row is a change worth
                 // publishing even when nothing was renumbered.
                 if (renumbered == entries) {
-                    migrateVault(scope, user.userName, vault)
+                    migrateVault(scope, user.userName, vault, onReadError)
                     return@passmanSessionScope renumbered.live()
                 }
                 // The tombstoned rows go to disk and only the live ones come back to the caller.
-                when (writeEntries(scope, user.userName, renumbered, vault)) {
+                vault.clearPlaintext()
+                val result = storage.withExclusiveLock {
+                    writeEntries(scope, user.userName, renumbered, vault, rotateBackup = false)
+                } ?: Publish.Failed
+                when (result) {
                     Publish.Published -> return@passmanSessionScope renumbered.live()
                     Publish.Failed -> return@passmanSessionScope sorted.live()
                     // Somebody published between this read and this write, so the list just
@@ -249,7 +250,6 @@ class LocalPasswordRepository(
     }
 
     override suspend fun updatePasswordEntry(entry: PasswordEntry): Boolean = withContext(coroutinesContextFacade.io) {
-        KLogger.d { "updatePasswordEntry, entry: ${entry.uuid}" }
         passmanSessionScope(userPreferences.getSessionId()) { scope ->
             val user = userPreferences.getUser() as AppUser.LoggedIn
             mutateVault(scope, user.userName, "updatePasswordEntry") { current ->
@@ -266,7 +266,7 @@ class LocalPasswordRepository(
                     // Deleted by another device, or by this one between the read and the save. Not a
                     // reason to write anything: the alternative is re-adding an entry the user
                     // removed, or editing whichever row inherited its ordinal.
-                    KLogger.w { "updatePasswordEntry: ${entry.uuid} is not in the vault - nothing to update" }
+                    KLogger.w { "updatePasswordEntry: entry is not in the vault - nothing to update" }
                     return@mutateVault null
                 }
                 current.mapIndexed { position, existing ->
@@ -300,7 +300,6 @@ class LocalPasswordRepository(
     }
 
     override suspend fun deletePasswordEntry(passwordUuid: String): Boolean = withContext(coroutinesContextFacade.io) {
-        KLogger.d { "deletePasswordEntry, entry: $passwordUuid" }
         passmanSessionScope(userPreferences.getSessionId()) { scope ->
             val user = userPreferences.getUser() as AppUser.LoggedIn
             mutateVault(scope, user.userName, "deletePasswordEntry") { current ->
@@ -315,7 +314,7 @@ class LocalPasswordRepository(
                 if (target < 0) {
                     // Already gone. Publishing an identical list would report a delete that did not
                     // happen, and the ordinal that used to name it now names something else.
-                    KLogger.w { "deletePasswordEntry: $passwordUuid is not in the vault - nothing to delete" }
+                    KLogger.w { "deletePasswordEntry: entry is not in the vault - nothing to delete" }
                     return@mutateVault null
                 }
                 // Stamped, not dropped. A dropped row leaves a vault byte-indistinguishable from one
@@ -476,7 +475,7 @@ class LocalPasswordRepository(
                         }
                     }.onFailure {
                         if (it is CancellationException) throw it
-                        KLogger.e(it) { "sync pull merge failed" }
+                        KLogger.e { "sync pull merge failed (${it::class.simpleName})" }
                     }
                     if (mergeResult.isFailure) {
                         Outcome.Error("failed to merge password sync pull", TransferFailure.GeneralTransferFailure)
@@ -555,34 +554,39 @@ class LocalPasswordRepository(
     private class OpenVault(
         val plaintext: ByteArray,
         val ciphertext: ByteArray,
+        val kind: VaultKind,
         val needsMigration: Boolean,
-    )
+    ) {
+        val copy get() = if (kind == VaultKind.LegacyRsa) VaultCopy.LegacyRsa else VaultCopy.V2
+
+        fun clearPlaintext() {
+            if (plaintext !== ciphertext) plaintext.fill(0)
+        }
+    }
 
     /** The decrypted vault, or null with the reason logged — callers must then write nothing. */
-    private fun openVault(scope: Scope, username: String, caller: String): OpenVault? = runCatching {
+    private fun openVault(
+        scope: Scope,
+        username: String,
+        caller: String,
+        onReadError: ((String) -> Unit)? = null,
+    ): OpenVault? = runCatching {
         val sessionKey = sessionKey(scope)
         val ciphertext = storage.read(username)
-        if (portableVaultFormat?.isPortable(ciphertext) == true) {
-            OpenVault(portableVaultFormat.open(username, ciphertext, sessionKey), ciphertext, needsMigration = false)
+        val portable = portableVaultFormat
+        val kind = portable?.kind(ciphertext) ?: VaultKind.NotPortable
+        if (portable != null && kind != VaultKind.NotPortable) {
+            OpenVault(portable.open(username, ciphertext, sessionKey), ciphertext, kind, kind != VaultKind.Current)
         } else {
             val unlocked = vaultCipher.decryptVault(ciphertext, sessionKey) { legacyPrivateKey(scope) }
-            // In production the portable binding is always present, so even suite 5 moves once.
-            // The null fallback keeps the pre-existing JVM-only repository fixtures on their PMNV
-            // contract; iOS intentionally has no local-vault binding.
-            OpenVault(
-                unlocked.plaintext,
-                ciphertext,
-                // Suite 2/3 material still needs the existing migration even in the test/iOS
-                // fallback. When the portable binding is installed, a suite-5 PMNV vault also
-                // moves exactly once into the portable CMS envelope.
-                needsMigration = unlocked.needsMigration || portableVaultFormat != null,
-            )
+            OpenVault(unlocked.plaintext, ciphertext, kind, unlocked.needsMigration || portable != null)
         }
     }.getOrElse {
         if (it is CancellationException) throw it
-        KLogger.e(it) {
-            "$caller: failed to read local DB - preserving ciphertext, showing empty. " +
-                "(cause: ${it::class.simpleName})"
+        if (it is NewerRecoveryRecordRequired) {
+            onReadError?.invoke(it.message.orEmpty())
+        } else {
+            KLogger.e { "$caller: failed to open the vault, preserving ciphertext (${it::class.simpleName})" }
         }
         null
     }
@@ -594,12 +598,19 @@ class LocalPasswordRepository(
      * so callers abort instead of silently treating it as empty and overwriting the real vault with
      * the result.
      */
-    private fun parseEntries(vault: OpenVault, caller: String): List<PasswordEntry>? =
-        runCatching { decodeEntries(vault.plaintext) }
-            .getOrElse {
-                KLogger.e(it) { "$caller: password DB failed to parse - preserving ciphertext" }
-                null
-            }
+    private fun parseEntries(
+        vault: OpenVault,
+        caller: String,
+        keepForMigration: Boolean = false,
+    ): List<PasswordEntry>? {
+        val entries = runCatching { decodeEntries(vault.plaintext) }.getOrElse {
+            // The exception itself can quote the vault's JSON, so only its type is logged.
+            KLogger.e { "$caller: password DB failed to parse - preserving ciphertext (${it::class.simpleName})" }
+            null
+        }
+        if (!keepForMigration || entries == null) vault.clearPlaintext()
+        return entries
+    }
 
     /**
      * The entries in an authenticated vault [plaintext], this device's own or a peer's.
@@ -688,160 +699,76 @@ class LocalPasswordRepository(
         return false
     }
 
-    /**
-     * Seal [entries] and publish them, converting a legacy vault on the way.
-     *
-     * [previous] is what this write is replacing, and it is used twice. When it was a legacy envelope
-     * the downgrade copy is made first and a failure there aborts the write, because a converted vault
-     * with no downgrade copy is the one state the compatibility policy does not allow. And its
-     * *ciphertext* is what the publish is conditional on: this method is reached by way of a decrypt,
-     * a mutation and a re-encrypt, and if the vault changed in between then [entries] was computed
-     * from bytes that are no longer the truth. Publishing it anyway is how the entry somebody else
-     * just saved disappears.
-     *
-     * A [Publish.Superseded] result is not an error and is not the end of the save — [mutateVault]
-     * turns it into another attempt against the vault that won.
-     */
+    /** The expected ciphertext ties the retained copy and the edit to the same generation. */
     private fun writeEntries(
         scope: Scope,
         username: String,
         entries: List<PasswordEntry>,
         previous: OpenVault,
+        rotateBackup: Boolean = true,
     ): Publish = runCatching {
         val sessionKey = sessionKey(scope)
-        if (previous.needsMigration) retainDowngradeCopy(username, previous)
-        val sealed = sealAndVerify(username, VaultJson.encodeToString(entries).encodeToByteArray(), sessionKey)
-        if (storage.replaceIfUnchanged(username, previous.ciphertext, sealed)) {
+        if (previous.needsMigration) {
+            portableVaultFormat?.prepareSeal(username, sessionKey)
+            storage.retainPreMigration(username, previous.ciphertext, previous.copy)
+        }
+        val plaintext = VaultJson.encodeToString(entries).encodeToByteArray()
+        val sealed = try {
+            sealAndVerify(username, plaintext, sessionKey)
+        } finally {
+            plaintext.fill(0)
+        }
+        if (storage.replaceIfUnchanged(username, previous.ciphertext, sealed, rotateBackup)) {
             Publish.Published
         } else {
             Publish.Superseded
         }
     }.getOrElse {
         if (it is CancellationException) throw it
-        KLogger.e(it) { "failed to save the vault - the previous ciphertext is untouched" }
+        KLogger.e { "failed to save the vault (${it::class.simpleName})" }
         Publish.Failed
     }
 
-    /**
-     * Rewrite a legacy vault as suite 5 without changing a single entry.
-     *
-     * Split from [writeEntries] because it is the one write whose plaintext is *already* on disk
-     * under another wrapping, which makes two extra safeguards affordable here and nowhere else: the
-     * publish is conditional on the vault being unchanged, and a failed read-back rolls it straight
-     * back to the legacy bytes — a rollback that cannot lose anything, since the entries on both
-     * sides of it are identical.
-     */
-    private fun migrateVault(scope: Scope, username: String, vault: OpenVault) {
+    private fun migrateVault(
+        scope: Scope,
+        username: String,
+        vault: OpenVault,
+        onReadError: ((String) -> Unit)?,
+    ) {
         if (!vault.needsMigration) return
         runCatching {
-            val sessionKey = sessionKey(scope)
-            retainDowngradeCopy(username, vault)
-            val sealed = sealAndVerify(username, vault.plaintext, sessionKey)
-            if (!storage.replaceIfUnchanged(username, vault.ciphertext, sealed)) {
-                KLogger.w { "vault migration: the vault changed while migrating - leaving the newer copy alone" }
-                return@runCatching
-            }
-            val readBack = runCatching {
-                portableVaultFormat?.open(username, storage.read(username), sessionKey)
-                    ?: vaultCipher.decryptVault(storage.read(username), sessionKey) { null }.plaintext
-            }.getOrNull()
-            if (readBack == null || !readBack.contentEquals(vault.plaintext)) {
-                KLogger.e { "vault migration: the migrated vault did not read back - restoring the original" }
-                // Conditional on the bad bytes still being there, so a save that landed in the gap
-                // wins over the rollback rather than being undone by it.
-                //
-                // Note what this costs: `replaceIfUnchanged` delegates to `write`, which refreshes
-                // `.bak` from the *current* target first — so after a rollback the backup generation
-                // holds the sealed bytes that did not read back, not the legacy vault. That is
-                // acceptable only because the legacy vault is restored to the target and is also
-                // retained as `.premigration.v2`; it has two homes, and `.bak` was never one of them.
-                //
-                // Retried, because `replaceIfUnchanged` now also answers false when the
-                // cross-process lock was merely contended. Ignoring that would leave the target
-                // holding bytes that do not read back while the log above claims a restoration
-                // happened — and a vault that does not decrypt reads as an empty list, with nothing
-                // falling back to `.premigration.v2` on its own.
-                // Wrapped, because a rollback that *throws* would otherwise unwind straight past the
-                // reporting below into the outer handler - which says the legacy vault is untouched
-                // and still readable, a flatly false claim once the migrated bytes are already
-                // published. A throw here is simply another way the rollback did not happen.
-                val rolledBack = runCatching {
-                    repeat(ROLLBACK_ATTEMPTS) { if (storage.replaceIfUnchanged(username, sealed, vault.ciphertext)) return@runCatching true }
-                    false
-                }.onFailure { if (it is CancellationException) throw it }.getOrDefault(false)
-                if (rolledBack) return@runCatching
-                // Why the rollback failed decides whether this is an alarm, and the honest test is
-                // whether the vault *opens* - not whether its bytes still equal `sealed`. Bytes that
-                // differ prove only that something changed them; a legitimate newer save and a
-                // corrupted file are indistinguishable by comparison alone, and calling the second
-                // one "fine" is how the user is told everything is well while their next read
-                // returns an empty list. So: read it, then try to open it. A read or an open that
-                // throws is its own outcome, and none of these may fall through to the handler
-                // below, which would claim the legacy vault is untouched and readable.
-                val recovered = runCatching {
-                    val current = storage.read(username)
-                    if (current.contentEquals(sealed)) false
-                    else {
-                        // Dispatched exactly the way `openVault` dispatches, including the legacy
-                        // key provider. Calling the portable opener unconditionally, or omitting
-                        // that provider, would report a perfectly good newer save in the older
-                        // format as "does not open" and send the user to recover a file they do not
-                        // need.
-                        if (portableVaultFormat?.isPortable(current) == true) {
-                            portableVaultFormat.open(username, current, sessionKey)
-                        } else {
-                            vaultCipher.decryptVault(current, sessionKey) { legacyPrivateKey(scope) }.plaintext
-                        }
-                        true
+            val key = sessionKey(scope)
+            val portable = portableVaultFormat
+            storage.convertVault(
+                username, vault.ciphertext, vault.plaintext, vault.copy,
+                onReadError = onReadError,
+                prepare = { portable?.prepareSeal(username, key) },
+                sealAndVerify = { sealAndVerify(username, vault.plaintext, key) },
+                open = { bytes ->
+                    if (portable != null && portable.kind(bytes) != VaultKind.NotPortable) {
+                        portable.open(username, bytes, key)
+                    } else {
+                        vaultCipher.decryptVault(bytes, key) { legacyPrivateKey(scope) }.plaintext
                     }
-                }.onFailure { if (it is CancellationException) throw it }.getOrNull()
-                when (recovered) {
-                    true -> KLogger.i {
-                        "vault migration: a newer save replaced the bad copy and it opens - nothing to roll back"
-                    }
-                    false -> KLogger.e {
-                        "vault migration: could not restore the original - the vault is still the " +
-                            "migrated copy that does not read back. Recover from `.premigration.v2`."
-                    }
-                    null -> KLogger.e {
-                        "vault migration: rollback status unknown - the vault could not be re-read " +
-                            "or does not open. Recover from `.premigration.v2`."
-                    }
-                }
-                return@runCatching
-            }
-            KLogger.i { "vault migration: rewrote the vault as suite 5" }
+                },
+            )
         }.onFailure {
             if (it is CancellationException) throw it
-            // Nothing was published, or the publish was rolled back. The account is exactly where it
-            // was and the next read tries again.
-            KLogger.e(it) { "vault migration failed - the legacy vault is untouched and still readable" }
+            KLogger.e { "vault migration failed (${it::class.simpleName})" }
         }
+        vault.clearPlaintext()
     }
 
-    private fun retainDowngradeCopy(username: String, vault: OpenVault) {
-        if (storage.retainPreMigration(username, vault.ciphertext)) {
-            KLogger.i { "vault migration: retained the pre-migration ciphertext for downgrade" }
-        }
-    }
-
-    /**
-     * Seal [plaintext] and prove the result opens *before* it is allowed near the vault file.
-     *
-     * "The write succeeded" says the bytes reached the disk, not that they mean anything. A sealed
-     * vault that cannot be reopened is indistinguishable from a good one until the next login, at
-     * which point the vault it replaced is gone. The decrypt here costs one AES-GCM pass over a small
-     * file and is the last moment at which discovering the problem is free.
-     */
     private fun sealAndVerify(username: String, plaintext: ByteArray, sessionKey: VaultSessionKey): ByteArray {
-        val portable = portableVaultFormat
-        val sealed = portable?.seal(username, plaintext, sessionKey) ?: vaultCipher.encryptVault(plaintext, sessionKey)
-        val reopened = portable?.open(username, sealed, sessionKey)
-            ?: vaultCipher.decryptVault(sealed, sessionKey) { null }.plaintext
-        check(reopened.contentEquals(plaintext)) {
-            "the sealed vault did not reopen to the plaintext it was built from"
+        portableVaultFormat?.let { return it.sealAndVerify(username, plaintext, sessionKey) }
+        val sealed = vaultCipher.encryptVault(plaintext, sessionKey)
+        val reopened = vaultCipher.decryptVault(sealed, sessionKey) { null }.plaintext
+        try {
+            check(reopened.contentEquals(plaintext)) { "sealed vault content changed" }
+            return sealed
+        } finally {
+            reopened.fill(0)
         }
-        return sealed
     }
 
     private fun sessionKey(scope: Scope): VaultSessionKey =

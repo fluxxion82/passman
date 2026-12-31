@@ -281,7 +281,12 @@ class WriteOutcomeTest {
         private val count = AtomicInteger()
         val attempts: Int get() = count.get()
 
-        override fun replaceIfUnchanged(username: String, expected: ByteArray, replacement: ByteArray): Boolean {
+        override fun replaceIfUnchanged(
+            username: String,
+            expected: ByteArray,
+            replacement: ByteArray,
+            rotateBackup: Boolean,
+        ): Boolean {
             count.incrementAndGet()
             return false
         }
@@ -293,7 +298,12 @@ class WriteOutcomeTest {
         override fun write(username: String, encryptedBytes: ByteArray): Unit =
             throw java.io.IOException("simulated write failure")
 
-        override fun replaceIfUnchanged(username: String, expected: ByteArray, replacement: ByteArray): Boolean =
+        override fun replaceIfUnchanged(
+            username: String,
+            expected: ByteArray,
+            replacement: ByteArray,
+            rotateBackup: Boolean,
+        ): Boolean =
             throw java.io.IOException("simulated write failure")
     }
 

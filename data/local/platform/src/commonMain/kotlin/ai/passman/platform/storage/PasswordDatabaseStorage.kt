@@ -1,5 +1,7 @@
 package ai.passman.platform.storage
 
+enum class VaultCopy { V2, LegacyRsa, Unreadable }
+
 /**
  * At-rest storage for one account's encrypted vault database.
  *
@@ -23,26 +25,11 @@ interface PasswordDatabaseStorage {
      */
     fun delete(username: String)
 
-    /**
-     * Keep [ciphertext] as the one-generation pre-migration copy of [username]'s vault, beside the
-     * vault itself.
-     *
-     * This is the downgrade path. A user who installs this build, has their RSA-wrapped vault
-     * rewritten as suite 5, and then rolls back to the previous build would otherwise find a vault
-     * the old code cannot parse at all; the retained copy is what they restore. **The app never
-     * deletes it**, and it is never rewritten — hence "one generation": the first legacy ciphertext
-     * seen for an account is the one kept, because a later copy can only be *younger* than the state
-     * the user is trying to get back to.
-     *
-     * Implementations must not overwrite an existing copy, and must publish durably: a half-written
-     * downgrade copy is worse than none, since it looks like a recovery option and is not one.
-     *
-     * @return true when this call created the copy, false when one was already there.
-     * @throws Exception if a copy is absent and could not be written. Callers treat that as fatal to
-     *   the migration — converting a vault whose downgrade copy could not be written is exactly the
-     *   trade this artifact exists to avoid.
-     */
-    fun retainPreMigration(username: String, ciphertext: ByteArray): Boolean
+    /** Return the filename kept. The first V2 copy stays, portable copies are matched by content. */
+    fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy = VaultCopy.V2): String
+
+    /** Return null without running the block if cross-process exclusion is unavailable. */
+    fun <T> withExclusiveLock(block: () -> T): T?
 
     /**
      * Replace [username]'s vault with [replacement], but only while it still holds exactly [expected].
@@ -79,8 +66,13 @@ interface PasswordDatabaseStorage {
      * `mutateVault` shape) are correct for both. The one caller that legitimately retries verbatim is
      * the migration rollback, whose bytes are a fixed known-good copy rather than a computed result.
      *
-     * @return true when the replacement was published, false when it was not — see above; nothing is
-     *   written either way.
+     * With [rotateBackup] disabled, require a file lock and leave the backup alone.
+     * @return true only when the replacement was published.
      */
-    fun replaceIfUnchanged(username: String, expected: ByteArray, replacement: ByteArray): Boolean
+    fun replaceIfUnchanged(
+        username: String,
+        expected: ByteArray,
+        replacement: ByteArray,
+        rotateBackup: Boolean = true,
+    ): Boolean
 }

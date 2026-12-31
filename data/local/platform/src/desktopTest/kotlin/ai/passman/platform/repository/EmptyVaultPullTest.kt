@@ -150,7 +150,7 @@ class EmptyVaultPullTest {
     @Test
     fun `an empty file and ciphertext that cannot open both block writes and sends`() = runBlocking<Unit> {
         // Give the local profile its own key before attempting to open the other profile's vault.
-        recovery.access(user, sessionKey)
+        format.seal(user, ByteArray(0), sessionKey)
         val foreign = format.seal("other", populated, sessionKey)
         for ((reason, bytes) in listOf("empty file" to ByteArray(0), "another profile's CMS" to foreign)) {
             storage.create(user, bytes)

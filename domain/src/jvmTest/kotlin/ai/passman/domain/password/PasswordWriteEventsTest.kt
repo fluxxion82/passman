@@ -136,7 +136,7 @@ class PasswordWriteEventsTest {
         override suspend fun updatePasswordEntry(entry: PasswordEntry): Boolean = writeResult
         override suspend fun deletePasswordEntry(passwordUuid: String): Boolean = writeResult
         override suspend fun deletePasswordEntries(passwordUuids: Collection<String>): Int = batchResult
-        override suspend fun getPasswordEntries(): List<PasswordEntry> = error("not a read test")
+        override suspend fun getPasswordEntries(onReadError: ((String) -> Unit)?): List<PasswordEntry> = error("not a read test")
         override suspend fun transferPasswordDatabase(hostName: String): Outcome<Unit> = error("not a transfer test")
         override suspend fun pushPasswordDatabase(device: TrustedDevice): Outcome<Unit> = error("not a transfer test")
         override suspend fun pullPasswordDatabase(device: TrustedDevice): Outcome<Unit> = error("not a transfer test")

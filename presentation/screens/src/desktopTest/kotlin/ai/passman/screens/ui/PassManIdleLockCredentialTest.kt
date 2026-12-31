@@ -60,6 +60,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.savedstate.SavedState
 import androidx.savedstate.read
 import io.mockk.coEvery
+import io.mockk.every
 import io.mockk.mockk
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -425,7 +426,7 @@ class PassManIdleLockCredentialTest {
         }
         viewModel {
             PasswordHomeViewModel(
-                getPasswordEntries = mockk { coEvery { this@mockk.invoke(Unit) } returns flowOf(emptyList()) },
+                getPasswordEntries = mockk { every { observe(any()) } returns flowOf(emptyList()) },
                 syncPasswords = mockk(),
                 getSyncTargets = mockk(),
                 updateTrustedDeviceHost = mockk(),

@@ -1,6 +1,5 @@
 package ai.passman.viewmodel.passphrase
 
-import ai.passman.domain.base.invoke
 import ai.passman.domain.connectivity.GetSyncTargets
 import ai.passman.domain.connectivity.UpdateTrustedDeviceHost
 import ai.passman.domain.connectivity.model.TrustedDevice
@@ -62,7 +61,7 @@ class PasswordHomeViewModel(
 
     init {
         viewModelScope.launch {
-            getPasswordEntries().collect { passEntryList ->
+            getPasswordEntries.observe { userMessages.trySend(it) }.collect { passEntryList ->
                 allEntries.emit(passEntryList)
             }
         }

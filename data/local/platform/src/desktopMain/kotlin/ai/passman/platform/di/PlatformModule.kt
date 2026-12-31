@@ -131,7 +131,9 @@ val platformModule = module {
     single<PasswordHasher> { JvmPasswordHasher() }
     single<SecureRandomService> { JvmSecureRandomService() }
     single { JvmPortableVaultRecovery(platform = get(), random = get()) }
-    single<PortableVaultRepository> { JvmPortableVaultRepository(userPreferences = get(), recovery = get()) }
+    single<PortableVaultRepository> {
+        JvmPortableVaultRepository(userPreferences = get(), recovery = get(), format = get(), storage = get())
+    }
     single<PortableVaultFormat> { JvmPortableCmsVaultFormat(recovery = get()) }
     single<Sha256Service> { JvmSha256Service() }
     single { PasswordEntryIdentity(sha256 = get()) }

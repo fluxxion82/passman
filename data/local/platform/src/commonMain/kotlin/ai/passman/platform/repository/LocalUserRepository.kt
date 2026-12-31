@@ -11,6 +11,7 @@ import ai.passman.platform.keyring.KeyringRepository
 import ai.passman.platform.service.KeystoreLifecycle
 import ai.passman.platform.storage.PasswordDatabaseStorage
 import ai.passman.platform.vault.PortableVaultFormat
+import ai.passman.platform.vault.sealAndVerify
 import ai.passman.repo.Platform
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY_HANDLE
@@ -958,12 +959,12 @@ class LocalUserRepository(
         return runCatching {
             storage.create(
                 username,
-                portableVaultFormat?.seal(username, ByteArray(0), sessionKey)
+                portableVaultFormat?.sealAndVerify(username, ByteArray(0), sessionKey)
                     ?: vaultCipher.encryptVault(ByteArray(0), sessionKey),
             )
             null
         }.getOrElse {
-            KLogger.e(it) { "failed to init db" }
+            KLogger.e { "failed to init db (${it::class.simpleName})" }
             AuthFailure.SignupFailure
         }
     }

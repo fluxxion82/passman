@@ -9,6 +9,11 @@ import ai.passman.domain.settings.model.PortableVaultRecoveryFormat
 import ai.passman.keystore.LowPbePkcs12Writer
 import ai.passman.keystore.Pkcs12Certificates
 import ai.passman.platform.crypto.JvmSecureRandomService
+import ai.passman.platform.crypto.SecureRandomService
+import ai.passman.platform.storage.JvmPasswordDatabaseStorage
+import ai.passman.platform.vault.JvmPortableCmsVaultFormat
+import ai.passman.platform.vault.LegacyVaultWriter
+import ai.passman.platform.vault.VaultKind
 import ai.passman.repo.Platform
 import java.io.File
 import java.nio.file.Files
@@ -41,73 +46,32 @@ class JvmPortableVaultRecoveryTest {
         root.deleteRecursively()
     }
 
-    /**
-     * Creating the recovery material holds `keystore/<user>/`'s artifact-directory lock.
-     *
-     * Two of the four filenames this class writes are **user-derived** — `<user>.recovery.p12` and
-     * `<user>.recovery.crt` — and the sync exclusion list that is supposed to keep them off the wire
-     * is a basename string comparison, so a username carrying path syntax or a decomposable character
-     * makes them displaceable exactly as `IdentityStoreExclusionTest` shows for `<user>.pfx`. The
-     * P12 is this device's recovery private key; a peer's copy landing over a freshly written one
-     * leaves it unopenable by the local record, and that surfaces only when the user finally needs
-     * their recovery phrase.
-     *
-     * Observed by probing the OS lock while the call runs rather than by timing it: RSA generation
-     * and two PKCS#12 writes take far longer than any "did it block" threshold would mean anything
-     * against.
-     */
     @Test
-    fun access_holdsTheArtifactDirectoryLockWhileItWrites() {
+    fun firstSealHoldsTheArtifactDirectoryLockWhileCreatingTheSecret() {
         val session = PasswordVaultCipher().createSession("login-password").sessionKey
         try {
-            val recovery = JvmPortableVaultRecovery(platform(root), JvmSecureRandomService())
-            val accountDir = File(root, "keystore/work")
-            val lockFile = File(accountDir.parentFile, "${accountDir.name}.lock")
-
-            val running = java.util.concurrent.atomic.AtomicBoolean(true)
             var observed = false
-            val worker = kotlin.concurrent.thread {
-                try {
-                    runCatching { recovery.access("work", session) }
-                } finally {
-                    running.set(false)
+            val random = object : SecureRandomService {
+                override fun nextBytes(size: Int): ByteArray {
+                    observed = lockIsHeld(File(root, "keystore/work.lock"))
+                    return ByteArray(size)
                 }
             }
-            while (running.get() && !observed) {
-                observed = lockIsHeld(lockFile)
-                Thread.onSpinWait()
-            }
-            worker.join(java.util.concurrent.TimeUnit.SECONDS.toMillis(120))
-
+            val recovery = JvmPortableVaultRecovery(platform(root), random)
+            JvmPortableCmsVaultFormat(recovery).seal("work", ByteArray(0), session)
             assertTrue(observed, "the recovery writer must hold the artifact-directory lock while it writes")
         } finally {
             session.destroy()
         }
     }
 
-    /**
-     * For a username carrying a separator, the writes lock the **account directory** — so no lock
-     * file lands inside the tree sync bundles.
-     *
-     * Usernames are gated on trimmed length alone, so `team/a` is a legal account. Every recovery
-     * path is then built by concatenation: `p12File("team/a")` is
-     * `keystore/team/a/team/a.recovery.p12`, whose own parent is `keystore/team/a/team` — while sync
-     * locks `keystore/team/a`. Keying a write on the target's parent therefore took a different lock
-     * from the one it had to agree with, which is no exclusion at all.
-     *
-     * Asserted through the consequence rather than the key, because the consequence is worse than the
-     * missing exclusion: that wrong lock file is created *inside* the account directory, and
-     * `DirectoryBundler.bundle` walks every descendant of it. The stray lock would have been packed
-     * into the next outbound bundle and shipped to every paired peer. A sibling, which is what the
-     * corrected key produces, is outside that walk by construction.
-     */
     @Test
-    fun access_forAUsernameWithASeparator_keepsItsLockFileOutOfTheBundledTree() {
+    fun seal_forAUsernameWithASeparator_keepsItsLockFileOutOfTheBundledTree() {
         val session = PasswordVaultCipher().createSession("login-password").sessionKey
         try {
             val recovery = JvmPortableVaultRecovery(platform(root), JvmSecureRandomService())
 
-            recovery.access("team/a", session)
+            JvmPortableCmsVaultFormat(recovery).seal("team/a", ByteArray(0), session)
 
             val accountDir = File(root, "keystore/team/a")
             assertTrue(accountDir.isDirectory, "precondition: the account directory is the nested one")
@@ -121,20 +85,8 @@ class JvmPortableVaultRecoveryTest {
         }
     }
 
-    /**
-     * Two callers racing the very first access both succeed, and agree.
-     *
-     * The choice between opening an existing record and creating one was made *outside* the lock, so
-     * both callers took the create branch: the first completed the set, the second then hit
-     * `check(!p12File.exists() && !certificateFile.exists())` and threw — because a half-present set
-     * is indistinguishable from a half-destroyed one, which is exactly the check that must stay. The
-     * fix was to lock the dispatch, not to weaken the check: the loser now waits, finds the record,
-     * and opens it.
-     *
-     * Reachable on an ordinary login, where more than one caller can want recovery material at once.
-     */
     @Test
-    fun access_racingTheFirstCreationYieldsOneAgreedSetOfMaterial() {
+    fun seal_racingTheFirstCreationYieldsOneAgreedSetOfMaterial() {
         val session = PasswordVaultCipher().createSession("login-password").sessionKey
         try {
             val recovery = JvmPortableVaultRecovery(platform(root), JvmSecureRandomService())
@@ -144,7 +96,12 @@ class JvmPortableVaultRecoveryTest {
             val racers = (1..2).map {
                 kotlin.concurrent.thread {
                     go.await()
-                    results += runCatching { recovery.access("racer", session).recoveryPassword }
+                    results += runCatching {
+                        val format = JvmPortableCmsVaultFormat(recovery)
+                        val bytes = format.seal("racer", ByteArray(0), session)
+                        assertContentEquals(ByteArray(0), format.open("racer", bytes, session))
+                        recovery.access("racer", session).recoveryPassword
+                    }
                 }
             }
             go.countDown()
@@ -181,11 +138,14 @@ class JvmPortableVaultRecoveryTest {
     }
 
     @Test
-    fun ensure_createsAStableSealedRecoveryP12ForTheProfile() {
+    fun sealCreatesAStableRecordWithoutP12OrCertificate() {
         val session = PasswordVaultCipher().createSession("login-password").sessionKey
         try {
             val recovery = JvmPortableVaultRecovery(platform(root), JvmSecureRandomService())
 
+            assertFailsWith<IllegalStateException> { recovery.access("work", session) }
+            assertFalse(File(root, "keystore/work").exists())
+            JvmPortableCmsVaultFormat(recovery).seal("work", ByteArray(0), session)
             val first = recovery.access("work", session)
             val second = recovery.access("work", session)
 
@@ -193,10 +153,10 @@ class JvmPortableVaultRecoveryTest {
             assertEquals(PortableVaultRecoveryFormat.Bip39English24, first.recoveryFormat)
             assertEquals(24, first.recoveryPassword.split(' ').size)
             assertTrue(Bip39RecoveryPhrase.isValid(first.recoveryPassword))
-            assertTrue(File(first.pkcs12Path).isFile)
-            assertTrue(File(first.certificatePath).isFile)
+            assertFalse(File(first.pkcs12Path).exists())
+            assertFalse(File(first.certificatePath).exists())
             assertTrue(File(root, "keystore/work/portable-recovery.pmk").isFile)
-            assertEquals(2.toByte(), recovery.readRecord("work", session).version)
+            assertEquals(3.toByte(), recovery.readRecord("work", session).version)
             assertEquals(
                 File(root, "database/${"work".hashCode()}_encrypted_passman.database").absolutePath,
                 first.vaultPath,
@@ -222,28 +182,33 @@ class JvmPortableVaultRecoveryTest {
     }
 
     @Test
-    fun explicitly_upgradesLegacyRecoveryP12WithoutChangingItsKeyCertificateOrVault() {
+    fun upgradeResealsTheVaultAndPreservesTheOriginalP12AndCertificate() {
         val session = PasswordVaultCipher().createSession("login-password").sessionKey
         try {
-            val fixture = createLegacyFixture("legacy", session)
-            val vault = File(root, "database/${fixture.username.hashCode()}_encrypted_passman.database")
-            val originalVault = byteArrayOf(1, 2, 3, 4)
-            vault.parentFile!!.mkdirs()
-            vault.writeBytes(originalVault)
+            val writer = LegacyVaultWriter(root, "legacy")
+            val password = writer.install(1, session)
+            val p12 = writer.p12.readBytes()
+            val certificate = writer.crt.readBytes()
+            val storage = JvmPasswordDatabaseStorage(platform(root))
+            val original = writer.seal("[]".encodeToByteArray())
+            storage.create("legacy", original)
             val recovery = JvmPortableVaultRecovery(platform(root), JvmSecureRandomService())
+            val format = JvmPortableCmsVaultFormat(recovery)
 
-            val upgraded = recovery.upgrade(fixture.username, session)
+            val upgraded = RecoveryUpgrade(recovery, format, storage).upgrade("legacy", session)
 
             assertEquals(PortableVaultRecoveryFormat.Bip39English24, upgraded.recoveryFormat)
             assertTrue(Bip39RecoveryPhrase.isValid(upgraded.recoveryPassword))
-            assertEquals(2.toByte(), recovery.readRecord(fixture.username, session).version)
-            assertContentEquals(
-                fixture.certificate.encoded,
-                (openP12(File(upgraded.pkcs12Path), upgraded.recoveryPassword).getCertificate("passmanRecovery") as X509Certificate).encoded,
-            )
-            assertFailsWith<Exception> { openP12(File(upgraded.pkcs12Path), fixture.password) }
-            assertContentEquals(originalVault, vault.readBytes())
-            assertFalse(File(root, "keystore/${fixture.username}/portable-recovery.previous").exists())
+            val record = recovery.readRecord("legacy", session)
+            assertEquals(3.toByte(), record.version)
+            assertEquals(password, record.legacySecret)
+            assertContentEquals(p12, writer.p12.readBytes())
+            assertContentEquals(certificate, writer.crt.readBytes())
+            assertTrue(openP12(writer.p12, password).isKeyEntry("passmanRecovery"))
+            assertFailsWith<Exception> { openP12(writer.p12, upgraded.recoveryPassword) }
+            assertEquals(VaultKind.Current, format.kind(storage.read("legacy")))
+            assertContentEquals("[]".encodeToByteArray(), format.open("legacy", original, session))
+            assertFalse(File(root, "keystore/legacy/portable-recovery.previous").exists())
         } finally {
             session.destroy()
         }
@@ -266,7 +231,9 @@ class JvmPortableVaultRecoveryTest {
                 ),
             )
 
-            val access = JvmPortableVaultRecovery(platform(root), JvmSecureRandomService()).access(fixture.username, session)
+            val recovery = JvmPortableVaultRecovery(platform(root), JvmSecureRandomService())
+            recovery.open(fixture.username, session)
+            val access = recovery.access(fixture.username, session)
 
             assertEquals(PortableVaultRecoveryFormat.LegacyBase64Url, access.recoveryFormat)
             assertContentEquals(fixture.p12, File(access.pkcs12Path).readBytes())
@@ -295,6 +262,7 @@ class JvmPortableVaultRecoveryTest {
                 previous.writeBytes(expected)
                 live.writeBytes(byteArrayOf(0))
 
+                recovery.open("work", session)
                 val access = recovery.access("work", session)
 
                 assertEquals(phrase, access.recoveryPassword)
@@ -318,7 +286,7 @@ class JvmPortableVaultRecoveryTest {
     }
 
     @Test
-    fun oldUpgradeCannotDowngradeAVersionThreeBase64Record() {
+    fun upgradeWithoutALiveVaultLeavesTheRecordAndP12Alone() {
         val session = PasswordVaultCipher().createSession("login-password").sessionKey
         try {
             val fixture = createLegacyFixture("work", session)
@@ -330,7 +298,8 @@ class JvmPortableVaultRecoveryTest {
             val sealed = installRecord(profile, record.encodeV3(), session)
             assertEquals(fixture.password, recovery.access("work", session).recoveryPassword)
 
-            assertFailsWith<IllegalStateException> { recovery.upgrade("work", session) }
+            val upgrade = RecoveryUpgrade(recovery, JvmPortableCmsVaultFormat(recovery), JvmPasswordDatabaseStorage(platform(root)))
+            assertFailsWith<IllegalStateException> { upgrade.upgrade("work", session) }
 
             assertContentEquals(sealed, File(profile, "portable-recovery.pmk").readBytes())
             assertContentEquals(fixture.p12, File(profile, "work.recovery.p12").readBytes())
@@ -530,7 +499,7 @@ class JvmPortableVaultRecoveryTest {
         }
     }
 
-    private data class LegacyFixture(
+    private class LegacyFixture(
         val username: String,
         val password: String,
         val keyPair: KeyPair,

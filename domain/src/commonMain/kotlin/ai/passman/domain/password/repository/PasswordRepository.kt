@@ -17,7 +17,7 @@ interface PasswordRepository {
      * closes the app believing a credential was saved that never reached the disk.
      */
     suspend fun addPasswordEntry(entry: AddPassword.EntryData): Boolean
-    suspend fun getPasswordEntries(): List<PasswordEntry>
+    suspend fun getPasswordEntries(onReadError: ((String) -> Unit)? = null): List<PasswordEntry>
 
     /**
      * Applies [entry]'s fields to *one* vault row with the same [PasswordEntry.uuid].

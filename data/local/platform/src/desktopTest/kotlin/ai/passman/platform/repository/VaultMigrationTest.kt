@@ -8,10 +8,20 @@ import ai.passman.crypto.vault.VaultCipher
 import ai.passman.crypto.vault.VaultSession
 import ai.passman.crypto.vault.VaultSessionKey
 import ai.passman.domain.connectivity.model.TrustedDevice
+import ai.passman.platform.crypto.JvmSecureRandomService
 import ai.passman.platform.crypto.JvmSha256Service
+import ai.passman.platform.crypto.SecureRandomService
+import ai.passman.platform.recovery.JvmPortableVaultRecovery
+import ai.passman.platform.recovery.RecoveryUpgrade
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.platform.storage.PasswordDatabaseStorage
+import ai.passman.platform.storage.VaultCopy
 import ai.passman.platform.transfer.PasswordTransferService
+import ai.passman.platform.vault.CmsKekVaultCodec
+import ai.passman.platform.vault.JvmPortableCmsVaultFormat
+import ai.passman.platform.vault.LegacyVaultWriter
+import ai.passman.platform.vault.PortableVaultFormat
+import ai.passman.platform.vault.VaultKind
 import ai.passman.repo.Platform
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY_HANDLE
@@ -21,12 +31,14 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.password.AddPassword
 import ai.passman.domain.password.model.PasswordEntry
+import ai.passman.domain.settings.model.ReconcileAction
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import java.io.File
 import java.nio.file.Files
 import java.security.KeyPairGenerator
+import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -38,12 +50,14 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import org.bouncycastle.util.encoders.Hex
 import org.koin.core.context.startKoin
 import org.koin.core.context.stopKoin
 import org.koin.core.qualifier.named
@@ -125,6 +139,327 @@ class VaultMigrationTest {
     fun tearDown() {
         stopKoin()
         root.deleteRecursively()
+    }
+
+    private val recovery by lazy { JvmPortableVaultRecovery(platform, JvmSecureRandomService()) }
+    private val format by lazy { JvmPortableCmsVaultFormat(recovery) }
+    private val legacy by lazy { LegacyVaultWriter(root, user) }
+    private val live get() = File(root, "database/${user.hashCode()}_encrypted_passman.database")
+    private val backup get() = File(live.path + ".bak")
+
+    private fun retained(bytes: ByteArray, suffix: String = ".premigration.cms-rsa."): File =
+        File(live.path + suffix + Hex.toHexString(MessageDigest.getInstance("SHA-256").digest(bytes)))
+
+    private fun installPortable(version: Int = 1, vararg names: String): ByteArray {
+        legacy.install(version, sessionKey)
+        val rows = if (names.isEmpty()) entries("bank") else entries(*names)
+        return legacy.seal(Json.encodeToString(rows).encodeToByteArray()).also { storage.create(user, it) }
+    }
+
+    @Test
+    fun bothLegacyProfilesConvertOnceAndPreserveEntriesAndAnIndependentBackup() = runBlocking<Unit> {
+        val expected = PasswordEntryIdentity(JvmSha256Service()).stabilize(entries("bank"))
+        for (version in 1..2) {
+            val old = installPortable(version)
+            val record = legacy.record.readBytes()
+            val secret = recovery.readRecord(user, sessionKey).secret
+            val other = legacy.seal(Json.encodeToString(entries("only-in-backup")).encodeToByteArray())
+            backup.writeBytes(other)
+            val repo = repository(portableVaultFormat = format)
+            assertEquals(expected, repo.getPasswordEntries())
+            val current = storage.read(user)
+            assertEquals(VaultKind.Current, format.kind(current))
+            assertContentEquals(old, retained(old).readBytes())
+            assertContentEquals(other, backup.readBytes())
+            assertEquals(3.toByte(), recovery.readRecord(user, sessionKey).version)
+            assertTrue(secret == recovery.readRecord(user, sessionKey).secret)
+            assertContentEquals(format.open(user, old, sessionKey), format.open(user, current, sessionKey))
+            val raised = legacy.record.readBytes()
+            assertEquals(expected, repo.getPasswordEntries())
+            assertContentEquals(raised, legacy.record.readBytes())
+            legacy.record.writeBytes(record)
+            assertEquals(expected, repo.getPasswordEntries())
+            assertEquals(3.toByte(), recovery.readRecord(user, sessionKey).version)
+            assertContentEquals(current, storage.read(user))
+        }
+    }
+
+    @Test
+    fun conversionRestartsAfterEachWriteAndRollsBackWithoutRotatingTheBackup() = runBlocking<Unit> {
+        val old = installPortable()
+        backup.writeBytes(byteArrayOf(8))
+        suspend fun readThrough(files: PasswordDatabaseStorage) {
+            val rows = repository(files, portableVaultFormat = format).getPasswordEntries()
+            assertEquals("bank", rows.single().entryName)
+            assertEquals(3.toByte(), recovery.readRecord(user, sessionKey).version)
+            assertContentEquals(byteArrayOf(8), backup.readBytes())
+        }
+        readThrough(FailingStorage(storage, failRetain = true))
+        assertFalse(retained(old).exists())
+        assertContentEquals(old, storage.read(user))
+        val raised = legacy.record.readBytes()
+        val first = retained(old)
+        val second = File(first.path + "-2")
+        val third = File(first.path + "-3")
+        first.writeBytes(byteArrayOf(1))
+        second.writeBytes(byteArrayOf(2))
+        readThrough(FailingStorage(storage, failReplaceIfUnchanged = true))
+        assertContentEquals(old, storage.read(user))
+        assertContentEquals(old, third.readBytes())
+        readThrough(CorruptingPublishStorage(storage))
+        assertContentEquals(old, storage.read(user))
+        readThrough(storage)
+        val current = storage.read(user)
+        assertEquals(VaultKind.Current, format.kind(current))
+        readThrough(storage)
+        assertContentEquals(current, storage.read(user))
+        assertContentEquals(raised, legacy.record.readBytes())
+        assertContentEquals(byteArrayOf(1), first.readBytes())
+        assertContentEquals(byteArrayOf(2), second.readBytes())
+        assertContentEquals(old, third.readBytes())
+        assertFalse(File(first.path + "-4").exists())
+    }
+
+    @Test
+    fun failedRollbackNamesTheActualRetainedFile() = runBlocking<Unit> {
+        val old = installPortable()
+        retained(old).writeBytes(byteArrayOf(9))
+        val saved = File(retained(old).path + "-2")
+        val damaged = CorruptingPublishStorage(storage)
+        val files = object : PasswordDatabaseStorage by storage {
+            override fun replaceIfUnchanged(
+                username: String, expected: ByteArray, replacement: ByteArray, rotateBackup: Boolean,
+            ): Boolean {
+                if (replacement.contentEquals(old)) return false
+                return damaged.replaceIfUnchanged(username, expected, replacement, rotateBackup)
+            }
+        }
+        var notice: String? = null
+        val rows = repository(files, portableVaultFormat = format).getPasswordEntries { notice = it }
+        assertEquals("bank", rows.single().entryName)
+        assertContentEquals(old, saved.readBytes())
+        assertTrue(saved.name in notice.orEmpty())
+    }
+
+    @Test
+    fun convertingAnEditOrRenumberRequiresRetentionAndVerifiedContent() = runBlocking<Unit> {
+        val wrong = object : PortableVaultFormat by format {
+            override fun seal(username: String, plaintext: ByteArray, sessionKey: VaultSessionKey): ByteArray =
+                format.seal(username, "[]".encodeToByteArray(), sessionKey)
+        }
+        val old = installPortable(2, "zoom", "bank")
+        val other = legacy.seal(Json.encodeToString(entries("only-in-backup")).encodeToByteArray())
+        backup.writeBytes(other)
+        val repo = repository(portableVaultFormat = format)
+        val blocked = repository(FailingStorage(storage, failRetain = true), portableVaultFormat = format)
+        assertFalse(blocked.addPasswordEntry(entryData("edit")))
+        assertEquals(listOf("bank", "zoom"), blocked.getPasswordEntries().map { it.entryName })
+        assertContentEquals(old, storage.read(user))
+        assertFalse(repository(portableVaultFormat = wrong).addPasswordEntry(entryData("edit")))
+        assertContentEquals(old, storage.read(user))
+        assertContentEquals(old, retained(old).readBytes())
+        assertEquals(listOf("1", "2"), repo.getPasswordEntries().map { it.id })
+        assertEquals(VaultKind.Current, format.kind(storage.read(user)))
+        assertContentEquals(other, backup.readBytes())
+        val restored = legacy.seal(Json.encodeToString(entries("restored")).encodeToByteArray())
+        storage.write(user, restored)
+        assertTrue(repo.addPasswordEntry(entryData("edit")))
+        assertContentEquals(restored, backup.readBytes())
+        assertContentEquals(restored, retained(restored).readBytes())
+        assertEquals(listOf("edit", "restored"), repo.getPasswordEntries().map { it.entryName })
+    }
+
+    @Test
+    fun unlockedListReadsDeferConversionUntilAnExplicitSave() = runBlocking<Unit> {
+        val old = installPortable()
+        val lock = File(root, "database/vault.lock")
+        assertTrue(lock.delete() && lock.mkdir())
+        val repo = repository(portableVaultFormat = format)
+        assertEquals("bank", repo.getPasswordEntries().single().entryName)
+        assertContentEquals(old, storage.read(user))
+        assertFalse(retained(old).exists())
+        assertEquals(1.toByte(), recovery.readRecord(user, sessionKey).version)
+        val unsorted = legacy.seal(Json.encodeToString(entries("zoom", "bank")).encodeToByteArray())
+        storage.write(user, unsorted)
+        assertEquals(listOf("bank", "zoom"), repo.getPasswordEntries().map { it.entryName })
+        assertContentEquals(unsorted, storage.read(user))
+        assertFalse(retained(unsorted).exists())
+        assertTrue(repo.addPasswordEntry(entryData("saved")))
+        assertEquals(VaultKind.Current, format.kind(storage.read(user)))
+        assertContentEquals(unsorted, retained(unsorted).readBytes())
+    }
+
+    @Test
+    fun aSuiteFiveListCreatesItsFirstRecordAndRetainsTheImport() = runBlocking<Unit> {
+        val imported = vaultCipher.encryptVault(Json.encodeToString(entries("bank")).encodeToByteArray(), sessionKey)
+        storage.create(user, imported)
+        assertEquals("bank", repository(portableVaultFormat = format).getPasswordEntries().single().entryName)
+        assertContentEquals(imported, preMigrationFile().readBytes())
+        assertEquals(VaultKind.Current, format.kind(storage.read(user)))
+        assertEquals(3.toByte(), recovery.readRecord(user, sessionKey).version)
+    }
+
+    @Test
+    fun restoredOldRecordBlocksSavingAndOverwriteMustKeepTheUnreadableVaultThroughTheNextSave() = runBlocking<Unit> {
+        installPortable()
+        val record = legacy.record.readBytes()
+        val phrase = RecoveryUpgrade(recovery, format, storage).upgrade(user, sessionKey).recoveryPassword
+        val upgraded = storage.read(user)
+        legacy.record.writeBytes(record)
+        val error = assertFailsWith<IllegalStateException> { format.open(user, upgraded, sessionKey) }
+        assertEquals("This vault needs a newer recovery record", error.message)
+        val repo = repository(portableVaultFormat = format)
+        var notice: String? = null
+        assertTrue(repo.getPasswordEntries { notice = it }.isEmpty())
+        assertEquals("This vault needs a newer recovery record", notice)
+        assertFalse(repo.addPasswordEntry(entryData("lost")))
+        assertContentEquals(upgraded, storage.read(user))
+        val tmp = File(root, "database/tmp").apply { mkdirs() }
+        val incoming = vaultCipher.encryptVault(Json.encodeToString(entries("peer")).encodeToByteArray(), sessionKey)
+        File(tmp, VaultStaging.INBOUND_VAULT).writeBytes(incoming)
+        fun reconciler(files: PasswordDatabaseStorage) = VaultReconciler(
+            files, prefs, vaultCipher, PasswordEntryIdentity(JvmSha256Service()), tmp.absolutePath,
+            sessionKey = { sessionKey }, legacyKeyHandle = { { rsaPrivate } }, portableVaultFormat = format,
+        )
+        val blocked = reconciler(FailingStorage(storage, failRetain = true))
+        assertIs<Outcome.Error>(blocked.executeReconcileAction(ReconcileAction.Overwrite))
+        assertContentEquals(upgraded, storage.read(user))
+        assertContentEquals(incoming, File(tmp, VaultStaging.RECONCILING_VAULT).readBytes())
+        assertIs<Outcome.Success<Unit>>(reconciler(storage).executeReconcileAction(ReconcileAction.Overwrite))
+        assertTrue(repo.addPasswordEntry(entryData("saved")))
+        assertEquals(listOf("peer", "saved"), repo.getPasswordEntries().map { it.entryName })
+        val kept = retained(upgraded, ".unreadable.").readBytes()
+        assertContentEquals(upgraded, kept)
+        assertIs<CmsKekVaultCodec.Opened>(CmsKekVaultCodec.open(kept, listOf(phrase)))
+    }
+
+    @Test
+    fun upgradeRequiresConversionBeforeGenerationAndRejectsStaleOrUnlockedConfirmation() {
+        installPortable()
+        var generations = 0
+        val counted = JvmPortableVaultRecovery(platform, object : SecureRandomService {
+            override fun nextBytes(size: Int): ByteArray {
+                generations++
+                return ByteArray(size)
+            }
+        })
+        val blocked = RecoveryUpgrade(counted, format, FailingStorage(storage, failRetain = true))
+        assertFailsWith<IllegalStateException> { blocked.propose(user, sessionKey) }
+        assertEquals(0, generations)
+        val upgrade = RecoveryUpgrade(counted, format, storage)
+        val before = legacy.record.readBytes()
+        val proposal = upgrade.propose(user, sessionKey)
+        assertEquals(1, generations)
+        assertContentEquals(before, legacy.record.readBytes())
+        val converted = storage.read(user)
+        assertEquals(VaultKind.Current, format.kind(converted))
+        val lock = File(root, "keystore/$user.lock")
+        assertTrue(lock.delete() && lock.mkdir())
+        assertFailsWith<IllegalStateException> { upgrade.commit(user, sessionKey, proposal) }
+        assertContentEquals(before, legacy.record.readBytes())
+        assertTrue(lock.delete())
+        legacy.install(2, sessionKey)
+        val changed = legacy.record.readBytes()
+        assertFailsWith<IllegalStateException> { upgrade.commit(user, sessionKey, proposal) }
+        assertContentEquals(changed, legacy.record.readBytes())
+        assertContentEquals(converted, storage.read(user))
+    }
+
+    @Test
+    fun upgradeResumesAfterRecordOrVaultPublicationAndReusesThePhrase() {
+        installPortable()
+        val password = recovery.readRecord(user, sessionKey).secret
+        val upgrade = RecoveryUpgrade(recovery, format, storage)
+        val proposal = upgrade.propose(user, sessionKey)
+        val converted = storage.read(user)
+        val interrupted = RecoveryUpgrade(recovery, format, FailingStorage(storage, failReplaceIfUnchanged = true))
+        assertFailsWith<IllegalStateException> { interrupted.commit(user, sessionKey, proposal) }
+        val record = legacy.record.readBytes()
+        val phrase = recovery.readRecord(user, sessionKey).secret
+        assertTrue(password != phrase && proposal.phrase == phrase)
+        assertContentEquals(converted, storage.read(user))
+        val plain = format.open(user, converted, sessionKey)
+        assertEquals(CmsKekVaultCodec.Refused.KeyUnwrapFailed, CmsKekVaultCodec.open(converted, listOf(phrase)))
+        val afterRename = object : PasswordDatabaseStorage by storage {
+            override fun replaceIfUnchanged(
+                username: String, expected: ByteArray, replacement: ByteArray, rotateBackup: Boolean,
+            ): Boolean {
+                check(storage.replaceIfUnchanged(username, expected, replacement, rotateBackup))
+                error("interrupted after rename")
+            }
+        }
+        assertFailsWith<IllegalStateException> { RecoveryUpgrade(recovery, format, afterRename).upgrade(user, sessionKey) }
+        fun checkCurrent() {
+            val opened = assertIs<CmsKekVaultCodec.Opened>(CmsKekVaultCodec.open(storage.read(user), listOf(phrase)))
+            assertContentEquals(plain, opened.plaintext)
+            assertContentEquals(record, legacy.record.readBytes())
+        }
+        checkCurrent()
+        repeat(2) {
+            assertTrue(phrase == upgrade.upgrade(user, sessionKey).recoveryPassword)
+            checkCurrent()
+        }
+    }
+
+    @Test
+    fun upgradeRetriesAgainstASaveAndRequiresThePublishedVaultToOpenWithThePhraseAlone() = runBlocking<Unit> {
+        installPortable()
+        val repo = repository(portableVaultFormat = format)
+        val upgrade = RecoveryUpgrade(recovery, format, storage)
+        val proposal = upgrade.propose(user, sessionKey)
+        var attempts = 0
+        val racing = object : PasswordDatabaseStorage by storage {
+            override fun replaceIfUnchanged(
+                username: String, expected: ByteArray, replacement: ByteArray, rotateBackup: Boolean,
+            ): Boolean {
+                if (++attempts == 1) runBlocking { assertTrue(repo.addPasswordEntry(entryData("saved"))) }
+                return storage.replaceIfUnchanged(username, expected, replacement, rotateBackup)
+            }
+        }
+        val access = RecoveryUpgrade(recovery, format, racing).commit(user, sessionKey, proposal)
+        assertEquals(2, attempts)
+        val result = CmsKekVaultCodec.open(storage.read(user), listOf(access.recoveryPassword))
+        val plain = assertIs<CmsKekVaultCodec.Opened>(result).plaintext
+        val rows = Json.decodeFromString<List<PasswordEntry>>(plain.decodeToString())
+        assertEquals(setOf("bank", "saved"), rows.map { it.entryName }.toSet())
+        val corrupt = RecoveryUpgrade(recovery, format, CorruptingPublishStorage(storage))
+        assertFailsWith<IllegalStateException> { corrupt.upgrade(user, sessionKey) }
+    }
+
+    @Test
+    fun upgradeGivesUpAfterThreeLostPublishesAndARegularSaveFinishesTheReseal() = runBlocking<Unit> {
+        installPortable()
+        val upgrade = RecoveryUpgrade(recovery, format, storage)
+        val proposal = upgrade.propose(user, sessionKey)
+        val before = storage.read(user)
+        var attempts = 0
+        val busy = object : PasswordDatabaseStorage by storage {
+            override fun replaceIfUnchanged(
+                username: String, expected: ByteArray, replacement: ByteArray, rotateBackup: Boolean,
+            ): Boolean {
+                attempts++
+                return false
+            }
+        }
+        assertFailsWith<IllegalStateException> {
+            RecoveryUpgrade(recovery, format, busy).commit(user, sessionKey, proposal)
+        }
+        assertEquals(3, attempts)
+        assertContentEquals(before, storage.read(user))
+        assertTrue(repository(portableVaultFormat = format).addPasswordEntry(entryData("saved")))
+        assertIs<CmsKekVaultCodec.Opened>(CmsKekVaultCodec.open(storage.read(user), listOf(proposal.phrase)))
+    }
+
+    @Test
+    fun anRsaVaultRestoredDuringUpgradeIsRetainedBeforeReseal() {
+        installPortable()
+        val upgrade = RecoveryUpgrade(recovery, format, storage)
+        val proposal = upgrade.propose(user, sessionKey)
+        val restored = legacy.seal(Json.encodeToString(entries("restored")).encodeToByteArray())
+        storage.write(user, restored)
+        upgrade.commit(user, sessionKey, proposal)
+        assertContentEquals(restored, retained(restored).readBytes())
+        assertContentEquals(format.open(user, restored, sessionKey), format.open(user, storage.read(user), sessionKey))
     }
 
     // ------------------------------------------------------------- migration
@@ -671,12 +1006,14 @@ class VaultMigrationTest {
         storage: PasswordDatabaseStorage = this.storage,
         transferService: PasswordTransferService = FakeTransfer(),
         vaultCipher: VaultCipher = this.vaultCipher,
+        portableVaultFormat: PortableVaultFormat? = null,
     ) = LocalPasswordRepository(
         userPreferences = prefs,
         coroutinesContextFacade = UnconfinedFacade,
         vaultCipher = vaultCipher,
         storage = storage,
         transferService = transferService,
+        portableVaultFormat = portableVaultFormat,
         entryIdentity = PasswordEntryIdentity(JvmSha256Service()),
     )
 
@@ -786,8 +1123,13 @@ class VaultMigrationTest {
             delegate.write(username, encryptedBytes)
         }
 
-        override fun replaceIfUnchanged(username: String, expected: ByteArray, replacement: ByteArray): Boolean =
-            delegate.replaceIfUnchanged(username, expected, replacement).also { if (it) writeCount.incrementAndGet() }
+        override fun replaceIfUnchanged(
+            username: String,
+            expected: ByteArray,
+            replacement: ByteArray,
+            rotateBackup: Boolean,
+        ): Boolean =
+            delegate.replaceIfUnchanged(username, expected, replacement, rotateBackup).also { if (it) writeCount.incrementAndGet() }
     }
 
     /**
@@ -811,14 +1153,19 @@ class VaultMigrationTest {
             delegate.write(username, encryptedBytes)
         }
 
-        override fun retainPreMigration(username: String, ciphertext: ByteArray): Boolean =
-            if (failRetain) throw java.io.IOException("simulated retention failure") else delegate.retainPreMigration(username, ciphertext)
+        override fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy): String =
+            if (failRetain) throw java.io.IOException("simulated retention failure") else delegate.retainPreMigration(username, ciphertext, copy)
 
-        override fun replaceIfUnchanged(username: String, expected: ByteArray, replacement: ByteArray): Boolean =
+        override fun replaceIfUnchanged(
+            username: String,
+            expected: ByteArray,
+            replacement: ByteArray,
+            rotateBackup: Boolean,
+        ): Boolean =
             when {
                 failReplaceIfUnchanged -> throw java.io.IOException("simulated rewrite failure")
                 failWrite -> throw java.io.IOException("simulated write failure")
-                else -> delegate.replaceIfUnchanged(username, expected, replacement)
+                else -> delegate.replaceIfUnchanged(username, expected, replacement, rotateBackup)
             }
     }
 
@@ -839,11 +1186,16 @@ class VaultMigrationTest {
         PasswordDatabaseStorage by delegate {
         private val armed = AtomicBoolean(true)
 
-        override fun replaceIfUnchanged(username: String, expected: ByteArray, replacement: ByteArray): Boolean {
+        override fun replaceIfUnchanged(
+            username: String,
+            expected: ByteArray,
+            replacement: ByteArray,
+            rotateBackup: Boolean,
+        ): Boolean {
             if (armed.compareAndSet(true, false)) {
                 replacement[replacement.lastIndex] = (replacement.last().toInt() xor 1).toByte()
             }
-            return delegate.replaceIfUnchanged(username, expected, replacement)
+            return delegate.replaceIfUnchanged(username, expected, replacement, rotateBackup)
         }
     }
 

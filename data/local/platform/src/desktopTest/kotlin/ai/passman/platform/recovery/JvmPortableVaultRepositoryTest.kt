@@ -1,5 +1,7 @@
 package ai.passman.platform.recovery
 
+import ai.passman.crypto.vault.PasswordVaultCipher
+import ai.passman.crypto.vault.VaultSession
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.settings.exception.PortableVaultFailure
@@ -8,12 +10,16 @@ import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import ai.passman.platform.crypto.JvmSecureRandomService
+import ai.passman.platform.storage.JvmPasswordDatabaseStorage
+import ai.passman.platform.vault.JvmPortableCmsVaultFormat
 import ai.passman.repo.Platform
+import ai.passman.repo.di.VAULT_SESSION_HANDLE
 import java.nio.file.Files
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -34,16 +40,20 @@ class JvmPortableVaultRepositoryTest {
         override fun getLocalPath(): String = root.absolutePath
     }
     private val preferences = FakePreferences()
+    private val session = VaultSession()
+    private val recovery = JvmPortableVaultRecovery(platform, JvmSecureRandomService())
     private val repository = JvmPortableVaultRepository(
         preferences,
-        JvmPortableVaultRecovery(platform, JvmSecureRandomService()),
+        recovery,
+        JvmPortableCmsVaultFormat(recovery),
+        JvmPasswordDatabaseStorage(platform),
     )
     private var startedKoin = false
 
     @BeforeTest
     fun setUp() {
         startKoin {
-            modules(module { scope(named("sessionScope")) { } })
+            modules(module { scope(named("sessionScope")) { scoped(named(VAULT_SESSION_HANDLE)) { session } } })
         }
         startedKoin = true
     }
@@ -72,6 +82,20 @@ class JvmPortableVaultRepositoryTest {
     @Test
     fun `upgradeToBip39Phrase maps a user read exception to PortableVaultFailure`() =
         assertReadFailure(repository::upgradeToBip39Phrase)
+
+    @Test
+    fun missingRecordDirectsTheUserToTheListWithoutCreatingKeys() = runTest {
+        preferences.user.complete(AppUser.LoggedIn("work", Password("h", "s")))
+        val key = PasswordVaultCipher().createSession("login").sessionKey
+        try {
+            session.bind(key)
+            val error = assertIs<Outcome.Error>(repository.getAccess())
+            assertEquals("Open your password list first", error.message)
+            assertTrue(!root.resolve("keystore").exists())
+        } finally {
+            key.destroy()
+        }
+    }
 
     private fun assertReadCancellation(call: suspend () -> Outcome<PortableVaultAccess>) = runTest {
         var returned: Outcome<PortableVaultAccess>? = null

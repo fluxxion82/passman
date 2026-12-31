@@ -8,6 +8,7 @@ import ai.passman.crypto.vault.VaultSessionKey
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.platform.crypto.JvmSha256Service
 import ai.passman.platform.storage.PasswordDatabaseStorage
+import ai.passman.platform.storage.VaultCopy
 import ai.passman.platform.transfer.PasswordTransferService
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY_HANDLE
@@ -74,12 +75,17 @@ class LocalPasswordRepositoryNoWipeTest {
             writeCount++
             bytes = encryptedBytes
         }
-        override fun retainPreMigration(username: String, ciphertext: ByteArray): Boolean {
-            if (preMigration != null) return false
-            preMigration = ciphertext
-            return true
+        override fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy): String {
+            if (preMigration == null) preMigration = ciphertext
+            return ".premigration.v2"
         }
-        override fun replaceIfUnchanged(username: String, expected: ByteArray, replacement: ByteArray): Boolean {
+        override fun <T> withExclusiveLock(block: () -> T): T = block()
+        override fun replaceIfUnchanged(
+            username: String,
+            expected: ByteArray,
+            replacement: ByteArray,
+            rotateBackup: Boolean,
+        ): Boolean {
             if (!bytes.contentEquals(expected)) return false
             write(username, replacement)
             return true

@@ -23,7 +23,7 @@ class FakePasswordRepository(
         return add(entry)
     }
 
-    override suspend fun getPasswordEntries(): List<PasswordEntry> = entries()
+    override suspend fun getPasswordEntries(onReadError: ((String) -> Unit)?): List<PasswordEntry> = entries()
 
     override suspend fun updatePasswordEntry(entry: PasswordEntry): Boolean = unsupported("updatePasswordEntry")
     override suspend fun deletePasswordEntry(passwordUuid: String): Boolean = unsupported("deletePasswordEntry")

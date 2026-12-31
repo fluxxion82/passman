@@ -390,7 +390,7 @@ private class FakePasswordRepository : PasswordRepository {
     var readCount: Int = 0
         private set
 
-    override suspend fun getPasswordEntries(): List<PasswordEntry> {
+    override suspend fun getPasswordEntries(onReadError: ((String) -> Unit)?): List<PasswordEntry> {
         readCount++
         return entries
     }

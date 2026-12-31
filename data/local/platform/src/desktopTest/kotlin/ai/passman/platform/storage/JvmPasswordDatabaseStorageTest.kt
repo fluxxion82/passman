@@ -16,6 +16,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -122,6 +123,26 @@ class JvmPasswordDatabaseStorageTest {
             held.release()
             channel.close()
         }
+    }
+
+    @Test
+    fun anEmptyPreMigrationFileIsReplacedAndAFullOneIsKept() {
+        val copy = File(dbFile().path + ".premigration.v2").apply { parentFile.mkdirs() }
+        copy.writeBytes(ByteArray(0))
+        assertEquals(copy.name, storage.retainPreMigration(user, byteArrayOf(1, 2)))
+        assertContentEquals(byteArrayOf(1, 2), copy.readBytes())
+        assertEquals(copy.name, storage.retainPreMigration(user, byteArrayOf(3)))
+        assertContentEquals(byteArrayOf(1, 2), copy.readBytes())
+    }
+
+    @Test
+    fun aRetainedCopyDoesNotNeedAFileLock() {
+        val lock = File(tmpDir, "database/vault.lock")
+        lock.delete()
+        assertTrue(lock.mkdirs())
+        assertNull(storage.withExclusiveLock { })
+        val name = storage.retainPreMigration(user, byteArrayOf(4), VaultCopy.LegacyRsa)
+        assertContentEquals(byteArrayOf(4), File(tmpDir, "database/$name").readBytes())
     }
 
     @Test

@@ -47,6 +47,7 @@ import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.test.waitUntilExactlyOneExists
 import androidx.lifecycle.viewModelScope
 import io.mockk.coEvery
+import io.mockk.every
 import io.mockk.mockk
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -191,7 +192,7 @@ class PassManKeystoreSessionTest {
         }
         viewModel {
             PasswordHomeViewModel(
-                getPasswordEntries = mockk { coEvery { this@mockk.invoke(Unit) } returns flowOf(emptyList()) },
+                getPasswordEntries = mockk { every { observe(any()) } returns flowOf(emptyList()) },
                 syncPasswords = mockk(),
                 getSyncTargets = mockk(),
                 updateTrustedDeviceHost = mockk(),

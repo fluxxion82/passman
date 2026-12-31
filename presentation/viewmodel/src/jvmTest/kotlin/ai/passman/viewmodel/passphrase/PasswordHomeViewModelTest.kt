@@ -38,7 +38,7 @@ class PasswordHomeViewModelTest {
     @BeforeTest
     fun setup() {
         Dispatchers.setMain(UnconfinedTestDispatcher())
-        coEvery { getPasswordEntries.invoke(Unit) } returns emptyFlow()
+        every { getPasswordEntries.observe(any()) } returns emptyFlow()
     }
 
     @AfterTest
@@ -53,6 +53,15 @@ class PasswordHomeViewModelTest {
         updateTrustedDeviceHost = updateTrustedDeviceHost,
         deletePasswords = deletePasswords,
     )
+
+    @Test
+    fun recoveryRecordFailureReachesThePasswordList() = runTest {
+        every { getPasswordEntries.observe(any()) } answers {
+            firstArg<(String) -> Unit>()("This vault needs a newer recovery record")
+            emptyFlow()
+        }
+        assertEquals("This vault needs a newer recovery record", newVm().userMessages.receive())
+    }
 
     private fun device(name: String, host: String = "10.0.0.1") = TrustedDevice(
         name = name, fingerprint = "fp-$name", lastHost = host,
@@ -193,7 +202,7 @@ class PasswordHomeViewModelTest {
 
     @Test
     fun `search matches name username website and notes`() = runTest {
-        coEvery { getPasswordEntries.invoke(Unit) } returns flowOf(
+        every { getPasswordEntries.observe(any()) } returns flowOf(
             listOf(
                 entry(uuid = "1", name = "Gmail", username = "mia@gmail.com", website = "https://mail.google.com", notes = "personal"),
                 entry(uuid = "2", name = "Bank", username = "sterling", website = "https://mybank.example", notes = "joint account"),
@@ -219,7 +228,7 @@ class PasswordHomeViewModelTest {
 
     @Test
     fun `search does not match on the stored password itself`() = runTest {
-        coEvery { getPasswordEntries.invoke(Unit) } returns flowOf(
+        every { getPasswordEntries.observe(any()) } returns flowOf(
             listOf(
                 entry(uuid = "1", name = "Gmail", username = "mia@gmail.com", website = "https://mail.google.com", notes = "personal"),
             ),
