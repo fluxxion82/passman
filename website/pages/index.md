@@ -19,7 +19,7 @@ The longer story of how Passman came about is in [my write-up](https://sterlinga
 ## What it does
 
 - **Password vault.** Store usernames, passwords, websites, notes, TOTP seeds for generating codes, and custom fields. Passman encrypts the vault on disk and opens it when you log in with your password or enrolled biometrics.
-- **Direct device sync.** Pair two devices you own by scanning a QR code, pasting a pairing code, or comparing a 25-digit safety number, then sync directly between them behind mutual TLS, with signed post-quantum hybrid encryption on the payload for current pairings. Nothing is uploaded anywhere, because there is nowhere to upload it to. See [Pairing](pairing.md).
+- **Direct device sync.** Pair two devices you own by scanning a QR code, pasting a pairing code, or comparing a 60-digit safety number, then sync directly between them behind mutual TLS, with signed post-quantum hybrid encryption on the payload for current pairings. Nothing is uploaded anywhere, because there is nowhere to upload it to. See [Pairing](pairing.md).
 - **Backups you own.** The vault and its recovery key are ordinary files. To decrypt the vault with OpenSSL, keep the vault file, its matching recovery P12, and the secret that opens that P12. New profiles use a 24-word recovery phrase.
 - **OpenPGP and keystore tools.** Create and manage PGP keys, encrypt, sign and verify text or files, and keep PKCS#12 keystores in the same place.
 
