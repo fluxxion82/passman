@@ -334,7 +334,7 @@ internal class LocalPgpRepository(
 
     override fun discardPrivateKeyExport(path: String) = secretExports.discard(path)
 
-    override suspend fun getSecretKeyPath(keyId: Long, passphrase: String): Outcome<String> {
+    override suspend fun getSecretKeyPath(keyId: Long, passphrase: String): Outcome<PgpPrivateKeyExport> {
         // Cancellation can discard the result on the way back from the IO dispatcher.
         var published: String? = null
         try {
@@ -344,7 +344,7 @@ internal class LocalPgpRepository(
                     inKeyDirectory(user.userName) {
                         secretExports.clear()
                         secretKeyForExport(user.userName, keyId, passphrase).also {
-                            if (it is Outcome.Success) published = it.value
+                            if (it is Outcome.Success) published = it.value.path
                         }
                     }
                 }.getOrElse {
@@ -360,9 +360,15 @@ internal class LocalPgpRepository(
 
     private class SecretCopy(val file: File, val candidate: SecretRingExport) {
         val fingerprints = candidate.ring.nonEmptyFingerprints()
+
+        fun isProtected(): Boolean = candidate.ring.secretKeys.asSequence()
+            .filterNot { it.isPrivateKeyEmpty }
+            .all { key ->
+                key.s2KUsage != SecretKeyPacket.USAGE_NONE && key.keyEncryptionAlgorithm != SymmetricKeyAlgorithmTags.NULL
+            }
     }
 
-    private fun secretKeyForExport(userName: String, keyId: Long, passphrase: String): Outcome<String> {
+    private fun secretKeyForExport(userName: String, keyId: Long, passphrase: String): Outcome<PgpPrivateKeyExport> {
         val primaries = mutableSetOf<String>()
         val copies = mutableListOf<SecretCopy>()
         val unreadable = mutableListOf<String>()
@@ -386,7 +392,7 @@ internal class LocalPgpRepository(
                     PgpFailure.UnsupportedKeyAlgorithm(algorithm),
                 )
             }
-            if (matching.any { it.secret } && inventory.secrets.none { it.packets != null }) unreadable += file.name
+            if (matching.count { it.secret } > inventory.secrets.count { it.packets != null }) unreadable += file.name
             inventory.secrets.mapTo(copies) { SecretCopy(file, it) }
         }
         if (copies.isEmpty()) {
@@ -396,32 +402,29 @@ internal class LocalPgpRepository(
         }
 
         val required = copies.flatMapTo(mutableSetOf<String>()) { it.fingerprints }
-        val selected = copies.firstOrNull { it.candidate.packets != null && it.fingerprints == required }
-        if (selected == null) {
+        val complete = copies.filter { it.candidate.packets != null && it.fingerprints == required }
+        if (complete.isEmpty()) {
             val names = copies.map { it.file.name }.distinct().joinToString()
             val message = "No complete secret ring can be exported. Check $names."
             return Outcome.Error(message, PgpFailure.ExportPrivateKeyFailure)
         }
+        val selected = complete.firstOrNull { it.isProtected() }
+        if (selected == null) {
+            val names = complete.map { it.file.name }.distinct().joinToString()
+            return Outcome.Error(
+                "A secret key in $names is not passphrase-protected.", PgpFailure.ExportPrivateKeyFailure,
+            )
+        }
         val failure = verifyPassphraseUnlocks(selected, keyId, passphrase)
         if (failure != null) return failure
         val exported = secretExports.write(selected.file.name, checkNotNull(selected.candidate.packets), durable)
-        for (name in unreadable) KLogger.w { "Skipped unreadable secret key file $name" }
-        return Outcome.Success(exported.absolutePath)
+        for (name in unreadable) KLogger.w { "Skipped an unreadable secret ring in $name" }
+        return Outcome.Success(PgpPrivateKeyExport(exported.absolutePath, unreadable))
     }
 
     private fun verifyPassphraseUnlocks(copy: SecretCopy, keyId: Long, passphrase: String): Outcome.Error? {
         val file = copy.file
-        val ring = copy.candidate.ring
-        val secretKey = ring.secretKey
-        for (key in ring.secretKeys) {
-            if (key.isPrivateKeyEmpty) continue
-            if (key.s2KUsage == SecretKeyPacket.USAGE_NONE ||
-                key.keyEncryptionAlgorithm == SymmetricKeyAlgorithmTags.NULL
-            ) {
-                KLogger.e { "getSecretKeyPath: ${file.name} holds an unprotected secret key; refusing to export" }
-                return Outcome.Error("secret key is not passphrase-protected", PgpFailure.ExportPrivateKeyFailure)
-            }
-        }
+        val secretKey = copy.candidate.ring.secretKey
 
         // Bouncy Castle returns null for a GNU dummy primary even with the right passphrase.
         val privateKey = try {

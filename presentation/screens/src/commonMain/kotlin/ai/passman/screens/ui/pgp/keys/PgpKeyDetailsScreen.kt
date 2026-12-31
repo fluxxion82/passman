@@ -86,14 +86,20 @@ fun PgpKeyDetailsScreen(
         )
     }
 
-    pendingShare?.let { request ->
+    pendingShare?.let { pending ->
+        val request = pending.request
         ConfirmShareDialog(
             fileName = request.fileName,
             kind = request.kind,
             onConfirm = presenter::onShareConfirmed,
             onDismiss = presenter::onShareDismissed,
             detail = if (request.kind == ShareFileKind.PrivateKey) {
-                key?.publicKey?.fingerprint?.let { "Fingerprint: $it" }
+                buildList {
+                    key?.publicKey?.fingerprint?.let { add("Fingerprint: $it") }
+                    for (name in pending.unreadableFiles) {
+                        add("Could not read $name. This export may lack newer subkeys.")
+                    }
+                }.joinToString("\n")
             } else {
                 null
             },

@@ -121,7 +121,11 @@ class LocalPgpRepositoryCancellationTest {
             Outcome.Success(ByteArray(0))
     }
 
-    private fun repository(platform: Platform = TestPlatform(localDir), client: PgpClient = PgpClient()) =
+    private fun repository(
+        platform: Platform = TestPlatform(localDir),
+        client: PgpClient = PgpClient(),
+        durable: DurableWriter = DurableFiles,
+    ) =
         LocalPgpRepository(
             platform = platform,
             coroutinesContextFacade = DefaultContextFacade(),
@@ -129,6 +133,7 @@ class LocalPgpRepositoryCancellationTest {
             userPreferences = FakePreferences(),
             pgpTransferService = FakeTransferService(),
             pgpPreferences = FakePgpPreferences(),
+            durable = durable,
         )
 
     private fun File.ref(key: PGPPublicKey) = PgpKeyRef(absolutePath, key.fingerprint.joinToString("") { "%02X".format(it) })
@@ -209,6 +214,17 @@ class LocalPgpRepositoryCancellationTest {
         gate.release.countDown()
         // The synchronous work cannot be interrupted, so this waits for it to finish.
         job.join()
+    }
+
+    @Test
+    fun `a private export cancelled after the durable write discards the copy`() {
+        val gate = Gate()
+        val repository = repository(durable = HeldAfterWrite(gate))
+        val keyId = PgpKeys.loadSecretKeyRing(secretRef.path).publicKey.keyID
+
+        cancelWhileHeld(gate) { repository.getSecretKeyPath(keyId, password) }
+
+        assertTrue(output.walkTopDown().none { it.isFile }, "the cancelled export left a secret copy behind")
     }
 
     @Test

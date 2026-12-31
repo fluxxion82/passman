@@ -6,6 +6,7 @@ import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.domain.pgp.model.PgpKeyAlgorithm
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.PgpKeyRef
+import ai.passman.domain.pgp.model.PgpPrivateKeyExport
 import ai.passman.domain.pgp.model.PgpVerifiedText
 import ai.passman.domain.pgp.model.SubKeyAction
 import ai.passman.domain.pgp.model.UserId
@@ -90,7 +91,7 @@ class FakePgpRepository(
     override suspend fun setPreferredSigningKeyFingerprint(fingerprint: String) = setPreferredSigningKey(fingerprint)
     override suspend fun exportPublicKey(keyId: Long): Outcome<String> = unsupported("exportPublicKey")
     override suspend fun createPublicKeyFile(keyId: Long): Outcome<Unit> = publicKeyFileCreate(keyId)
-    override suspend fun getSecretKeyPath(keyId: Long, passphrase: String): Outcome<String> =
+    override suspend fun getSecretKeyPath(keyId: Long, passphrase: String): Outcome<PgpPrivateKeyExport> =
         unsupported("getSecretKeyPath")
     override fun discardPrivateKeyExport(path: String): Unit = unsupported("discardPrivateKeyExport")
     override suspend fun createPgpKey(

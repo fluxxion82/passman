@@ -10,6 +10,7 @@ import ai.passman.domain.pgp.model.PgpEvent
 import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.PgpKeyType
+import ai.passman.domain.pgp.model.PgpPrivateKeyExport
 import ai.passman.domain.pgp.model.SubKeyAction
 import ai.passman.domain.pgp.model.UserId
 import ai.passman.domain.pgp.model.UserIdAction
@@ -20,6 +21,7 @@ import ai.passman.viewvo.navigation.KeyDeleted
 import ai.passman.viewvo.navigation.ModifySubKey
 import ai.passman.viewvo.navigation.RemoveUserId
 import ai.passman.viewvo.navigation.RevokeUserId
+import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewModelScope
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -259,14 +261,14 @@ class PgpKeyDetailsViewModelTest {
     fun exportPrivateKey_completionAfterDeletionDoesNotOfferSharing() = runTest {
         val events = MutableSharedFlow<PgpEvent>()
         every { pgpEventPersistence.events() } returns events
-        val export = CompletableDeferred<Outcome<String>>()
+        val export = CompletableDeferred<Outcome<PgpPrivateKeyExport>>()
         coEvery { exportPgpPrivateKey(any()) } coAnswers { export.await() }
         val vm = newVm()
         vm.onExportPrivateKeyClick()
         vm.onExportPassphraseEntered("password")
         coEvery { getPgpKey(42L) } returns null
         events.emit(PgpEvent.KeyModified)
-        export.complete(Outcome.Success("/keys/export.asc"))
+        export.complete(Outcome.Success(PgpPrivateKeyExport("/keys/export.asc")))
 
         coVerify(exactly = 1) { exportPgpPrivateKey(any()) }
         assertNull(vm.pendingShare.value, "A late export must not reopen sharing for a deleted key")
@@ -274,18 +276,60 @@ class PgpKeyDetailsViewModelTest {
     }
 
     @Test
+    fun exportPrivateKey_stagesUnreadableFileNamesOnlyForThatConfirmation() = runTest {
+        val files = listOf("damaged.asc", "partial.gpg")
+        coEvery { exportPgpPrivateKey(any()) } returns Outcome.Success(PgpPrivateKeyExport("/copy.asc", files))
+        val vm = newVm()
+        vm.onExportPassphraseEntered("password")
+
+        val pending = assertNotNull(vm.pendingShare.value)
+        assertEquals("/copy.asc", pending.request.filePath)
+        assertEquals(files, pending.unreadableFiles)
+        vm.onShareDismissed()
+        coEvery { getPgpPublicKeyPath(42L) } returns Outcome.Success("/public.asc")
+        vm.onShareKeyClick()
+        assertTrue(assertNotNull(vm.pendingShare.value).unreadableFiles.isEmpty())
+    }
+
+    @Test
+    fun clearingTheViewModel_discardsAPendingPrivateExport() = runTest {
+        coEvery { exportPgpPrivateKey(any()) } returns Outcome.Success(PgpPrivateKeyExport("/private.asc"))
+        val vm = newVm()
+        vm.onExportPassphraseEntered("password")
+        assertNotNull(vm.pendingShare.value)
+
+        ViewModelStore().apply { put("details", vm) }.clear()
+
+        assertNull(vm.pendingShare.value)
+        verify(exactly = 1) { exportPgpPrivateKey.discard("/private.asc") }
+    }
+
+    @Test
+    fun clearingTheViewModel_leavesAPendingPublicFileAlone() = runTest {
+        coEvery { getPgpPublicKeyPath(42L) } returns Outcome.Success("/public.asc")
+        val vm = newVm()
+        vm.onShareKeyClick()
+        assertNotNull(vm.pendingShare.value)
+
+        ViewModelStore().apply { put("details", vm) }.clear()
+
+        assertNull(vm.pendingShare.value)
+        verify(exactly = 0) { exportPgpPrivateKey.discard(any()) }
+    }
+
+    @Test
     fun exportPrivateKey_dismissalDiscardsPendingAndLateResults() = runTest {
-        coEvery { exportPgpPrivateKey(any()) } returns Outcome.Success("/first.asc")
+        coEvery { exportPgpPrivateKey(any()) } returns Outcome.Success(PgpPrivateKeyExport("/first.asc"))
         val vm = newVm()
         vm.onExportPassphraseEntered("password")
         vm.onShareDismissed()
         verify(exactly = 1) { exportPgpPrivateKey.discard("/first.asc") }
 
-        val export = CompletableDeferred<Outcome<String>>()
+        val export = CompletableDeferred<Outcome<PgpPrivateKeyExport>>()
         coEvery { exportPgpPrivateKey(any()) } coAnswers { export.await() }
         vm.onExportPassphraseEntered("password")
         vm.onShareDismissed()
-        export.complete(Outcome.Success("/late.asc"))
+        export.complete(Outcome.Success(PgpPrivateKeyExport("/late.asc")))
         assertNull(vm.pendingShare.value)
         verify(exactly = 1) { exportPgpPrivateKey.discard("/late.asc") }
     }
@@ -293,14 +337,14 @@ class PgpKeyDetailsViewModelTest {
     @Test
     fun exportPrivateKey_discardsAFailedShareButLeavesAnOfferedFileForTheReceiver() = runTest {
         val vm = newVm()
-        coEvery { exportPgpPrivateKey(any()) } returns Outcome.Success("/failed.asc")
+        coEvery { exportPgpPrivateKey(any()) } returns Outcome.Success(PgpPrivateKeyExport("/failed.asc"))
         coEvery { shareFile(any()) } returns false
         vm.onExportPassphraseEntered("password")
         vm.onShareConfirmed()
         verify(exactly = 1) { exportPgpPrivateKey.discard("/failed.asc") }
         assertNotNull(vm.userMessages.tryReceive().getOrNull())
 
-        coEvery { exportPgpPrivateKey(any()) } returns Outcome.Success("/offered.asc")
+        coEvery { exportPgpPrivateKey(any()) } returns Outcome.Success(PgpPrivateKeyExport("/offered.asc"))
         coEvery { shareFile(any()) } returns true
         vm.onExportPassphraseEntered("password")
         vm.onShareConfirmed()
@@ -312,7 +356,7 @@ class PgpKeyDetailsViewModelTest {
     fun exportPrivateKey_discardsAPendingResultWhenTheKeyDisappears() = runTest {
         val events = MutableSharedFlow<PgpEvent>()
         every { pgpEventPersistence.events() } returns events
-        coEvery { exportPgpPrivateKey(any()) } returns Outcome.Success("/pending.asc")
+        coEvery { exportPgpPrivateKey(any()) } returns Outcome.Success(PgpPrivateKeyExport("/pending.asc"))
         val vm = newVm()
         vm.onExportPassphraseEntered("password")
         coEvery { getPgpKey(42L) } returns null
@@ -382,7 +426,7 @@ class PgpKeyDetailsViewModelTest {
 
         vm.onShareKeyClick()
 
-        val staged = assertNotNull(vm.pendingShare.value)
+        val staged = assertNotNull(vm.pendingShare.value).request
         assertEquals("/keys/ada_public_ring.asc", staged.filePath)
         assertEquals(ShareFileKind.PublicKeyOnly, staged.kind)
         coVerify(exactly = 0) { shareFile.invoke(any()) }
@@ -409,7 +453,7 @@ class PgpKeyDetailsViewModelTest {
     @Test
     fun `export asks for the passphrase and stages a private-key share once the unlock succeeds`() = runTest {
         coEvery { exportPgpPrivateKey.invoke(ExportPgpPrivateKey.Request(42L, "hunter2")) } returns
-            Outcome.Success("/keys/ada_secret_ring.asc")
+            Outcome.Success(PgpPrivateKeyExport("/keys/ada_secret_ring.asc"))
         val vm = newVm()
 
         vm.onExportPrivateKeyClick()
@@ -418,7 +462,7 @@ class PgpKeyDetailsViewModelTest {
         vm.onExportPassphraseEntered("hunter2")
 
         assertEquals(false, vm.exportPassphraseRequested.value)
-        val staged = assertNotNull(vm.pendingShare.value)
+        val staged = assertNotNull(vm.pendingShare.value).request
         assertEquals("/keys/ada_secret_ring.asc", staged.filePath)
         assertEquals(ShareFileKind.PrivateKey, staged.kind)
         coVerify(exactly = 0) { shareFile.invoke(any()) }

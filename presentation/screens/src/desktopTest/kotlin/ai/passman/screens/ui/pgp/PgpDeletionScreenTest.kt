@@ -4,12 +4,14 @@ import ai.passman.design.pgp.DeleteKeyContent
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.CreatePublicKeyFile
 import ai.passman.domain.pgp.DeletePgpKey
+import ai.passman.domain.pgp.ExportPgpPrivateKey
 import ai.passman.domain.pgp.GetAllPgpKeys
 import ai.passman.domain.pgp.GetPgpKey
 import ai.passman.domain.pgp.exception.PgpFailure
 import ai.passman.domain.pgp.model.PgpEvent
 import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.model.PgpKeyPair
+import ai.passman.domain.pgp.model.PgpPrivateKeyExport
 import ai.passman.domain.pgp.model.UserId
 import ai.passman.domain.pgp.persistence.PgpEventPersistence
 import ai.passman.screens.ui.pgp.keys.DeleteKeyScreen
@@ -216,6 +218,22 @@ class PgpDeletionScreenTest {
             .assertIsEnabled()
     }
 
+    @Test
+    fun privateExportConfirmation_warnsAboutUnreadableFilesWithoutBlockingExport() = runComposeUiTest {
+        val export = mockk<ExportPgpPrivateKey>(relaxed = true)
+        coEvery { export(any()) } returns Outcome.Success(
+            PgpPrivateKeyExport("/secret-keys/copy.asc", listOf("damaged.asc", "partial.gpg")),
+        )
+        openDetails(key(42L), null, export = export)
+
+        onNodeWithText(
+            "Fingerprint: FP42\n" +
+                "Could not read damaged.asc. This export may lack newer subkeys.\n" +
+                "Could not read partial.gpg. This export may lack newer subkeys.",
+        ).assertIsDisplayed()
+        onNodeWithText("Export").assertIsEnabled()
+    }
+
     private fun ComposeUiTest.openHome(
         keys: List<PgpKeyPair>,
         delete: DeletePgpKey = mockk(),
@@ -239,15 +257,17 @@ class PgpDeletionScreenTest {
         original: PgpKeyPair,
         refreshed: PgpKeyPair?,
         create: CreatePublicKeyFile = mockk(),
+        export: ExportPgpPrivateKey? = null,
     ): MutableSharedFlow<PgpEvent> {
         val getKey = mockk<GetPgpKey>()
         coEvery { getKey(42L) } returns original andThen refreshed
         val events = MutableSharedFlow<PgpEvent>(extraBufferCapacity = 1)
         val persistence = mockk<PgpEventPersistence>()
         every { persistence.events() } returns events
-        val vm = PgpKeyDetailsViewModel(42L, getKey, mockk(), create, mockk(), mockk(), persistence)
+        val vm = PgpKeyDetailsViewModel(42L, getKey, mockk(), create, export ?: mockk(), mockk(), persistence)
         val host = SnackbarHostState()
         setContent { PgpKeyDetailsScreen(rememberNavController(), vm, host) }
+        if (export != null) runOnIdle { vm.onExportPassphraseEntered("password") }
         return events
     }
 

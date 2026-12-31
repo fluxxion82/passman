@@ -41,8 +41,10 @@ open class PgpKeyDetailsViewModel(
     val pgpKey = MutableStateFlow<PgpKeyPair?>(null)
     val keyUnavailable = MutableStateFlow(false)
 
+    data class PendingShare(val request: ShareFileRequest, val unreadableFiles: List<String> = emptyList())
+
     /** Share or export waiting on the user's confirmation dialog; null when none is pending. */
-    val pendingShare = MutableStateFlow<ShareFileRequest?>(null)
+    val pendingShare = MutableStateFlow<PendingShare?>(null)
     private var shareGeneration = 0L
 
     /** True while the export flow is waiting for the key's passphrase. */
@@ -123,13 +125,15 @@ open class PgpKeyDetailsViewModel(
         // Hold only the exported copy for confirmation. The original may also contain secret
         // keys, and sync can replace it while the dialog is open.
         when (val outcome = getPgpPublicKeyPath(keyId)) {
-            is Outcome.Success -> if (pgpKey.value == key && generation == shareGeneration) pendingShare.emit(
-                ShareFileRequest(
+            is Outcome.Success -> {
+                if (pgpKey.value != key || generation != shareGeneration) return@withKey
+                val request = ShareFileRequest(
                     filePath = outcome.value,
                     displayName = keyDisplayName(),
                     kind = ShareFileKind.PublicKeyOnly,
                 )
-            )
+                pendingShare.value = PendingShare(request)
+            }
             is Outcome.Error -> {
                 KLogger.e { "share refused, no public key ring file" }
                 userMessages.send("Can't share: no standalone public key ring file exists for this key")
@@ -167,15 +171,17 @@ open class PgpKeyDetailsViewModel(
             if (generation != shareGeneration) return@withKey
             when (val outcome = exportPgpPrivateKey(ExportPgpPrivateKey.Request(keyId, passphrase))) {
                 is Outcome.Success -> {
+                    val export = outcome.value
                     if (pgpKey.value != key || generation != shareGeneration) {
-                        exportPgpPrivateKey.discard(outcome.value)
+                        exportPgpPrivateKey.discard(export.path)
                         return@withKey
                     }
-                    pendingShare.value = ShareFileRequest(
-                        filePath = outcome.value,
+                    val request = ShareFileRequest(
+                        filePath = export.path,
                         displayName = keyDisplayName(),
                         kind = ShareFileKind.PrivateKey,
                     )
+                    pendingShare.value = PendingShare(request, export.unreadableFiles)
                 }
                 is Outcome.Error -> {
                     KLogger.e { "private key export refused" }
@@ -192,7 +198,7 @@ open class PgpKeyDetailsViewModel(
     }
 
     fun onShareConfirmed() {
-        val request = pendingShare.value ?: return
+        val request = pendingShare.value?.request ?: return
         pendingShare.value = null
         viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             var offered = false
@@ -212,7 +218,7 @@ open class PgpKeyDetailsViewModel(
 
     fun onShareDismissed() {
         shareGeneration++
-        pendingShare.value?.let(::discardPrivateCopy)
+        pendingShare.value?.request?.let(::discardPrivateCopy)
         pendingShare.value = null
     }
 

@@ -6,9 +6,7 @@ import org.bouncycastle.bcpg.BCPGOutputStream
 import org.bouncycastle.bcpg.PacketTags
 import org.bouncycastle.bcpg.PublicKeyAlgorithmTags
 import org.bouncycastle.bcpg.PublicKeyPacket
-import org.bouncycastle.openpgp.PGPMarker
 import org.bouncycastle.openpgp.PGPObjectFactory
-import org.bouncycastle.openpgp.PGPPadding
 import org.bouncycastle.openpgp.PGPSecretKeyRing
 import org.bouncycastle.openpgp.PGPUtil
 import org.bouncycastle.openpgp.operator.bc.BcKeyFingerprintCalculator
@@ -332,14 +330,15 @@ fun inspectKeyFileForExport(bytes: ByteArray, keyId: Long): ExportKeyInventory {
                 unsupported = support.algorithmId
                 continue
             }
-            val candidate = try {
-                if (intact && support == PgpKeyRingSupport.Supported) {
-                    secretRingForExport(packets)
-                } else {
-                    // A readable ring before damaged framing still counts towards completeness.
-                    val ring = PGPObjectFactory(packets, BcKeyFingerprintCalculator()).nextObject() as PGPSecretKeyRing
-                    SecretRingExport(ring, null)
-                }
+            val export = try {
+                if (intact && support == PgpKeyRingSupport.Supported) secretRingForExport(packets) else null
+            } catch (_: Exception) {
+                null
+            }
+            // Even a ring we cannot export may hold subkeys missing from older copies.
+            val candidate = export ?: try {
+                val ring = PGPObjectFactory(packets, BcKeyFingerprintCalculator()).nextObject() as PGPSecretKeyRing
+                SecretRingExport(ring, null)
             } catch (_: Exception) {
                 continue
             }
@@ -373,15 +372,17 @@ private fun exportBlocks(bytes: ByteArray): Sequence<Pair<ByteArray, Boolean>> =
 private fun secretRingForExport(packets: ByteArray): SecretRingExport {
     val reader = PacketReader(packets)
     val output = ByteArrayOutputStream(packets.size)
-    var secretCount = 0
     while (reader.position < packets.size) {
         val start = reader.position
         val packet = reader.next() as? PacketRead.Packet ?: throw EOFException()
         when (packet.tag) {
-            PacketTags.TRUST -> continue
-            TAG_SECRET_KEY, TAG_SECRET_SUBKEY -> secretCount++
-            TAG_PUBLIC_SUBKEY, PacketTags.USER_ID, PacketTags.USER_ATTRIBUTE, PacketTags.SIGNATURE,
-            PacketTags.MARKER, PacketTags.PADDING -> Unit
+            PacketTags.TRUST, PacketTags.MARKER, PacketTags.PADDING, in 40..63 -> continue
+            TAG_PUBLIC_KEY, TAG_PUBLIC_SUBKEY -> {
+                val input = BCPGInputStream.wrap(packets.inputStream(start, reader.position - start))
+                require((input.readPacket() as PublicKeyPacket).encodedContents.size == packet.body.size)
+            }
+            TAG_SECRET_KEY, TAG_SECRET_SUBKEY, PacketTags.USER_ID, PacketTags.USER_ATTRIBUTE,
+            PacketTags.SIGNATURE -> Unit
             else -> throw IOException("unexpected packet in secret key ring")
         }
         // BC drops signatures with unknown versions when re-encoding a ring.
@@ -390,12 +391,10 @@ private fun secretRingForExport(packets: ByteArray): SecretRingExport {
     val transfer = output.toByteArray()
     val factory = PGPObjectFactory(transfer, BcKeyFingerprintCalculator())
     val ring = factory.nextObject() as PGPSecretKeyRing
-    require(ring.publicKey.isMasterKey && ring.size() == secretCount)
-    while (true) {
-        when (factory.nextObject() ?: break) {
-            is PGPMarker, is PGPPadding -> Unit
-            else -> throw IOException("unexpected data after secret key ring")
-        }
+    val ranges = secretKeyPacketRanges(transfer)
+    require(ring.publicKey.isMasterKey && ring.size() == ranges.size && factory.nextObject() == null)
+    for ((index, key) in ring.secretKeys.withIndex()) {
+        require(secretPacketBodyMatches(transfer, ranges[index], key.encoded))
     }
     return SecretRingExport(ring, transfer)
 }

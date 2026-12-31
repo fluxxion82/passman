@@ -21,7 +21,7 @@ interface PgpRepository {
     suspend fun createPublicKeyFile(keyId: Long): Outcome<Unit>
 
     /** A fresh copy of just the protected secret ring, released after [passphrase] unlocks its primary. */
-    suspend fun getSecretKeyPath(keyId: Long, passphrase: String): Outcome<String>
+    suspend fun getSecretKeyPath(keyId: Long, passphrase: String): Outcome<PgpPrivateKeyExport>
 
     fun discardPrivateKeyExport(path: String)
 
