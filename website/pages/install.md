@@ -4,7 +4,7 @@
 
 Download Passman 1.0.5 for desktop below. For Android, follow the build-from-source instructions on this page.
 
-This site describes the current source, which will ship as 1.0.7. Some screens and messages in 1.0.5 differ from what these pages describe.
+This site describes the current source, which will ship as 1.0.8. Some screens and messages in 1.0.5 differ from what these pages describe.
 
 | Platform | File | Size |
 | --- | --- | --- |
@@ -59,7 +59,7 @@ A desktop build run this way uses the debug variant. It puts its data in `passma
 
 **Create a profile.** Pick a username and a login password, then tap **Sign Up**. Passman trims the username and uses it for the `keystore/<user>/` and `pgp/<user>/` folder names. Use 3–64 ASCII characters, starting and ending with a letter or digit. Inside the name you can also use `.`, `_`, and `-`. The stems `con`, `prn`, `aux`, `nul`, `com1`–`com9`, and `lpt1`–`lpt9` are reserved even with an extension, as are the endings `.conflicts`, `.unbundle-staging`, and `.lock`. These checks ignore case. Use at least 12 characters for the password, leave out your username in any capitalisation, and use more than one distinct character.
 
-**The login password is not recoverable.** Passman has no account reset. If you already set up biometric unlock and the enrolment is still valid, you can still unlock on that device. Your login password opens your device keyring, which protects the sync keys and the record of your recovery secret. For offline recovery of the vault, you need the vault file, its matching recovery P12, and that P12's [recovery phrase or legacy password](backup.md#the-recovery-phrase). PGP secret keys and keystores you create have their own passphrases or passwords.
+**The login password is not recoverable.** Passman has no account reset. If you already set up biometric unlock and the enrolment is still valid, you can still unlock on that device. Your login password opens your device keyring, which protects the sync keys and the record of your recovery secret. For offline recovery of a current vault, keep the vault file and its recovery phrase or password. Older RSA vault backups also need the matching P12. See [The recovery phrase](backup.md#the-recovery-phrase). PGP secret keys and keystores you create have their own passphrases or passwords.
 
 **Biometric unlock** is available on Android with an enrolled strong biometric and on macOS with Touch ID in builds that can use the Secure Enclave key. On a supported device, open **Settings** → **Biometric unlock**, enter your **Master password**, and tap **Turn on**. Passman seals a copy of your login password to the biometric key.
 
@@ -80,10 +80,14 @@ Inside it:
 ```text
 <data dir>/
   database/
-    <hash>_encrypted_passman.database     the vault, normally a CMS envelope (see Security model)
+    <hash>_encrypted_passman.database     the vault, normally CMS AuthEnvelopedData (see Security model)
     <hash>_encrypted_passman.database.bak previous version, kept when the backup write succeeds
     <hash>_encrypted_passman.database.premigration.v2
-                                          legacy ciphertext, saved once before format migration
+                                          legacy ciphertext kept before format migration
+    <hash>_encrypted_passman.database.premigration.cms-rsa.*
+                                          older RSA CMS vault kept before conversion
+    <hash>_encrypted_passman.database.unreadable.*
+                                          unreadable copy kept before overwrite
     vault.lock                            coordinates writes to the vault
     tmp/                                  where an inbound sync is staged before merging
   keystore/<user>/
@@ -94,10 +98,10 @@ Inside it:
     <user>.pfx.lock            coordinates writes to the identity store
     hybrid.key                 X25519 + ML-KEM-768 private keys
     mldsa.key                  ML-DSA-65 private key
-    portable-recovery.pmk      recovery password, sealed under the keyring
-    <user>.recovery.p12        recovery private key, protected by the phrase or legacy password
-    <user>.recovery.crt        recovery certificate, the vault's recipient and signer
-    portable-recovery.previous  previous recovery P12, kept during a phrase upgrade and left behind if an upgrade fails partway
+    portable-recovery.pmk      recovery secret record, sealed under the keyring
+    <user>.recovery.p12        legacy recovery private key, for older vaults
+    <user>.recovery.crt        legacy recovery certificate, for older vaults
+    portable-recovery.previous  previous P12 if an older app's phrase upgrade was interrupted
     *.pfx, *.p12               your own keystores (new stores are written as .pfx)
   keystore/<user>.conflicts/   displaced keystore versions
   pgp/<user>/                  OpenPGP keyrings
@@ -106,7 +110,7 @@ Inside it:
   pgp/<user>.conflicts/        displaced keyring versions
 ```
 
-`<hash>` is derived from the username. Passman saves the vault as an encrypted CMS envelope. The sync keys and the recovery secret record are protected through the device keyring. The recovery P12, your own keystores, and generated secret PGP rings have their own password protection. Public certificates, public PGP rings, and lock files are unencrypted. You can see displaced copies in **Settings** → **Replaced Versions**.
+`<hash>` is derived from the username. Passman saves the vault as an encrypted CMS envelope. The sync keys and the recovery secret record are protected through the device keyring. Any legacy recovery P12, your own keystores, and generated secret PGP rings have their own password protection. Public certificates, public PGP rings, and lock files are unencrypted. You can see displaced copies in **Settings** → **Replaced Versions**.
 
 Back up the vault file and the whole `keystore/<user>/` directory, with the recovery secret kept separately. Include `pgp/<user>/` for your PGP keys and the `.conflicts` siblings if you want those displaced versions. See [Backup & restore](backup.md) for instructions and the [Security model](security.md#where-keys-live) for what protects each file.
 

@@ -1,13 +1,13 @@
 # Security model
 
-Passman is a local-only password manager. Your account and vault live on your devices. Devices open temporary listeners for direct pairing, sync, and password transfer. Passman has no hosted account service, cloud vault, or key escrow. This page describes the current source for 1.0.7, which is still unreleased. See [known limitations](#known-limitations) for the limits of the current design.
+Passman is a local-only password manager. Your account and vault live on your devices. Devices open temporary listeners for direct pairing, sync, and password transfer. Passman has no hosted account service, cloud vault, or key escrow. This page describes the source for 1.0.8. See [known limitations](#known-limitations) for the limits of the current design.
 
 !!! warning
     The project's [security policy](https://github.com/fluxxion82/passman/blob/main/SECURITY.md) says the code has **not** had an independent security audit.
 
 ## One password, one memory-hard derivation
 
-Your login password gates the **device keyring** through a memory-hard derivation. The keyring protects the app's device secrets. PGP secret keys and keystores you create use their own passphrases. The recovery P12 has its own generated secret, and the keyring protects a copy of that secret for in-app use.
+Your login password gates the **device keyring** through a memory-hard derivation. The keyring protects the app's device secrets. PGP secret keys and keystores you create use their own passphrases. The vault uses a generated recovery secret, and the keyring protects a copy of that secret for in-app use.
 
 ```text
 login password
@@ -31,35 +31,17 @@ wrap key ──unwraps──▶ keyring.pmk ──▶ Device Master Key (32 rand
 
 The live vault is one file per profile, `database/<hash>_encrypted_passman.database`, where `<hash>` is the decimal value of the username's `hashCode()`. A saved vault contains a JSON array of entries with names, usernames, passwords, websites, notes, TOTP seeds, custom fields, timestamps, and per-entry history. A freshly created vault can have an empty plaintext payload.
 
-The file is a standard CMS envelope, addressed to a per-profile recovery certificate:
+The current file is DER-encoded CMS `AuthEnvelopedData`. It holds one `KEKRecipientInfo` with the key identifier `passman-vault-v1`. That recipient uses AES-256 key wrap to protect a fresh content key. The content uses AES-256-GCM with a 12-byte nonce and a 16-byte authentication tag.
 
-```text
-CMS EnvelopedData
-  recipient:  KeyTransRecipientInfo, RSA (PKCS#1 v1.5 key transport) to <user>.recovery.crt
-  content:    AES-256-CBC
-  └─ CMS SignedData
-       signer:   SHA-256 with RSA (PKCS#1 v1.5), <user>.recovery.crt, attached content
-       └─ JSON array of entries
-```
-
-How the app opens it, in order:
-
-1. At login, Passman uses an Argon2id-derived key to unwrap `keyring.pmk`, yielding the Device Master Key.
-2. The HKDF subkey for the recovery record opens `portable-recovery.pmk`, an AES-256-GCM sealed record holding the recovery password and a SHA-256 pin of the recovery certificate.
-3. The recovery secret opens `<user>.recovery.p12`, a PKCS#12 file holding the RSA-3072 recovery key and its certificate.
-4. The private key opens the envelope. Passman checks the certificate from the P12 against the stored fingerprint and uses that certificate to verify the signature.
+After login, a Device Master Key subkey opens the sealed recovery record, `portable-recovery.pmk`. Passman records the secret in version 3 of that record before publishing a vault in the current format. Passman derives the 32-byte key-encryption key with HKDF-SHA256 from the recovery secret's exact UTF-8 bytes, salt `passman-vault-v1` and info `aes-256-wrap`. AES key wrap checks the content key and GCM authenticates the vault contents. New profiles use a 24-word English BIP39 phrase generated from 256 bits of entropy. Profiles created before phrase support can still use a generated Base64URL recovery password.
 
 Normal saves seal a fresh envelope and reopen it to verify it before publishing. Passman syncs the temporary file to disk and uses atomic replacement where the filesystem supports it. It keeps a best-effort previous copy alongside the live file with the suffix `.bak`.
 
-**What opens a copy of the vault.** A CMS vault requires its matching recovery private key. To use the P12 directly, you need the matching P12 and its recovery secret. New P12s use a 24-word English BIP39 phrase generated from 256 bits of entropy. Older P12s can still use a generated Base64URL password. In the app, the chain also needs `keyring.pmk`, your login password, the sealed `portable-recovery.pmk` record, and the matching P12. The record supplies the P12 secret after the keyring opens.
+**What opens a copy of the vault.** Anyone with the phrase and the vault file can open it. Save them separately. A current vault also opens with OpenSSL 3.0 or newer and its matching recovery secret. See [Decrypt outside the app](recovery.md).
 
-**Why a standard envelope.** Stock OpenSSL can read the CMS vault file when you also have the matching recovery P12 and the secret that opens it. Back up the P12 with the vault and keep the secret separately. In **Settings** → **Portable Vault Recovery**, enter your **Master password** at **Confirm it's you** and tap **Continue**. The screen shows **P12: …**, **Certificate: …**, and **Vault: …**, with **Copy recovery phrase** or **Copy recovery password** for the secret. The [portable recovery procedure](recovery.md) shows how to use these files. If you use **Upgrade to 24-word phrase**, save the new phrase and back up the replacement P12. It holds the same private key and certificate, and the saved old P12 still opens with its original password.
+**Older copies.** An older RSA CMS vault uses RSA-3072 with PKCS#1 v1.5 key transport, AES-256-CBC and an inner RSA signature. It still needs the matching recovery P12 and its password or phrase. Passman checks the P12 certificate against its stored pin before verifying the signature. The `.bak` and older copies kept during conversion or overwrite can still contain RSA-protected vaults until replaced or removed. Open **Settings** → **Remove older vault copies** to review retained copies. Saving an entry normally replaces `.bak`. Opening the password list and upgrading the phrase leave `.bak` in place.
 
-**The CMS profile is a known limitation.** Passman uses Bouncy Castle's RSA PKCS#1 v1.5 key transport and selects AES-256-CBC. It checks integrity with the inner signature after decryption. Passman decrypts CMS vaults locally under the owner's unlocked session, including when it reads its own vault to answer an authorised sync pull. It processes incoming network data as sync envelopes. A CMS profile with RSA-OAEP key transport and AES-GCM content would address this limitation.
-
-**Transitional formats.** Passman still reads older vault formats, including suite 2, which uses RSA-OAEP-wrapped AES-GCM. It converts the file to CMS on vault access or write after unlocking. An inbound push first seals a staged vault in suite 5, using AES-256-GCM and a vault root key wrapped under a Device Master Key subkey. The payload authenticates the full header. If Passman installs the staged copy directly, the live file stays in suite 5 until the vault is opened or written again. Passman can keep the first pre-conversion ciphertext as `.premigration.v2`, even when the predecessor was suite 5.
-
-**There is no OpenPGP in the vault path.** Passman manages OpenPGP keys and messages separately. The vault uses the CMS envelope and recovery certificate described above.
+**Transitional formats.** Passman still reads older local vault formats, including suite 2, which uses RSA-OAEP-wrapped AES-GCM. A successful conversion keeps a pre-conversion copy. An inbound push first seals a staged vault in suite 5, using AES-256-GCM and a vault root key wrapped under a Device Master Key subkey. If the staged copy becomes the live file directly, the live file remains in suite 5 until Passman converts it. Opening the password list can convert the file when Passman can lock it across processes. A later save can also convert it.
 
 ## Where keys live
 
@@ -68,21 +50,21 @@ Per-profile files under `keystore/<user>/` in the [data directory](install.md#wh
 | File | Contents | Protected by |
 | --- | --- | --- |
 | `keyring.pmk` | The wrapped Device Master Key | Argon2id over the login password |
-| `portable-recovery.pmk` | The recovery password and the recovery certificate's fingerprint | AES-256-GCM under an HKDF subkey of the DMK |
-| `<user>.recovery.p12` | RSA-3072 recovery key and certificate | PKCS#12, opened with the 24-word phrase or legacy recovery password |
+| `portable-recovery.pmk` | The current recovery secret and, when present, the previous password and legacy certificate pin | AES-256-GCM under an HKDF subkey of the DMK |
+| `<user>.recovery.p12` | Legacy RSA-3072 recovery key and certificate | PKCS#12, opened with the original recovery secret |
 | `<user>.recovery.crt` | Exported recovery certificate | Public. The sealed record pins the SHA-256 fingerprint of the full certificate, and Passman checks the certificate loaded from the P12. |
 | `<user>.pfx` | PKCS#12 sync identity, RSA-2048 TLS key pair | A 256-bit password derived from the DMK |
 | `hybrid.key` | X25519 + ML-KEM-768 private keys | AES-256-GCM under an HKDF subkey of the DMK |
 | `mldsa.key` | ML-DSA-65 private seed | AES-256-GCM under an HKDF subkey of the DMK |
 
-- The `.pfx` password encodes 32 bytes derived with HKDF. The identity store and the recovery P12 both use generated passwords and a reduced-cost PKCS#12 writer with PBES2, PBKDF2-HMAC-SHA256 and AES-256-CBC at 2,048 iterations. The keystore tools use the regular PKCS#12 writer for stores you create with a typed password.
+- The `.pfx` password encodes 32 bytes derived with HKDF. The identity store uses a reduced-cost PKCS#12 writer with PBES2, PBKDF2-HMAC-SHA256 and AES-256-CBC at 2,048 iterations. Legacy recovery P12 files also used that writer with generated passwords. The keystore tools use the regular PKCS#12 writer for stores you create with a typed password.
 - Passman sets owner-only permissions on key-bearing files where supported. It uses temporary files, flushes them to disk, and prefers atomic replacement for keyring updates. It creates the first keyring exclusively so two racing logins use a single Device Master Key.
 - The files in the table are ordinary files you can back up. Passman uses platform key storage to protect the encryption key for its preferences.
     - **Android.** App-private preferences such as login credentials and paired devices are encrypted with an AES-256-GCM key generated in and non-exportable from the Android Keystore. Values get a fresh IV per write. Passman encodes preference names deterministically so it can look them up. It sets `FLAG_SECURE` to block screenshots and screen recording.
     - **Desktop.** Encrypted values are in Java Preferences. The encryption key lives in the operating system credential store, which is macOS Keychain, Windows Credential Manager, or Linux Secret Service.
 - **Biometric unlock** seals a copy of the login password to a biometric-gated key in the Android Keystore or, on supported Macs with Touch ID, the Secure Enclave. Changing which biometrics are enrolled invalidates that key. Passman retires an enrolment if the recovered password no longer passes the local credential check.
 
-**Back up `keystore/<user>/` together with the vault.** If you lose every usable copy of the wrapped Device Master Key, the correct login password alone can't recover this device's sync identity or post-quantum keys. You can still open a CMS vault backup if you kept its matching recovery P12 and the secret for that P12.
+**Back up `keystore/<user>/` together with the vault.** If you lose every usable copy of the wrapped Device Master Key, the correct login password alone can't recover this device's sync identity or post-quantum keys. You can still open a current vault backup with its recovery phrase or password. Older RSA CMS backups also need their matching P12.
 
 ## Pairing two devices
 
@@ -108,7 +90,7 @@ The card shows **Legacy transport pin** for older pairings that fetch the peer's
 **Payload sealing inside TLS.** Passman also encrypts each transferred artifact as an application-layer envelope.
 
 - **Upgraded pairings** seal the payload with AES-256-GCM using a key derived by HKDF-SHA256 from a fresh ephemeral X25519 agreement and a fresh ML-KEM-768 encapsulation. Passman encrypts to the pinned hybrid recipient key and requires an ML-DSA-65 signature over the envelope transcript that verifies against the pinned signing key. It rejects unsigned envelopes or signatures under another key before staging or installing the artifact.
-- **Legacy pairings** use hybrid encryption on sends. A push fetches the peer's hybrid key over pinned mutual TLS and signs when both devices support signing. A pull includes the caller's hybrid public key over the same protected channel. Legacy pairings accept unsigned or signed hybrid payloads. They do not require a signature from a pairing-pinned ML-DSA key.
+- **Legacy pairings** use hybrid encryption on sends. A push fetches the peer's hybrid key over pinned mutual TLS and signs when both devices support signing. A pull includes the caller's hybrid public key over the same protected channel. Legacy pairings accept unsigned or signed hybrid payloads. They do not require a signature from a pairing-pinned ML-DSA key. All pairings reject RSA sync envelopes.
 
 **Per-device authorisation.** A new pairing allows all three artifact types. After pairing, change the **Allowed sync** checkboxes (**Passwords**, **PGP**, **Keystore**) on the other device's card. The receiving device checks these permissions on each artifact request, on top of the TLS pin. Set them on each device where you want to restrict what the other can sync.
 
@@ -130,7 +112,9 @@ TOTP secrets live inside the vault JSON and are encrypted, synced, and merged li
 
 ## OpenPGP
 
-Separate from the vault, Passman manages OpenPGP keyrings with Bouncy Castle for encrypting and signing files and text. It encrypts messages with AES-256 and an integrity-protected packet. **Sign** and **Encrypt & sign** use SHA-512 for message signatures. Passman generates classical version 4 OpenPGP keys and protects generated secret keys with AES-256 under an iterated-and-salted S2K over SHA-256 at the maximum encoded count. Imported keyrings can retain the packet versions and protection they already use.
+Separate from the vault, Passman manages OpenPGP keyrings with Bouncy Castle for encrypting and signing files and text. It encrypts messages with AES-256 and an integrity-protected packet. **Sign** and **Encrypt & sign** use SHA-512 for message signatures. Passman generates classical version 4 OpenPGP keys and protects generated secret keys with AES-256 under an iterated-and-salted S2K over SHA-256 at the maximum encoded count. Imported keyrings can retain the packet versions and protection they already use. NIST key creation defaults to P-384.
+
+Only messages encrypted to an ML-KEM encryption subkey have post-quantum OpenPGP protection. Passman 1.0.8 reads and uses version 4 ML-KEM-768+X25519 encryption subkeys under version 4 primary keys. It prefers an eligible ML-KEM subkey and otherwise uses an eligible classical encryption key. Creation in 1.0.8 is limited to classical keys and subkeys. A message with an additional classical recipient can still be opened with that recipient's key.
 
 ## What Passman does not do
 
@@ -143,7 +127,7 @@ Separate from the vault, Passman manages OpenPGP keyrings with Bouncy Castle for
 
 In rough order of how much they matter. The full list with workarounds is on the [Known limits](limits.md) page.
 
-- **The CMS vault profile** uses PKCS#1 v1.5 key transport with AES-CBC and checks the inner signature after decryption. A CMS profile with RSA-OAEP and AES-GCM would address this limitation.
+- **Older vault copies can still use RSA.** A converted profile can have RSA-protected copies in `.bak`, retained files and backups.
 - **Transport identity is RSA-2048.** Upgraded pairings separately require hybrid encryption and signatures using the post-quantum keys pinned at pairing.
 - **Legacy pairings accept unsigned or signed hybrid payloads.** Upgrading makes pairing-pinned ML-DSA signatures mandatory.
 - **A compromised paired device is a standing read capability** for whatever it is allowed to sync, while your vault is unlocked. Removing it stops future syncs; it cannot revoke what it already copied.
@@ -152,7 +136,7 @@ In rough order of how much they matter. The full list with workarounds is on the
 - **Memory hygiene is best-effort.** Passman wipes the key buffers it owns. Immutable strings and provider-held key objects are outside its control and can't be wiped by the app.
 - **Clipboard clearing is best-effort.** **Clear Copied Passwords** is enabled by default and clears copied passwords after 30 seconds if the app still owns the clipboard copy. Desktop also tries to clear a still-pending copied password when the window closes or the app quits. OS clipboard history is outside Passman's control.
 - **Screenshots are blocked on Android only.**
-- **Losing every usable keyring copy locks you out of this device's sync identity and post-quantum keys.** To open the CMS vault independently, keep the matching recovery P12 and its recovery secret with your backup plan.
+- **Losing every usable keyring copy locks you out of this device's sync identity and post-quantum keys.** To open a current vault independently, keep its vault file and recovery secret.
 - **iOS is not yet supported.**
 
 ## Reporting a vulnerability

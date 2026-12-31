@@ -9,7 +9,7 @@ There is no cloud, no account server, and no telemetry. Vaults live on your devi
 ## Highlights
 
 - **Local-only by design.** No cloud service to breach, no online account to phish, no relay between your devices.
-- **One memory-hard gate.** The login password goes through Argon2id (64 MiB, t=3) to unwrap a device keyring. Device-local protection keys derive from a random 32-byte Device Master Key via HKDF. The password vault itself is a CMS envelope encrypted to a per-profile RSA-3072 recovery key. The private key lives in a recovery P12 with a random password — a 24-word English BIP39 phrase for new profiles — and a copy of that password is sealed under the device keyring. Someone holding only a copied vault file would need the recovery private key to open it. Guessing your login password against the vault file alone won't get them there.
+- **One memory-hard gate.** The login password goes through Argon2id (64 MiB, t=3) to unwrap a device keyring. Device-local protection keys derive from a random 32-byte Device Master Key via HKDF. The current vault is a CMS envelope with AES-256-GCM content and an AES-256 key-wrap recipient. The wrapping key derives from the recovery secret, a 24-word English BIP39 phrase for new profiles. The device keyring protects the local record of that secret. Someone holding only a copied vault file would need the recovery secret to open it. Guessing your login password against the vault file alone won't get them there.
 - **Post-quantum sync.** On upgraded pairings, payloads are sealed with X25519 + ML-KEM-768 (hybrid AND-construction) and signed with ML-DSA-65. Harvest-now-decrypt-later against recorded sync traffic is covered.
 - **Explicit pairing ceremony.** Scan a QR code, copy a pairing code, or compare a 25-digit safety number rendered on both screens — no trust-on-first-use. Each device saves the pairing when you confirm it on that device.
 - **Compose Multiplatform UI** shared between Android and Desktop; an iOS port is planned.
@@ -43,9 +43,9 @@ Transfers are whole-artifact — the full password vault, or complete key bundle
 - **PGP keys** — public *and secret* keyrings, matched by filename.
 - **Keystores** — keystore files, matched by filename.
 
-Device identity and recovery material is **never** synced, in either direction: `<user>.pfx` (and its `.bak` / `.lock` siblings), `keyring.pmk` / `keyring.pmk.next`, `hybrid.key`, `mldsa.key`, `portable-recovery.pmk` / `.previous`, and `<user>.recovery.p12` / `.crt`. Each device generates its own. The consequence is worth stating plainly: **a second device is not a backup.** It replicates your entries, but not the keys that unlock them on this device — back up the encrypted vault file in `database/` and the whole `keystore/<user>/` directory yourself. Keep a separate record of the recovery secret that opens that device's recovery P12.
+Device identity and recovery material is **never** synced, in either direction: `<user>.pfx` (and its `.bak` / `.lock` siblings), `keyring.pmk` / `keyring.pmk.next`, `hybrid.key`, `mldsa.key`, `portable-recovery.pmk` / `.previous`, and `<user>.recovery.p12` / `.crt`. Each device keeps its own. The consequence is worth stating plainly: **a second device is not a backup.** It replicates your entries, but not the keys that unlock them on this device — back up the encrypted vault file in `database/` and the whole `keystore/<user>/` directory yourself. Keep that device's recovery phrase or password separately. Restore `database/` and `keystore/<user>/` from the same backup.
 
-**Portable vault recovery.** Open **Settings → Portable Vault Recovery** and enter your master password. Passman shows you the paths to the vault, recovery P12 and certificate, and the recovery phrase to save outside Passman. The phrase is the P12 password — with it, the matching P12 and the encrypted vault, you can recover the passwords using standard command-line tools. Older profiles may show a recovery password instead. If you choose **Upgrade to 24-word phrase**, save the new phrase and back up the replacement P12 — the old password won't open it.
+**Portable vault recovery.** Open **Settings → Portable Vault Recovery** and enter your master password. Save the recovery phrase or password outside Passman. It opens the current vault file with OpenSSL 3.0 or newer. Older RSA vault backups still need the matching P12 and its recovery secret. If you choose **Upgrade to 24-word phrase**, save the new phrase before confirming, then back up the vault again when the upgrade finishes. Settings shows the previous recovery password separately. See [the recovery procedure](website/pages/recovery.md).
 
 Give each keyring and keystore a distinct filename. If two devices create different files called `work.pfx`, sync can replace the active copy on either device. Open **Settings → Replaced Versions** on the affected device to find the previous copy. You can restore it or enter your master password to export it. If the original path was too long to record, **Restore** is unavailable — export the copy and replace the file yourself. These preserved copies stay on that device and are excluded from sync.
 
@@ -88,7 +88,7 @@ Open **Settings → Sync Activity** to see what this device tried to sync, with 
 - Deleted entries stay deleted for 90 days (see above); deleted PGP keys and keystores still resurrect — delete those on both devices.
 - Whole-artifact transfers, no deltas.
 - Incoming PGP and keystore bundles are limited to 1,024 entries and 50 MiB of uncompressed data.
-- **The password vault at rest is classical, not post-quantum.** The CMS envelope uses RSA-3072 with PKCS#1 v1.5 padding for key transport, AES-256-CBC for the contents and SHA256withRSA for the signature. The post-quantum protection described above applies to sync traffic.
+- **Older vault copies can still use RSA.** Retained files and `.bak` can contain RSA-protected content until replaced or removed. Review retained files in **Settings → Remove older vault copies**. After conversion, going back to 1.0.7 requires a full backup made before the update.
 - Both devices must run the same build; cross-version sync is unsupported. A build old enough to predate entry history will drop the tombstone on a deleted entry and sync it back alive.
 - **PGP key algorithms are part of that.** Keys can be created with RSA (3072 or 4096 bits) or one of the
   elliptic-curve options (Ed25519 + Curve25519, NIST ECDSA + ECDH, Ed25519 + X25519, Ed448 + X448).
@@ -105,6 +105,8 @@ Open **Settings → Sync Activity** to see what this device tried to sync, with 
 ## PGP tools
 
 Open a key under **PGP Tools** and tap **Tools**. You can **Encrypt**, **Decrypt**, **Sign** or **Verify** with **Text** or **File** selected. Decrypting needs the secret key, and signing needs a secret key capable of signing.
+
+Passman 1.0.8 reads and uses version 4 ML-KEM-768+X25519 encryption subkeys. Only messages encrypted to an ML-KEM subkey have post-quantum protection. Import a key that already has such a subkey to use it. New keys and subkeys use classical algorithms, with P-384 the default for NIST key creation. **Export private key…** writes a fresh copy of the selected secret ring, still protected by its passphrase.
 
 To encrypt a message for somebody else and sign it yourself, open **their** public key, choose **Encrypt** and tick **Also sign**. Choose your signing key under **Sign with** and enter its passphrase. The recipient and signer are separate choices. After a successful **Encrypt & sign**, Passman remembers the signer for your account on this device only — that preference does not travel with the keyrings when you sync.
 

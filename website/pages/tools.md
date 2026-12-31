@@ -1,6 +1,6 @@
 # PGP & keystore tools
 
-Alongside the vault, Passman keeps your OpenPGP keys, keystores, and the tools to use them. They belong to the same profile as your password entries, with a separate sync session and per-device permission for each kind of data. Your vault is encrypted to your profile's recovery certificate.
+Alongside the vault, Passman keeps your OpenPGP keys, keystores, and the tools to use them. They belong to the same profile as your password entries, with a separate sync session and per-device permission for each kind of data.
 
 ## OpenPGP keys
 
@@ -12,15 +12,15 @@ Choose **Create key** and pick an algorithm from the list.
 | --- | --- |
 | **RSA and RSA** | The default. An RSA primary key with RSA signing and encryption subkeys, 3072 or 4096 bits. |
 | **Ed25519 and Curve25519 (legacy codepoints)** | Ed25519 signing and Curve25519 encryption using the older OpenPGP codepoints. |
-| **ECDSA and ECDH** | Signing and encryption with NIST curves. |
+| **ECDSA and ECDH** | Signing and encryption with NIST curves. P-384 is the default. P-521 and P-256 are also available. |
 | **Ed25519 and X25519** | Ed25519 signing and X25519 encryption using RFC 9580 codepoints. |
 | **Ed448 and X448** | Ed448 signing and X448 encryption using RFC 9580 codepoints. |
 
-Passman generates version 4 key packets. If you exchange keys with other OpenPGP software, check that it supports the primary key and subkey algorithms. Sync copies keyring files even when the receiving build cannot read an algorithm. That build may fail to list the key or refuse to use it. Run the same Passman version on both devices.
+Passman generates version 4 key packets. The picker flags both Ed25519 choices and P-256 as key sizes NIST is retiring. Existing keys still work. If you exchange keys with other OpenPGP software, check that it supports the primary key and subkey algorithms. Sync copies keyring files even when the receiving build cannot read an algorithm. That build may fail to list the key or refuse to use it. Run the same Passman version on both devices.
 
 **Manage a key.** With the secret key present, use **Add user ID**, **Remove user ID**, and **Revoke user ID** for identities, and **Add subkey**, **Remove**, and **Revoke** for subkeys. Open **Password** to **Change password**, or use **Delete** to delete the key. You can import public or secret rings from files. The import checks the file and rejects invalid rings and unsupported algorithms.
 
-**Share public key** re-encodes the selected public certificate for sharing without asking for a passphrase. It reads from a public ring file and strips local trust packets from the copy. **Export private key…** asks for the key's passphrase and exports the encrypted secret material.
+**Share public key** re-encodes the selected public certificate for sharing without asking for a passphrase. It reads from a public ring file and strips local trust packets from the copy. **Export private key…** asks for the key's passphrase and writes a fresh copy of only the selected secret ring, still protected by its passphrase. Passman refuses to export a ring containing an unprotected private key or subkey.
 
 **Use a key.** Open a key under **PGP Tools** and tap **Tools**. Choose **Encrypt**, **Decrypt**, **Sign**, or **Verify** with **Text** or **File** selected. Decrypting requires the secret key, and signing requires a secret key capable of signing.
 
@@ -34,6 +34,8 @@ To encrypt for someone else and sign the message yourself, open the recipient's 
 - Signing key already expired when the message was signed → “The key that signed this message had expired when it was signed.”
 - Expired signature → “This signature has expired.”
 
+Passman 1.0.8 can read and use version 4 ML-KEM-768+X25519 encryption subkeys on version 4 keys. It prefers an eligible ML-KEM subkey for new messages to that key. Only messages encrypted to an ML-KEM subkey have post-quantum protection. To use one in 1.0.8, import a key that already has it.
+
 OpenPGP encryption uses AES-256 with an integrity-protected packet. **Sign** and **Encrypt & sign** use SHA-512 for the message signature. Passman protects the secret keys it generates with AES-256 and salted, iterated SHA-256 S2K at the maximum encoded count. Imported secret rings retain their original protection.
 
 ## Keystores
@@ -42,7 +44,7 @@ Passman creates and manages PKCS#12 keystores, the `.p12` / `.pfx` files Java an
 
 Open **Keystore** and tap **Create keystore**. Give the store a password and choose an RSA key pair or an AES secret key as its first entry. Open the store with its password to see its aliases. Use **Add** and then **Add key** to add RSA or AES entries. Select an alias and open **Tools** to encrypt or decrypt text and files with either kind of key, or to sign and verify with an RSA key. **Delete** removes the alias when one is selected. With no alias selected, **Share keystore file** shares the store and **Delete** deletes it.
 
-Keystores you create with a typed password are written by the standard PKCS#12 keystore implementation, not by Passman's reduced-cost writer. That writer, PBES2 with PBKDF2-HMAC-SHA256 and AES-256-CBC at 2,048 iterations, is used only for the app's own sync identity store and for new or upgraded recovery P12s, whose passwords are generated: derived from the Device Master Key, or a randomly generated recovery phrase. A low iteration count is safe there only because those passwords cannot be guessed.
+Keystores you create with a typed password are written by the standard PKCS#12 keystore implementation, not by Passman's reduced-cost writer. The app's own sync identity store uses PBES2 with PBKDF2-HMAC-SHA256 and AES-256-CBC at 2,048 iterations, with a password derived from the Device Master Key. Legacy recovery P12 files also used this writer with generated recovery secrets.
 
 ## Syncing keys and keystores
 
