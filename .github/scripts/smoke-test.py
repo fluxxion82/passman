@@ -126,7 +126,12 @@ def add_button(nodes):
                key=lambda n: bounds(n)[3], default=None)
 
 
-def tap(expected, find, timeout=30, *, top_quarter=False, picker=False):
+def navigation_bar_top():
+    frames = re.findall(r"type=navigationBars frame=\[\d+,(\d+)\]\[\d+,\d+\] visible=true", shell("dumpsys", "window"))
+    return min((int(top) for top in frames), default=None)
+
+
+def tap(expected, find, timeout=30, *, picker=False):
     # The form can still be scrolling after the keyboard disappears.
     previous = None
 
@@ -141,9 +146,11 @@ def tap(expected, find, timeout=30, *, top_quarter=False, picker=False):
 
     node = wait(expected, stable, timeout)
     x, y = centre(node)
-    if top_quarter:
-        # The three-button navigation bar overlaps the centre of the add button.
-        y = (bounds(node)[1] + y) // 2
+    # The app draws behind the three-button navigation bar, which takes the taps that land on it.
+    limit = navigation_bar_top()
+    top = bounds(node)[1]
+    if limit is not None and top < limit < bounds(node)[3]:
+        y = (top + limit) // 2
     shell("input", "tap", str(x), str(y))
 
 
@@ -213,7 +220,7 @@ def import_pgp_key(kind):
     path = f"/sdcard/Download/{name}"
     adb("push", str(PGP_KEYS / name), path)
     shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", f"file://{path}")
-    tap("PGP add button", add_button, top_quarter=True)
+    tap("PGP add button", add_button)
     tap_text("Import")
 
     def document(nodes):
@@ -307,7 +314,7 @@ def pgp_smoke():
         hide_keyboard()
         # The published RFC test key has no passphrase and no classical encryption subkey.
         execute_pgp("Decrypt")
-        ui("decrypted PGP message", lambda nodes: text(nodes, "Output") and text(nodes, PGP_MESSAGE))
+        ui("decrypted PGP message", scroll_to(lambda nodes: text(nodes, "Output") and text(nodes, PGP_MESSAGE)))
 
 
 def smoke():
@@ -332,7 +339,7 @@ def smoke():
         home()
 
     with step("Save entry"):
-        tap("unlabelled add button", add_button, top_quarter=True)
+        tap("unlabelled add button", add_button)
         ui("Add and Add field", lambda nodes: text(nodes, "Add") and text(nodes, "Add field"))
         fill("Name", ENTRY)
         fill("Username", LOGIN)
