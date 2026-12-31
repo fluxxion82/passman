@@ -146,7 +146,8 @@ class TrustedDevicesViewModel(
 
     val pairAddress = MutableStateFlow("")
     val pairName = MutableStateFlow("")
-    private var pairNamePrefilled = false
+    private val _rePairing = MutableStateFlow<String?>(null)
+    val rePairing: StateFlow<String?> = _rePairing.asStateFlow()
 
     /** The rows the user compared on both screens, reset on every new ceremony. */
     private val _comparedRows = MutableStateFlow<Set<Int>>(emptySet())
@@ -257,7 +258,7 @@ class TrustedDevicesViewModel(
                         // moved on, a failed proof that could still replace their state would let
                         // the same attacker wipe a live compare card at will.
                         is QrPairingEvent.ProofFailed -> {
-                            if (pairingState.value !is PairingState.ShowingQr) return@collect
+                            val showing = pairingState.value as? PairingState.ShowingQr ?: return@collect
                             // The session deliberately keeps the nonce armed through a failed proof
                             // so an honest peer can retry against the code still on screen. This
                             // failure just took that code off screen, so the retry window closed
@@ -272,10 +273,12 @@ class TrustedDevicesViewModel(
                             // Re-read after the suspension for the same reason the guard above
                             // exists: the failure only speaks for the code the user was looking at,
                             // and they may have turned away from it while the clear was in flight.
-                            if (pairingState.value !is PairingState.ShowingQr) return@collect
+                            // A re-pair can already be showing a fresh code for another device.
+                            if (pairingState.value !== showing) return@collect
+                            clearPrefilledPairName()
                             pairingState.value = PairingState.Failed(
-                                "QR pairing failed verification (attempt from ${event.peerAddress}) — " +
-                                    "reshow the QR and scan again, or enter the peer's address manually.",
+                                "QR pairing failed verification (attempt from ${event.peerAddress}). " +
+                                    "Show the QR again and scan the new code.",
                             )
                         }
                     }
@@ -373,6 +376,7 @@ class TrustedDevicesViewModel(
             true
         }
         is Outcome.Error -> {
+            clearPrefilledPairName()
             pairingState.value = PairingState.Failed(outcome.message)
             false
         }
@@ -411,12 +415,12 @@ class TrustedDevicesViewModel(
     }
 
     fun onPairNameChanged(value: String) {
-        pairNamePrefilled = false
+        _rePairing.value = null
         pairName.value = value
     }
 
     private fun clearPrefilledPairName() {
-        if (pairNamePrefilled) onPairNameChanged("")
+        if (_rePairing.value != null) onPairNameChanged("")
     }
 
     fun onSafetyNumberRowComparedChanged(row: Int, compared: Boolean) {
@@ -464,11 +468,15 @@ class TrustedDevicesViewModel(
     fun onShowQrClick() {
         if (ceremonyJob?.isActive == true) return
         clearPrefilledPairName()
+        showFreshPairingQr()
+    }
+
+    private fun showFreshPairingQr() {
         _entryMode.value = PairingEntryMode.QR
         val abandoned = pairingState.value is PairingState.CompareSafetyNumber
         ceremonyJob = viewModelScope.launch {
             // Answer the click before anything that suspends. Discarding the abandoned exchange,
-            // restarting the listener and building the code all take time, the guard above drops
+            // restarting the listener and building the code all take time, the caller's guard drops
             // every re-tap for the whole of it, and until one of them publishes something the screen
             // still shows the card the user just tapped away from — a tap that did nothing, as far
             // as they can tell. QR-mode [PairingState.Idle] is the code's own card with a spinner
@@ -660,7 +668,7 @@ class TrustedDevicesViewModel(
                 is Outcome.Success -> {
                     pairingState.value = PairingState.Confirmed(outcome.value.name)
                     pairAddress.value = ""
-                    pairName.value = ""
+                    onPairNameChanged("")
                     _comparedRows.value = emptySet()
                     restartPairingListener()
                 }
@@ -715,9 +723,9 @@ class TrustedDevicesViewModel(
         // A dropped re-pair must not leave its name or address on another peer's pairing.
         if (ceremonyJob?.isActive == true) return
         pairAddress.value = device.lastHost
-        pairNamePrefilled = true
         pairName.value = device.name
-        onBeginPairingClick()
+        _rePairing.value = device.name
+        showFreshPairingQr()
     }
 
     fun onRemoveDevice(name: String) {

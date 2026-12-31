@@ -52,6 +52,7 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,6 +60,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -66,6 +69,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
+import kotlin.math.roundToInt
 import kotlin.time.Instant
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.number
@@ -79,6 +83,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
     val localAddresses by presenter.localAddresses.collectAsState()
     val pairAddress by presenter.pairAddress.collectAsState()
     val pairName by presenter.pairName.collectAsState()
+    val rePairing by presenter.rePairing.collectAsState()
     val comparedRows by presenter.comparedRows.collectAsState()
     val pairingState by presenter.pairingState.collectAsState()
     val entryMode by presenter.entryMode.collectAsState()
@@ -114,6 +119,12 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
     }
 
     val scroll = rememberScrollState()
+    // Upgrade and Re-verify sit in the device list, above the code they put up. Scroll the pairing
+    // section to the top, or the tap can look like it did nothing.
+    var pairingSectionTop by remember { mutableStateOf(0) }
+    LaunchedEffect(rePairing) {
+        if (rePairing != null) scroll.animateScrollTo(pairingSectionTop)
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -168,6 +179,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
 
         Text(
             text = "Pair a device",
+            modifier = Modifier.onPlaced { pairingSectionTop = it.positionInParent().y.roundToInt() },
             fontWeight = FontWeight.SemiBold,
             fontSize = 18.sp,
         )
@@ -185,6 +197,8 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
                 PairingEntryMode.QR -> PairingQrCard(
                     code = null,
                     status = "Preparing code…",
+                    rePairing = rePairing,
+                    onStopRePairing = presenter::onCancelPairingClick,
                     onScanClick = { showScanner = true },
                     onEnterManualMode = presenter::onEnterManualMode,
                 )
@@ -205,6 +219,8 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
                 PairingEntryMode.QR -> PairingQrCard(
                     code = state.code,
                     status = null,
+                    rePairing = rePairing,
+                    onStopRePairing = presenter::onCancelPairingClick,
                     onScanClick = { showScanner = true },
                     onEnterManualMode = presenter::onEnterManualMode,
                     onCopy = presenter::onCopyCodeClick,
@@ -226,6 +242,8 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
                 PairingEntryMode.QR -> PairingQrCard(
                     code = null,
                     status = "Contacting peer…",
+                    rePairing = rePairing,
+                    onStopRePairing = presenter::onCancelPairingClick,
                     onScanClick = { showScanner = true },
                     onEnterManualMode = presenter::onEnterManualMode,
                     onCancel = presenter::onCancelPairingClick,
@@ -427,6 +445,8 @@ private fun PairingQrCard(
     status: String?,
     onScanClick: () -> Unit,
     onEnterManualMode: () -> Unit,
+    onStopRePairing: () -> Unit,
+    rePairing: String? = null,
     onCopy: () -> Unit = {},
     onCancel: (() -> Unit)? = null,
 ) {
@@ -439,6 +459,19 @@ private fun PairingQrCard(
             // Names the card, not its contents: it heads a spinner as often as a code, and a header
             // promising a code over an empty square is a header that lied.
             Text(text = "Pair with this device", fontWeight = FontWeight.SemiBold)
+            if (rePairing != null) {
+                Text(
+                    text = "Pairing again with \"$rePairing\". Scan this code on that device, " +
+                        "or scan or paste its code here.",
+                )
+                if (onCancel == null) {
+                    PassmanSecondaryButton(
+                        text = "Stop re-pairing",
+                        onClick = onStopRePairing,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
             // Padding sits outside the aspect ratio so the square is the drawn code, not the code
             // plus its inset. Capped and centred because a full-width QR on a desktop window is a
             // wall of black-and-white that no camera needs and no layout wants.
