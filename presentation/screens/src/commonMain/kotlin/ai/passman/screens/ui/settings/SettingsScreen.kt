@@ -3,6 +3,7 @@ package ai.passman.screens.ui.settings
 import ai.passman.design.dialog.MasterPasswordDialog
 import ai.passman.design.settings.SettingsContent
 import ai.passman.screens.ui.PreservedCopiesRoute
+import ai.passman.screens.ui.Settings
 import ai.passman.screens.ui.SyncActivityRoute
 import ai.passman.screens.ui.TransferPasswords
 import ai.passman.screens.ui.TrustedDevicesRoute
@@ -27,6 +28,7 @@ import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.navigation.NavController
+import androidx.navigation.NavDestination.Companion.hasRoute
 import kotlinx.coroutines.flow.receiveAsFlow
 
 @Composable
@@ -36,8 +38,15 @@ fun SettingsScreen(
     snackbarHostState: SnackbarHostState,
     onThemeModeChanged: (ThemeMode) -> Unit,
 ) {
-    DisposableEffect(presenter) {
-        onDispose { presenter.onPortableVaultDialogDismissed() }
+    DisposableEffect(navController, presenter) {
+        val listener = NavController.OnDestinationChangedListener { _, destination, _ ->
+            if (!destination.hasRoute(Settings::class)) presenter.onSettingsLeft()
+        }
+        navController.addOnDestinationChangedListener(listener)
+        onDispose {
+            navController.removeOnDestinationChangedListener(listener)
+            presenter.onSettingsDisposed()
+        }
     }
     val uriHandler = LocalUriHandler.current
     val scope = rememberCoroutineScope()

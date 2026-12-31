@@ -6,5 +6,5 @@ import ai.passman.domain.settings.model.OlderVaultCopy
 
 interface OlderVaultCopiesRepository {
     suspend fun list(): Outcome<OlderVaultCopies>
-    suspend fun remove(review: OlderVaultCopies): Outcome<List<OlderVaultCopy>>
+    suspend fun remove(review: OlderVaultCopies, chosen: Set<String>): Outcome<List<OlderVaultCopy>>
 }

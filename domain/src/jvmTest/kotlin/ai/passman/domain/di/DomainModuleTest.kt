@@ -33,7 +33,10 @@ class DomainModuleTest {
                     single<OlderVaultCopiesRepository> {
                         object : OlderVaultCopiesRepository {
                             override suspend fun list(): Outcome<OlderVaultCopies> = error("unexpected review")
-                            override suspend fun remove(review: OlderVaultCopies): Outcome<List<OlderVaultCopy>> =
+                            override suspend fun remove(
+                                review: OlderVaultCopies,
+                                chosen: Set<String>,
+                            ): Outcome<List<OlderVaultCopy>> =
                                 error("unexpected removal")
                         }
                     }

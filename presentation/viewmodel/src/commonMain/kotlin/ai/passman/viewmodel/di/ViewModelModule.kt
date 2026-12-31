@@ -29,7 +29,9 @@ import org.koin.dsl.module
 
 val viewModelModule = module {
     viewModel { SplashViewModel() }
-    viewModel { SessionLockViewModel(recordUserActivity = get(), observeSessionLock = get()) }
+    viewModel {
+        SessionLockViewModel(recordUserActivity = get(), observeSessionLock = get(), observeRemovalInterruptions = get())
+    }
     viewModel {
         LoginViewModel(
             loginUser = get(),

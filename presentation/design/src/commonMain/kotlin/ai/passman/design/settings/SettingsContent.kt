@@ -12,12 +12,14 @@ import ai.passman.domain.user.models.BiometricAvailability
 import ai.passman.domain.user.models.BiometricUnlockState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import ai.passman.design.core.PasswordVisibilityToggle
 import ai.passman.design.core.button.PassmanPrimaryButton
 import ai.passman.design.core.formKeyboardNavigation
 import ai.passman.design.util.recoveryFilesAreAppPrivate
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.TextField
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -33,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.Painter
@@ -105,7 +108,7 @@ fun SettingsContent(
     removingOlderVaultCopies: Boolean = false,
     olderVaultCopiesError: String? = null,
     onOlderVaultCopiesClick: () -> Unit = {},
-    onOlderVaultCopiesConfirmed: () -> Unit = {},
+    onOlderVaultCopiesConfirmed: (Set<String>) -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -397,10 +400,12 @@ private fun OlderVaultCopiesDialog(
     files: List<OlderVaultCopy>,
     busy: Boolean,
     error: String?,
-    onConfirm: () -> Unit,
+    onConfirm: (Set<String>) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val marked = files.filter { it.status == OlderVaultCopyStatus.Ready }
+    var chosen by remember(files) { mutableStateOf(emptySet<String>()) }
+    val marked = files.filter { it.isMarkedForRemoval(chosen) }
+    val canChoose = files.any { it.status == OlderVaultCopyStatus.HasOwnEntries }
     val ready = marked.isNotEmpty()
     val extras = marked.sumOf { it.extraEntryCount?.toLong() ?: 0L }
     Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
@@ -415,7 +420,7 @@ private fun OlderVaultCopiesDialog(
                     Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         if (files.isEmpty()) Text("No older vault copies found.")
-                        if (ready) {
+                        if (ready || canChoose) {
                             Text("Only files marked for removal will be deleted. This cannot be undone.")
                             Spacer(Modifier.height(8.dp))
                         }
@@ -433,21 +438,42 @@ private fun OlderVaultCopiesDialog(
                                 else -> "$count entries"
                             }
                             Text("$date · $entries", style = MaterialTheme.typography.bodySmall)
+                            val selected = file.name in chosen
+                            val status = if (file.status == OlderVaultCopyStatus.HasOwnEntries && selected) {
+                                OlderVaultCopyStatus.Ready
+                            } else file.status
                             val extra = file.extraEntryCount ?: 0
-                            if (extra > 0) {
+                            val detail = if (extra > 0 && status != OlderVaultCopyStatus.Removed) {
                                 val label = if (extra == 1) "1 entry" else "$extra entries"
-                                Text("Has $label that your current vault does not have", fontWeight = FontWeight.Bold)
+                                ", has $label your current vault does not have"
+                            } else ""
+                            Text(status.label() + detail, fontWeight = FontWeight.Bold)
+                            if (file.status == OlderVaultCopyStatus.HasOwnEntries) {
+                                Row(
+                                    modifier = Modifier.toggleable(
+                                        value = selected,
+                                        role = Role.Checkbox,
+                                        onValueChange = { checked ->
+                                            chosen = if (checked) chosen + file.name else chosen - file.name
+                                        },
+                                    ),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Checkbox(checked = selected, onCheckedChange = null)
+                                    Text("Remove ${file.name}")
+                                }
                             }
-                            Text(file.status.label(), fontWeight = FontWeight.Bold)
                         }
                         if (ready) {
                             Spacer(Modifier.height(16.dp))
-                            val label = when (extras) {
-                                0L -> "Remove marked copies"
-                                1L -> "Remove copies and their 1 extra entry"
-                                else -> "Remove copies and their $extras extra entries"
+                            val fileCount = if (marked.size == 1) "1 file" else "${marked.size} files"
+                            val entryCount = if (extras == 1L) "1 entry" else "$extras entries"
+                            val label = if (extras == 0L) {
+                                "Remove $fileCount (0 entries lost)"
+                            } else {
+                                "Remove $fileCount and lose $entryCount for good"
                             }
-                            PassmanPrimaryButton(onClick = onConfirm) {
+                            PassmanPrimaryButton(onClick = { onConfirm(chosen) }) {
                                 Text(label, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                             }
                         }
@@ -474,7 +500,8 @@ private fun OlderVaultFormat.label() = when (this) {
 
 private fun OlderVaultCopyStatus.label() = when (this) {
     OlderVaultCopyStatus.Ready -> "Marked for removal"
-    OlderVaultCopyStatus.Unreadable -> "Kept, not readable by this account"
+    OlderVaultCopyStatus.HasOwnEntries -> "Kept"
+    OlderVaultCopyStatus.Unreadable -> "Kept, could not be opened. It may belong to another account, or its key file is missing."
     OlderVaultCopyStatus.Unsafe -> "Kept, could not safely read this file"
     OlderVaultCopyStatus.UnrecognizedName -> "Kept, could not verify the file name"
     OlderVaultCopyStatus.InvalidContents -> "Kept, could not read the password list"

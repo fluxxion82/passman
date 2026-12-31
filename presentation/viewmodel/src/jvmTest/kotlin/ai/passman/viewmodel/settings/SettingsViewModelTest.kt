@@ -8,6 +8,7 @@ import ai.passman.domain.settings.GetPortableVaultAccess
 import ai.passman.domain.settings.GetThemeMode
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.ListOlderVaultCopies
+import ai.passman.domain.settings.ObserveVaultCopyRemovalInterruptions
 import ai.passman.domain.settings.RemoveOlderVaultCopies
 import ai.passman.domain.settings.SetClipboardExpiry
 import ai.passman.domain.settings.SetThemeMode
@@ -23,6 +24,7 @@ import ai.passman.domain.settings.model.PortableVaultStatus
 import ai.passman.domain.settings.model.PortableVaultUpgradeProposal
 import ai.passman.domain.settings.model.ThemeMode
 import ai.passman.domain.settings.repository.ClipboardPreferences
+import ai.passman.domain.settings.repository.OlderVaultCopiesRepository
 import ai.passman.domain.settings.repository.PortableVaultRepository
 import ai.passman.domain.settings.repository.ThemePreferences
 import ai.passman.domain.user.ChangeUserPassword
@@ -37,6 +39,8 @@ import ai.passman.domain.user.ValidateSignUpCredentials
 import ai.passman.domain.user.exception.AuthFailure
 import ai.passman.domain.user.lock.InMemorySessionLockPersistence
 import ai.passman.domain.user.lock.ObserveSessionLock
+import ai.passman.domain.user.lock.RecordUserActivity
+import ai.passman.domain.user.lock.UserActivityClock
 import ai.passman.domain.user.models.BiometricAvailability
 import ai.passman.domain.user.models.BiometricUnlockState
 import ai.passman.domain.user.repository.BiometricUnlockRepository
@@ -44,6 +48,7 @@ import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import ai.passman.domain.user.repository.UserRepository
+import ai.passman.viewmodel.lock.SessionLockViewModel
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -57,7 +62,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -433,7 +440,7 @@ class SettingsViewModelTest {
         val remove = mockk<RemoveOlderVaultCopies>()
         val results = listOf(olderCopy.copy(status = OlderVaultCopyStatus.Changed))
         coEvery { list.invoke() } returns Outcome.Success(review)
-        coEvery { remove.invoke(review) } returns Outcome.Success(results)
+        coEvery { remove.invoke(review, emptySet()) } returns Outcome.Success(results)
         val vm = newVm(AcceptingUserRepository, listOlderVaultCopies = list, removeOlderVaultCopies = remove)
         vm.onOlderVaultCopiesClicked()
         vm.onRecoveryPasswordEntered("wrong")
@@ -446,14 +453,49 @@ class SettingsViewModelTest {
         runCurrent()
         assertEquals(review.files, vm.olderVaultCopies.value)
         assertNull(vm.portableVaultAccess.value)
-        coVerify(exactly = 0) { remove.invoke(any()) }
+        coVerify(exactly = 0) { remove.invoke(any(), any()) }
         vm.onOlderVaultCopiesConfirmed()
         vm.onOlderVaultCopiesConfirmed()
         runCurrent()
         assertEquals(results, vm.olderVaultCopies.value)
         vm.onOlderVaultCopiesConfirmed()
         runCurrent()
-        coVerify(exactly = 1) { remove.invoke(review) }
+        coVerify(exactly = 1) { remove.invoke(review, emptySet()) }
+    }
+
+    @Test
+    fun `leaving Settings or locking interrupts removal and reports it beyond the screen`() = runTest {
+        for (lock in listOf(false, true)) {
+            val notices = ObserveVaultCopyRemovalInterruptions()
+            var stopped = false
+            val repository = object : OlderVaultCopiesRepository {
+                override suspend fun list(): Outcome<OlderVaultCopies> = Outcome.Success(review)
+                override suspend fun remove(review: OlderVaultCopies, chosen: Set<String>): Outcome<List<OlderVaultCopy>> {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        stopped = true
+                    }
+                }
+            }
+            val vm = newVm(
+                AcceptingUserRepository,
+                listOlderVaultCopies = ListOlderVaultCopies(repository),
+                removeOlderVaultCopies = RemoveOlderVaultCopies(repository, notices),
+            )
+            vm.onOlderVaultCopiesClicked()
+            vm.onRecoveryPasswordEntered(MASTER_PASSWORD)
+            runCurrent()
+            vm.onOlderVaultCopiesConfirmed()
+            runCurrent()
+            assertTrue(vm.removingOlderVaultCopies.value)
+            if (lock) sessionLock.update() else vm.onSettingsLeft()
+            runCurrent()
+            assertTrue(stopped)
+            assertNull(vm.olderVaultCopies.value)
+            val root = SessionLockViewModel(RecordUserActivity(UserActivityClock()), ObserveSessionLock(sessionLock), notices)
+            assertEquals("Removing copies was interrupted. Check the list again.", root.removalInterruptions.first())
+        }
     }
 
     @Test
@@ -461,7 +503,7 @@ class SettingsViewModelTest {
         val list = mockk<ListOlderVaultCopies>()
         val remove = mockk<RemoveOlderVaultCopies>()
         coEvery { list.invoke() } returns Outcome.Success(review)
-        coEvery { remove.invoke(review) } returns Outcome.Error("Could not lock the vault.", TestFailure)
+        coEvery { remove.invoke(review, emptySet()) } returns Outcome.Error("Could not lock the vault.", TestFailure)
         val vm = newVm(AcceptingUserRepository, listOlderVaultCopies = list, removeOlderVaultCopies = remove)
         vm.onOlderVaultCopiesClicked()
         vm.onRecoveryPasswordEntered(MASTER_PASSWORD)
@@ -472,7 +514,7 @@ class SettingsViewModelTest {
         assertEquals(OlderVaultCopyStatus.Kept, vm.olderVaultCopies.value?.single()?.status)
         vm.onOlderVaultCopiesConfirmed()
         runCurrent()
-        coVerify(exactly = 1) { remove.invoke(review) }
+        coVerify(exactly = 1) { remove.invoke(review, emptySet()) }
     }
 
     @Test
@@ -492,7 +534,7 @@ class SettingsViewModelTest {
             vm.onOlderVaultCopiesConfirmed()
             runCurrent()
         }
-        coVerify(exactly = 0) { remove.invoke(any()) }
+        coVerify(exactly = 0) { remove.invoke(any(), any()) }
     }
 
     @Test

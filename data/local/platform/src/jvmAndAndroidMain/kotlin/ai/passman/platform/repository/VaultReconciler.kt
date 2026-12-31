@@ -254,11 +254,8 @@ internal class VaultReconciler(
     private suspend fun subsumedByLiveVault(claimed: File, userName: String): Boolean {
         val staged = entriesOf(claimed.readBytes())
         if (staged.isEmpty()) return true
-        val live = entriesOf(passwordDatabaseStorage.read(userName)).associateBy { it.uuid }
-        return staged.all { entry ->
-            val local = live[entry.uuid] ?: return@all false
-            mergeEntry(local, entry).copy(id = local.id) == local
-        }
+        val live = LiveVaultEntries(entriesOf(passwordDatabaseStorage.read(userName)))
+        return live.countUncovered(staged) == 0
     }
 
     private suspend fun prepareReplacement(

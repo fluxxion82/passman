@@ -11,27 +11,34 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.password.model.PasswordEntry
 import ai.passman.domain.settings.ListOlderVaultCopies
+import ai.passman.domain.settings.ObserveVaultCopyRemovalInterruptions
 import ai.passman.domain.settings.RemoveOlderVaultCopies
 import ai.passman.domain.settings.model.OlderVaultCopies
 import ai.passman.domain.settings.model.OlderVaultCopy
 import ai.passman.domain.settings.model.OlderVaultCopyStatus
 import ai.passman.domain.settings.model.OlderVaultFormat
+import ai.passman.domain.settings.model.ReconcileAction
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import ai.passman.platform.crypto.JvmSecureRandomService
 import ai.passman.platform.crypto.JvmSha256Service
 import ai.passman.platform.repository.PasswordEntryIdentity
+import ai.passman.platform.repository.VaultReconciler
+import ai.passman.platform.repository.VaultStaging
 import ai.passman.platform.repository.tombstoned
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.platform.storage.VaultCopy
+import ai.passman.platform.vault.CmsKekVaultCodec
 import ai.passman.platform.vault.JvmPortableCmsVaultFormat
 import ai.passman.platform.vault.LegacyVaultWriter
 import ai.passman.repo.Platform
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.VAULT_SESSION_HANDLE
 import java.io.File
+import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.StandardOpenOption
 import java.security.KeyPairGenerator
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -43,6 +50,9 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import org.koin.core.context.startKoin
@@ -69,7 +79,8 @@ class JvmOlderVaultCopiesRepositoryTest {
         preferences, recovery, storage, cipher, defaultContextFacade(), identityForMerge,
     )
     private val list = ListOlderVaultCopies(repository)
-    private val remove = RemoveOlderVaultCopies(repository)
+    private val interruptions = ObserveVaultCopyRemovalInterruptions()
+    private val remove = RemoveOlderVaultCopies(repository, interruptions)
     private val live = File(root, "database/${user.hashCode()}_encrypted_passman.database")
     private val backup = File(live.path + ".bak")
     private val entries = "[]".encodeToByteArray()
@@ -101,8 +112,8 @@ class JvmOlderVaultCopiesRepositoryTest {
 
     private suspend fun review() = assertIs<Outcome.Success<OlderVaultCopies>>(list()).value
 
-    private suspend fun confirm(review: OlderVaultCopies) =
-        assertIs<Outcome.Success<List<OlderVaultCopy>>>(remove(review)).value.associateBy { it.name }
+    private suspend fun confirm(review: OlderVaultCopies, chosen: Set<String> = emptySet()) =
+        assertIs<Outcome.Success<List<OlderVaultCopy>>>(remove(review, chosen)).value.associateBy { it.name }
 
     private val mail = PasswordEntry(
         id = "1",
@@ -141,16 +152,17 @@ class JvmOlderVaultCopiesRepositoryTest {
         for (secret in listOf(mail.entryName, mail.username, mail.password)) {
             assertFalse(secret in review.files.toString())
         }
-        assertEquals(OlderVaultCopyStatus.Removed, confirm(review)[extra.name]?.status)
+        assertEquals(OlderVaultCopyStatus.Removed, confirm(review, setOf(extra.name))[extra.name]?.status)
     }
 
     @Test
-    fun `an entry deleted later is extra and a deletion marker in a copy is not an entry`() = runTest {
+    fun `a winning live deletion covers the old entry and deletion markers in a copy are not entries`() = runTest {
         writeLive(mail, bank.tombstoned(5))
         keep(mail.tombstoned(4), bank)
         val item = review().files.single()
         assertEquals(1, item.entryCount)
-        assertEquals(1, item.extraEntryCount)
+        assertEquals(0, item.extraEntryCount)
+        assertEquals(OlderVaultCopyStatus.Ready, item.status)
     }
 
     @Test
@@ -198,6 +210,184 @@ class JvmOlderVaultCopiesRepositoryTest {
     }
 
     @Test
+    fun `no copies needs neither a recovery record nor a current vault nor a working lock`() = runTest {
+        assertTrue(File(root, "database/vault.lock").mkdir())
+        assertTrue(review().files.isEmpty())
+        assertFalse(live.exists())
+        assertFalse(File(root, "keystore/$user/portable-recovery.pmk").exists())
+    }
+
+    @Test
+    fun `a linked vault directory cannot authorize removal`() = runTest {
+        createLive()
+        val file = keep(mail)
+        val directory = live.parentFile
+        val moved = File(root, "moved")
+        assertTrue(directory.renameTo(moved))
+        Files.createSymbolicLink(directory.toPath(), moved.toPath())
+        try {
+            assertEquals(
+                "This storage does not allow safe removal. All copies were kept.",
+                assertIs<Outcome.Error>(list()).message,
+            )
+            assertTrue(file.exists())
+        } finally {
+            Files.delete(directory.toPath())
+        }
+    }
+
+    @Test
+    fun `a newer password needs its own consent even beside another explicitly chosen copy`() = runTest {
+        writeLive(mail)
+        val newer = keep(mail.copy(password = "other-password", dateCreated = 2))
+        val extra = keep(bank)
+        val same = keep(mail)
+        val review = review()
+        val item = review.files.single { it.name == newer.name }
+        assertEquals(OlderVaultCopyStatus.HasOwnEntries, item.status)
+        assertEquals(1, item.extraEntryCount)
+        val result = confirm(review, setOf(extra.name))
+        assertEquals(OlderVaultCopyStatus.Kept, result[newer.name]?.status)
+        assertTrue(newer.exists())
+        assertFalse(extra.exists())
+        assertFalse(same.exists())
+    }
+
+    @Test
+    fun `twins in a copy are compared separately and all live twins remain available`() = runTest {
+        val first = mail.copy(uuid = "", createdAt = 1)
+        val newer = first.copy(id = "2", password = "other-password", dateCreated = 3)
+        writeLive(first)
+        val file = keep(newer, first)
+        val item = review().files.single()
+        assertEquals(2, item.entryCount)
+        assertEquals(1, item.extraEntryCount)
+        assertEquals(OlderVaultCopyStatus.HasOwnEntries, item.status)
+        writeLive(newer)
+        assertEquals(1, review().files.single { it.name == file.name }.extraEntryCount)
+        writeLive(newer, first)
+        assertEquals(0, review().files.single { it.name == file.name }.extraEntryCount)
+    }
+
+    @Test
+    fun `even explicit consent expires when another password in the copy would win a merge`() = runTest {
+        val newer = mail.copy(password = "replacement", dateCreated = 3, createdAt = 1)
+        writeLive(newer)
+        val file = keep(newer, bank)
+        val unchosen = keep(bank, newer)
+        val review = review()
+        assertTrue(review.files.all { it.extraEntryCount == 1 })
+        writeLive(mail)
+        val results = confirm(review, setOf(file.name))
+        for (copy in listOf(file, unchosen)) {
+            val result = results.getValue(copy.name)
+            assertEquals(OlderVaultCopyStatus.Changed, result.status)
+            assertEquals(2, result.extraEntryCount)
+            assertTrue(copy.exists())
+        }
+    }
+
+    @Test
+    fun `a copy opening only with the previous password is reviewed and kept by default`() = runTest {
+        val writer = LegacyVaultWriter(root, user)
+        val password = writer.install(1, key)
+        writeLive(mail)
+        val old = format.seal(user, json(bank), key)
+        val file = retain(old, VaultCopy.Unreadable)
+        val upgrade = RecoveryUpgrade(recovery, format, storage)
+        val proposal = upgrade.propose(user, key)
+        upgrade.commit(user, key, proposal)
+        assertEquals(CmsKekVaultCodec.Refused.KeyUnwrapFailed, CmsKekVaultCodec.open(old, listOf(proposal.phrase)))
+        assertIs<CmsKekVaultCodec.Opened>(CmsKekVaultCodec.open(old, listOf(password))).plaintext.fill(0)
+        val review = review()
+        assertEquals(OlderVaultCopyStatus.HasOwnEntries, review.files.single().status)
+        assertEquals(OlderVaultCopyStatus.Kept, confirm(review)[file.name]?.status)
+        assertContentEquals(old, file.readBytes())
+    }
+
+    @Test
+    fun `an RSA vault displaced by Overwrite survives a save and default removal`() = runTest {
+        val writer = LegacyVaultWriter(root, user)
+        writer.install(1, key)
+        val rsa = writer.seal(json(mail))
+        storage.create(user, rsa)
+        val tmp = File(root, "database/tmp").apply { mkdirs() }
+        File(tmp, VaultStaging.INBOUND_VAULT).writeBytes(cipher.encryptVault(json(bank), key))
+        val reconciler = VaultReconciler(
+            storage, preferences, cipher, identityForMerge, tmp.absolutePath,
+            sessionKey = { key }, legacyKeyHandle = { { null } }, portableVaultFormat = format,
+        )
+        assertIs<Outcome.Success<Unit>>(reconciler.executeReconcileAction(ReconcileAction.Overwrite))
+        writeLive(bank.copy(notes = "saved"))
+        assertFalse(backup.readBytes().contentEquals(rsa))
+        val redundant = keep(bank)
+        val review = review()
+        val displaced = review.files.single { it.format == OlderVaultFormat.PortableRsa }
+        assertEquals(OlderVaultCopyStatus.HasOwnEntries, displaced.status)
+        assertEquals(1, displaced.extraEntryCount)
+        assertEquals(OlderVaultCopyStatus.Kept, confirm(review)[displaced.name]?.status)
+        assertContentEquals(rsa, File(live.parentFile, displaced.name).readBytes())
+        assertFalse(redundant.exists())
+    }
+
+    @Test
+    fun `explicit choices cannot authorize hard links to the live file or backup`() = runTest {
+        val current = createLive()
+        val other = format.seal(user, json(bank), key)
+        backup.writeBytes(other)
+        val first = retain(current)
+        val second = retain(other, VaultCopy.Unreadable)
+        val before = review()
+        assertEquals(OlderVaultCopyStatus.HasOwnEntries, before.files.single { it.name == second.name }.status)
+        for ((file, target) in listOf(first to live, second to backup)) {
+            assertTrue(file.delete())
+            Files.createLink(file.toPath(), target.toPath())
+        }
+        val results = confirm(before, setOf(first.name, second.name))
+        for (file in listOf(first, second)) {
+            assertEquals(OlderVaultCopyStatus.Unsafe, results[file.name]?.status)
+            assertTrue(file.exists())
+        }
+        val refreshed = review()
+        assertEquals(2, refreshed.files.size)
+        assertTrue(refreshed.files.all { it.status == OlderVaultCopyStatus.Unsafe })
+        assertContentEquals(current, live.readBytes())
+        assertContentEquals(other, backup.readBytes())
+    }
+
+    @Test
+    fun `destroying the session after the first deletion stops removal and reports it`() = interruptedRemoval(true)
+
+    @Test
+    fun `cancelling the job after the first deletion stops removal and reports it`() = interruptedRemoval(false)
+
+    private fun interruptedRemoval(destroySession: Boolean) = runTest {
+        createLive()
+        val files = listOf(keep(), retain(cipher.encryptVault(entries, key)))
+            .sortedBy { it.name }
+        val remaining = files.last().readBytes()
+        var deletions = 0
+        val job = launch {
+            val removal = coroutineContext.job
+            val repo = JvmOlderVaultCopiesRepository(
+                preferences, recovery, storage, cipher, defaultContextFacade(), identityForMerge,
+                afterDelete = {
+                    deletions++
+                    if (destroySession) session.destroy() else removal.cancel()
+                },
+            )
+            val review = assertIs<Outcome.Success<OlderVaultCopies>>(repo.list()).value
+            RemoveOlderVaultCopies(repo, interruptions)(review, emptySet())
+        }
+        job.join()
+        assertTrue(job.isCancelled)
+        assertEquals(1, deletions)
+        assertFalse(files.first().exists())
+        assertContentEquals(remaining, files.last().readBytes())
+        assertEquals("Removing copies was interrupted. Check the list again.", interruptions().first())
+    }
+
+    @Test
     fun `confirmation removes only the reviewed readable files and leaves the profile intact`() = runTest {
         val writer = LegacyVaultWriter(root, user)
         writer.install(1, key)
@@ -233,7 +423,7 @@ class JvmOlderVaultCopiesRepositoryTest {
         }
         assertTrue(late.exists())
         first.writeBytes(rsa)
-        assertIs<Outcome.Error>(remove(review))
+        assertIs<Outcome.Error>(remove(review, emptySet()))
         assertContentEquals(rsa, first.readBytes())
         assertContentEquals(current, live.readBytes())
         assertContentEquals(rsa, backup.readBytes())
@@ -303,7 +493,7 @@ class JvmOlderVaultCopiesRepositoryTest {
             val review = assertIs<Outcome.Success<OlderVaultCopies>>(repo.list()).value
             assertEquals(OlderVaultCopyStatus.Ready, review.files.single().status)
             change = action
-            val result = assertIs<Outcome.Success<List<OlderVaultCopy>>>(repo.remove(review)).value.single()
+            val result = assertIs<Outcome.Success<List<OlderVaultCopy>>>(repo.remove(review, emptySet())).value.single()
             assertTrue(result.status != OlderVaultCopyStatus.Removed)
             assertTrue(file.isFile)
         }
@@ -339,17 +529,19 @@ class JvmOlderVaultCopiesRepositoryTest {
         val badJson = format.seal(user, "[{}]".encodeToByteArray(), key)
         val empty = format.seal(user, ByteArray(0), key)
         val damaged = current.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
-        for (bad in listOf(null, damaged, badJson, empty, bytes)) {
+        for (bad in listOf(null, damaged, badJson, empty, ByteArray(0), bytes)) {
             live.writeBytes(current)
             val review = review()
             if (bad == null) assertTrue(live.delete()) else live.writeBytes(bad)
             val refusal = assertIs<Outcome.Error>(list())
-            val confirmation = assertIs<Outcome.Error>(remove(review))
+            val confirmation = assertIs<Outcome.Error>(remove(review, emptySet()))
             assertEquals(refusal.message, confirmation.message)
             when (bad) {
                 null -> assertTrue("read the current vault" in refusal.message)
-                badJson, empty -> assertTrue("valid password list" in refusal.message)
-                else -> assertTrue("open the current vault" in refusal.message)
+                bytes -> assertEquals("Open your password list first.", refusal.message)
+                badJson -> assertTrue("valid password list" in refusal.message)
+                damaged -> assertTrue("open the current vault" in refusal.message)
+                else -> assertEquals("Your password list is empty. All copies were kept.", refusal.message)
             }
             assertContentEquals(bytes, file.readBytes())
         }
@@ -366,7 +558,7 @@ class JvmOlderVaultCopiesRepositoryTest {
         recovery.commitPhrase(user, key, proposal.before, proposal.phrase)
         format.open(user, current, key).fill(0)
         assertIs<Outcome.Error>(list())
-        assertIs<Outcome.Error>(remove(review))
+        assertIs<Outcome.Error>(remove(review, emptySet()))
         assertTrue(copy.exists())
     }
 
@@ -377,9 +569,18 @@ class JvmOlderVaultCopiesRepositoryTest {
         val file = retain(bytes)
         val review = review()
         val lock = File(root, "database/vault.lock")
+        FileChannel.open(lock.toPath(), StandardOpenOption.WRITE).use { channel ->
+            val held = channel.lock()
+            try {
+                assertTrue("Try again" in assertIs<Outcome.Error>(list()).message)
+            } finally {
+                held.release()
+            }
+        }
         assertTrue(lock.delete() && lock.mkdir())
-        assertIs<Outcome.Error>(list())
-        assertIs<Outcome.Error>(remove(review))
+        val message = "This storage does not allow safe removal. All copies were kept."
+        assertEquals(message, assertIs<Outcome.Error>(list()).message)
+        assertEquals(message, assertIs<Outcome.Error>(remove(review, emptySet())).message)
         assertContentEquals(bytes, file.readBytes())
     }
 
@@ -388,9 +589,9 @@ class JvmOlderVaultCopiesRepositoryTest {
         createLive()
         val file = retain(cipher.encryptVault(entries, key))
         val review = review()
-        assertIs<Outcome.Error>(remove(object : OlderVaultCopies(review.files) {}))
+        assertIs<Outcome.Error>(remove(object : OlderVaultCopies(review.files) {}, emptySet()))
         preferences.session = "another session"
-        assertIs<Outcome.Error>(remove(review))
+        assertIs<Outcome.Error>(remove(review, emptySet()))
         assertTrue(file.exists())
     }
 

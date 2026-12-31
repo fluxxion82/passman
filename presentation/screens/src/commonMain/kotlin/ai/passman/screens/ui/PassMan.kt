@@ -107,6 +107,9 @@ fun PassMan(
     // Login already removed the start destination (the onboarding graph). The root graph is
     // always on the stack, so popping through it keeps Back from returning to Home.
     val sessionLock: SessionLockViewModel = koinViewModel()
+    LaunchedEffect(sessionLock, snackbarHostState) {
+        sessionLock.removalInterruptions.collect { snackbarHostState.showSnackbar(it) }
+    }
     LaunchedEffect(navController) {
         sessionLock.locks.collect {
             navController.navigate(Login) {

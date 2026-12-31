@@ -141,10 +141,26 @@ class JvmPasswordDatabaseStorage(
         if (lockState.fileLock?.isValid == true) block() else null
     }
 
-    internal fun <T> withOlderVaultFiles(username: String, block: (OlderVaultFiles) -> T): T? {
+    internal fun noOlderVaultCopies(username: String): Boolean {
+        val directory = File(passwordDbDir).toPath()
+        return Files.notExists(directory, NOFOLLOW_LINKS) ||
+            (Files.isDirectory(directory, NOFOLLOW_LINKS) && OlderVaultFiles(fileFor(username)).names().isEmpty())
+    }
+
+    @Synchronized
+    internal fun <T> withOlderVaultFiles(
+        username: String,
+        lockFailure: (contended: Boolean) -> T,
+        block: (OlderVaultFiles) -> T,
+    ): T {
         val directory = File(passwordDbDir)
-        if (!Files.isDirectory(directory.toPath(), NOFOLLOW_LINKS) || Files.isSymbolicLink(lockFile.toPath())) return null
-        return withExclusiveLock { block(OlderVaultFiles(fileFor(username))) }
+        if (!Files.isDirectory(directory.toPath(), NOFOLLOW_LINKS) || Files.isSymbolicLink(lockFile.toPath())) {
+            return lockFailure(false)
+        }
+        return withVaultLock {
+            if (lockState.fileLock?.isValid == true) block(OlderVaultFiles(fileFor(username)))
+            else lockFailure(lockState.exclusion == VaultExclusion.CONTENDED)
+        }
     }
 
     @Synchronized

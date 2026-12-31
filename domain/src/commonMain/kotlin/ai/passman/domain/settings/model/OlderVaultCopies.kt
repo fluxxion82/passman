@@ -10,10 +10,13 @@ data class OlderVaultCopy(
     val modifiedAtMs: Long? = null,
     val entryCount: Int? = null,
     val extraEntryCount: Int? = null,
-)
+) {
+    fun isMarkedForRemoval(chosen: Set<String>): Boolean =
+        status == OlderVaultCopyStatus.Ready || (status == OlderVaultCopyStatus.HasOwnEntries && name in chosen)
+}
 
 enum class OlderVaultFormat { Current, PortableRsa, Rsa, SuiteFive, Unknown }
 
 enum class OlderVaultCopyStatus {
-    Ready, Unreadable, Unsafe, UnrecognizedName, InvalidContents, Changed, VaultChanged, Removed, Failed, Kept,
+    Ready, HasOwnEntries, Unreadable, Unsafe, UnrecognizedName, InvalidContents, Changed, VaultChanged, Removed, Failed, Kept,
 }

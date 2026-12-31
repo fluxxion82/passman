@@ -1,6 +1,7 @@
 package ai.passman.viewmodel.lock
 
 import ai.passman.domain.base.invoke
+import ai.passman.domain.settings.ObserveVaultCopyRemovalInterruptions
 import ai.passman.domain.user.lock.ObserveSessionLock
 import ai.passman.domain.user.lock.RecordUserActivity
 import ai.passman.viewmodel.base.BaseViewModel
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.flow
 class SessionLockViewModel(
     private val recordUserActivity: RecordUserActivity,
     private val observeSessionLock: ObserveSessionLock,
+    observeRemovalInterruptions: ObserveVaultCopyRemovalInterruptions = ObserveVaultCopyRemovalInterruptions(),
 ) : BaseViewModel() {
 
     /**
@@ -26,6 +28,8 @@ class SessionLockViewModel(
      * event the window sees, and all it does is store one `Long`.
      */
     fun onUserActivity() = recordUserActivity()
+
+    val removalInterruptions = observeRemovalInterruptions()
 
     /**
      * Emits once per automatic lock. A manual logout navigates itself and never appears here, so a

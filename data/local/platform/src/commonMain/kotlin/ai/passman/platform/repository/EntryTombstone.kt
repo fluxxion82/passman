@@ -152,3 +152,31 @@ internal fun mergeEntry(current: PasswordEntry, incoming: PasswordEntry): Passwo
         createdAt = minNonZero(current.createdAt, incoming.createdAt),
     )
 }
+
+/** Keep every row in a UUID group. Legacy twins can have the same derived identity. */
+internal class LiveVaultEntries(entries: List<PasswordEntry>) {
+    private val byUuid = entries.groupBy { it.uuid }
+
+    fun countUncovered(rows: List<PasswordEntry>): Int {
+        var extra = 0
+        for ((uuid, incoming) in rows.groupBy { it.uuid }) {
+            val local = byUuid[uuid]
+            if (local == null) {
+                extra += incoming.size
+            } else if (incoming.size == 1) {
+                if (local.none { covers(it, incoming.single()) }) extra++
+            } else {
+                // A single newer row must not stand in for both twins.
+                val remaining = local.toMutableList()
+                for (entry in incoming.sortedByDescending { it.dateCreated }) {
+                    val match = remaining.firstOrNull { covers(it, entry) }
+                    if (match == null) extra++ else remaining.remove(match)
+                }
+            }
+        }
+        return extra
+    }
+
+    private fun covers(local: PasswordEntry, entry: PasswordEntry): Boolean =
+        mergeEntry(local, entry).copy(id = local.id) == local
+}

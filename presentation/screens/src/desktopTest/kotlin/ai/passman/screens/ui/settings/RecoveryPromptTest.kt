@@ -36,6 +36,8 @@ import io.mockk.mockk
 import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.emptyFlow
 
 @OptIn(ExperimentalTestApi::class)
@@ -88,7 +90,7 @@ class RecoveryPromptTest {
         val kept = OlderVaultCopy("vault.unreadable.other", OlderVaultFormat.PortableRsa, OlderVaultCopyStatus.Unreadable)
         val review = object : OlderVaultCopies(listOf(eligible, kept)) {}
         coEvery { list.invoke() } returns Outcome.Success(review)
-        coEvery { remove.invoke(review) } returns Outcome.Success(
+        coEvery { remove.invoke(review, emptySet()) } returns Outcome.Success(
             listOf(eligible.copy(status = OlderVaultCopyStatus.Removed), kept),
         )
         openRecoveryPrompt(list = list, remove = remove)
@@ -100,37 +102,76 @@ class RecoveryPromptTest {
         onNodeWithText(eligible.name).performScrollTo().assertIsDisplayed()
         onNodeWithText("Vault protected by your master password").performScrollTo().assertIsDisplayed()
         onNodeWithText("Portable vault with a P12 file").performScrollTo().assertIsDisplayed()
-        onNodeWithText("not readable by this account", substring = true).performScrollTo().assertIsDisplayed()
-        coVerify(exactly = 0) { remove.invoke(any()) }
-        onNodeWithText("Remove marked copies").performScrollTo().performClick()
+        onNodeWithText(
+            "Kept, could not be opened. It may belong to another account, or its key file is missing.",
+        ).performScrollTo().assertIsDisplayed()
+        coVerify(exactly = 0) { remove.invoke(any(), any()) }
+        onNodeWithText("Remove 1 file (0 entries lost)").performScrollTo().performClick()
         onNodeWithText("Removed", substring = true).performScrollTo().assertIsDisplayed()
         onNodeWithText(kept.name).performScrollTo().assertIsDisplayed()
-        onNodeWithText("Remove marked copies").assertDoesNotExist()
-        coVerify(exactly = 1) { remove.invoke(review) }
+        onNodeWithText("Remove 1 file (0 entries lost)").assertDoesNotExist()
+        coVerify(exactly = 1) { remove.invoke(review, emptySet()) }
     }
 
     @Test
-    fun `removal shows the date and counts and warns about extra entries in marked copies only`() = runComposeUiTest {
+    fun `each copy with its own entries needs a separate choice and confirmation totals follow the choices`() = runComposeUiTest {
         val list = mockk<ListOlderVaultCopies>()
         val remove = mockk<RemoveOlderVaultCopies>()
         val date = 1_700_000_000_000L
         val first = OlderVaultCopy(
-            "vault.premigration.v2", OlderVaultFormat.SuiteFive, OlderVaultCopyStatus.Ready,
+            "vault.premigration.v2", OlderVaultFormat.SuiteFive, OlderVaultCopyStatus.HasOwnEntries,
             modifiedAtMs = date, entryCount = 7, extraEntryCount = 2,
         )
         val second = first.copy(name = "vault.unreadable.second", modifiedAtMs = date + 86_400_000L, entryCount = 1, extraEntryCount = 1)
         val kept = first.copy(name = "vault.unreadable.other", status = OlderVaultCopyStatus.Changed, entryCount = 5, extraEntryCount = 4)
         val review = object : OlderVaultCopies(listOf(first, second, kept)) {}
         coEvery { list.invoke() } returns Outcome.Success(review)
+        coEvery { remove.invoke(review, setOf(second.name)) } returns Outcome.Success(
+            listOf(first.copy(status = OlderVaultCopyStatus.Kept), second.copy(status = OlderVaultCopyStatus.Removed), kept),
+        )
         openRecoveryPrompt(list = list, remove = remove)
         onNode(hasSetTextAction()).performTextInput("master")
         onNodeWithText("Continue").performClick()
         onNodeWithText("${formatDate(date)} · 7 entries").performScrollTo().assertIsDisplayed()
-        onNodeWithText("Has 2 entries that your current vault does not have").performScrollTo().assertIsDisplayed()
-        onNodeWithText("Has 1 entry that your current vault does not have").performScrollTo().assertIsDisplayed()
-        onNodeWithText("Remove copies and their 3 extra entries").performScrollTo().assertIsDisplayed()
-        onNodeWithText("Remove marked copies").assertDoesNotExist()
-        coVerify(exactly = 0) { remove.invoke(any()) }
+        onNodeWithText("Kept, has 2 entries your current vault does not have").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Kept, has 1 entry your current vault does not have").performScrollTo().assertIsDisplayed()
+        onNodeWithText("for good", substring = true).assertDoesNotExist()
+        onNodeWithText("Remove ${kept.name}").assertDoesNotExist()
+        onNodeWithText("Remove ${first.name}").performScrollTo().performClick()
+        onNodeWithText("Remove 1 file and lose 2 entries for good").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Remove ${second.name}").performScrollTo().performClick()
+        onNodeWithText("Remove 2 files and lose 3 entries for good").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Remove ${first.name}").performScrollTo().performClick()
+        coVerify(exactly = 0) { remove.invoke(any(), any()) }
+        onNodeWithText("Remove 1 file and lose 1 entry for good").performScrollTo().performClick()
+        onNodeWithText("Remove ${first.name}").assertDoesNotExist()
+        coVerify(exactly = 1) { remove.invoke(review, setOf(second.name)) }
+    }
+
+    @Test
+    fun `a running removal survives recreating Settings with the same view model`() = runComposeUiTest {
+        val list = mockk<ListOlderVaultCopies>()
+        val remove = mockk<RemoveOlderVaultCopies>()
+        val item = OlderVaultCopy("vault.premigration.v2", OlderVaultFormat.SuiteFive, OlderVaultCopyStatus.Ready)
+        val review = object : OlderVaultCopies(listOf(item)) {}
+        val result = CompletableDeferred<Outcome<List<OlderVaultCopy>>>()
+        coEvery { list.invoke() } returns Outcome.Success(review)
+        coEvery { remove.invoke(review, emptySet()) } coAnswers { result.await() }
+        val visible = mutableStateOf(true)
+        val presenter = openRecoveryPrompt(list = list, remove = remove, visible = { visible.value })
+        onNode(hasSetTextAction()).performTextInput("master")
+        onNodeWithText("Continue").performClick()
+        onNodeWithText("Remove 1 file (0 entries lost)").performScrollTo().performClick()
+        onNodeWithText("Removing copies…").assertIsDisplayed()
+        runOnIdle { visible.value = false }
+        runOnIdle {
+            assertTrue(presenter.removingOlderVaultCopies.value)
+            visible.value = true
+        }
+        onNodeWithText("Removing copies…").assertIsDisplayed()
+        runOnIdle { result.complete(Outcome.Success(listOf(item.copy(status = OlderVaultCopyStatus.Removed)))) }
+        onNodeWithText("Removed", substring = true).performScrollTo().assertIsDisplayed()
+        coVerify(exactly = 1) { remove.invoke(review, emptySet()) }
     }
 
     private fun ComposeUiTest.openRecoveryPrompt(

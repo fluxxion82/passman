@@ -29,6 +29,7 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.viewmodel.base.BaseViewModel
 import ai.passman.viewvo.navigation.SettingsNavigation
 import androidx.lifecycle.viewModelScope
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -462,27 +463,42 @@ open class SettingsViewModel(
         }
     }
 
-    fun onOlderVaultCopiesConfirmed() {
+    fun onOlderVaultCopiesConfirmed(chosen: Set<String> = emptySet()) {
         val review = copyReview ?: return
         val remove = removeOlderVaultCopies ?: return
-        if (review.files.none { it.status == OlderVaultCopyStatus.Ready }) return
+        if (review.files.none { it.isMarkedForRemoval(chosen) }) return
         copyReview = null
         removingOlderVaultCopies.value = true
         val generation = revealGeneration
-        revealJob = viewModelScope.launch {
-            val outcome = remove(review)
+        revealJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val outcome = try {
+                remove(review, chosen)
+            } catch (cancelled: CancellationException) {
+                if (generation == revealGeneration) invalidateReveal()
+                throw cancelled
+            }
             if (!isActive || generation != revealGeneration) return@launch
             when (outcome) {
                 is Outcome.Success -> copies.value = outcome.value
                 is Outcome.Error -> {
                     olderVaultCopiesError.value = outcome.message
                     copies.value = review.files.map {
-                        if (it.status == OlderVaultCopyStatus.Ready) it.copy(status = OlderVaultCopyStatus.Kept) else it
+                        when (it.status) {
+                            OlderVaultCopyStatus.Ready, OlderVaultCopyStatus.HasOwnEntries -> it.copy(status = OlderVaultCopyStatus.Kept)
+                            else -> it
+                        }
                     }
                 }
             }
             removingOlderVaultCopies.value = false
         }
+    }
+
+    fun onSettingsLeft() = invalidateReveal()
+
+    fun onSettingsDisposed() {
+        // A configuration change recreates the screen while the same removal is running.
+        if (!removingOlderVaultCopies.value) invalidateReveal()
     }
 
     fun onPortableVaultDialogDismissed() = invalidateReveal()
