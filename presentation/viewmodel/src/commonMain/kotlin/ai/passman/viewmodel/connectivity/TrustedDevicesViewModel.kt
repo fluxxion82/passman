@@ -9,6 +9,7 @@ import ai.passman.domain.connectivity.DismissPairingQr
 import ai.passman.domain.connectivity.GeneratePairingQrPayload
 import ai.passman.domain.connectivity.GetArmedQrPairing
 import ai.passman.domain.connectivity.GetOwnFingerprint
+import ai.passman.domain.connectivity.GetStoredSafetyNumber
 import ai.passman.domain.connectivity.GetTrustedDevices
 import ai.passman.domain.connectivity.ObserveQrPairingEvents
 import ai.passman.domain.connectivity.QrPairingEvent
@@ -30,6 +31,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -77,6 +79,7 @@ class TrustedDevicesViewModel(
     private val dismissPairingQr: DismissPairingQr,
     private val observeQrPairingEvents: ObserveQrPairingEvents,
     private val getArmedQrPairing: GetArmedQrPairing,
+    private val getStoredSafetyNumber: GetStoredSafetyNumber,
     private val copyToClipboard: CopyToClipboard,
     private val teardownScope: CoroutineScope = CoroutineScope(Dispatchers.Default),
 ) : BaseViewModel() {
@@ -127,6 +130,12 @@ class TrustedDevicesViewModel(
      * device that needed manual entry once is not thereby a device that always will.
      */
     enum class PairingEntryMode { QR, MANUAL }
+
+    data class StoredSafetyNumber(val deviceName: String, val rows: List<String>)
+
+    private val _storedSafetyNumber = MutableStateFlow<StoredSafetyNumber?>(null)
+    val storedSafetyNumber: StateFlow<StoredSafetyNumber?> = _storedSafetyNumber.asStateFlow()
+    private var safetyNumberCheckJob: Job? = null
 
     private val _entryMode = MutableStateFlow(PairingEntryMode.QR)
     val entryMode: StateFlow<PairingEntryMode> = _entryMode.asStateFlow()
@@ -726,6 +735,22 @@ class TrustedDevicesViewModel(
         pairName.value = device.name
         _rePairing.value = device.name
         showFreshPairingQr()
+    }
+
+    fun onCheckSafetyNumberClick(device: TrustedDevice) {
+        onSafetyNumberCheckDismissed()
+        safetyNumberCheckJob = viewModelScope.launch {
+            val number = getStoredSafetyNumber(device)
+            // The identity lookup may finish after the dialog was dismissed or another device was picked.
+            ensureActive()
+            _storedSafetyNumber.value = StoredSafetyNumber(device.name, number?.let(SafetyNumber::rows).orEmpty())
+        }
+    }
+
+    fun onSafetyNumberCheckDismissed() {
+        safetyNumberCheckJob?.cancel()
+        safetyNumberCheckJob = null
+        _storedSafetyNumber.value = null
     }
 
     fun onRemoveDevice(name: String) {

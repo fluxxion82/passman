@@ -76,6 +76,7 @@ val viewModelModule = module {
             dismissPairingQr = get(),
             observeQrPairingEvents = get(),
             getArmedQrPairing = get(),
+            getStoredSafetyNumber = get(),
             copyToClipboard = get(),
         )
     }

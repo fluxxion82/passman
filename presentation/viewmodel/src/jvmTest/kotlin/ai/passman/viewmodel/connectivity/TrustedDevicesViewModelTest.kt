@@ -8,6 +8,7 @@ import ai.passman.domain.connectivity.DismissPairingQr
 import ai.passman.domain.connectivity.GeneratePairingQrPayload
 import ai.passman.domain.connectivity.GetArmedQrPairing
 import ai.passman.domain.connectivity.GetOwnFingerprint
+import ai.passman.domain.connectivity.GetStoredSafetyNumber
 import ai.passman.domain.connectivity.GetTrustedDevices
 import ai.passman.domain.connectivity.ObserveQrPairingEvents
 import ai.passman.domain.connectivity.PendingPairing
@@ -43,6 +44,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
@@ -50,6 +52,7 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TrustedDevicesViewModelTest {
@@ -68,6 +71,7 @@ class TrustedDevicesViewModelTest {
     private val dismissPairingQr: DismissPairingQr = mockk(relaxed = true)
     private val observeQrPairingEvents: ObserveQrPairingEvents = mockk(relaxed = true)
     private val getArmedQrPairing: GetArmedQrPairing = mockk(relaxed = true)
+    private val getStoredSafetyNumber: GetStoredSafetyNumber = mockk()
     private val copyToClipboard: CopyToClipboard = mockk(relaxed = true)
 
     /** The pairing listener's side of [ObserveQrPairingEvents]; tests push inbound pushes into it. */
@@ -261,6 +265,7 @@ class TrustedDevicesViewModelTest {
         dismissPairingQr = dismissPairingQr,
         observeQrPairingEvents = observeQrPairingEvents,
         getArmedQrPairing = getArmedQrPairing,
+        getStoredSafetyNumber = getStoredSafetyNumber,
         copyToClipboard = copyToClipboard,
         teardownScope = CoroutineScope(UnconfinedTestDispatcher()),
     )
@@ -347,6 +352,110 @@ class TrustedDevicesViewModelTest {
         assertEquals(PairingSecurity.SignedHybridRequired, vm.devices.value[1].pairingSecurity)
         assertEquals("192.168.1.2", vm.ownIp.value)
         assertEquals("AA:BB:CC", vm.ownFingerprint.value)
+    }
+
+    @Test
+    fun `checking a saved device shows its name and four rows until dismissed`() = runTest {
+        val device = confirmedDevice("Laptop")
+        coEvery { getStoredSafetyNumber(device) } returns SAFETY_NUMBER
+        val vm = newVm()
+
+        vm.onCheckSafetyNumberClick(device)
+
+        val result = assertIs<TrustedDevicesViewModel.StoredSafetyNumber>(vm.storedSafetyNumber.value)
+        assertEquals("Laptop", result.deviceName)
+        assertEquals(4, result.rows.size)
+        assertEquals(SafetyNumber.rows(SAFETY_NUMBER), result.rows)
+        vm.onSafetyNumberCheckDismissed()
+        assertNull(vm.storedSafetyNumber.value)
+    }
+
+    @Test
+    fun `an unavailable stored number shows the device name with no rows`() = runTest {
+        val device = confirmedDevice("Laptop")
+        coEvery { getStoredSafetyNumber(device) } returns null
+        val vm = newVm()
+
+        vm.onCheckSafetyNumberClick(device)
+
+        assertEquals(TrustedDevicesViewModel.StoredSafetyNumber("Laptop", emptyList()), vm.storedSafetyNumber.value)
+    }
+
+    @Test
+    fun `dismissing a running check prevents a late result from opening the dialog`() = runTest {
+        val device = confirmedDevice("Laptop")
+        val answer = CompletableDeferred<String>()
+        coEvery { getStoredSafetyNumber(device) } coAnswers {
+            // A platform lookup can finish even after the caller has cancelled it.
+            withContext(NonCancellable) { answer.await() }
+        }
+        val vm = newVm()
+        vm.onCheckSafetyNumberClick(device)
+        coVerify(exactly = 1) { getStoredSafetyNumber(device) }
+
+        vm.onSafetyNumberCheckDismissed()
+        answer.complete(SAFETY_NUMBER)
+
+        assertNull(vm.storedSafetyNumber.value)
+    }
+
+    @Test
+    fun `a slower check cannot replace the number for the last device clicked`() = runTest {
+        val laptop = confirmedDevice("Laptop")
+        val tablet = confirmedDevice("Tablet")
+        val answer = CompletableDeferred<String>()
+        coEvery { getStoredSafetyNumber(laptop) } coAnswers { withContext(NonCancellable) { answer.await() } }
+        coEvery { getStoredSafetyNumber(tablet) } returns OTHER_SAFETY_NUMBER
+        val vm = newVm()
+        vm.onCheckSafetyNumberClick(laptop)
+        coVerify(exactly = 1) { getStoredSafetyNumber(laptop) }
+
+        vm.onCheckSafetyNumberClick(tablet)
+
+        val expected = TrustedDevicesViewModel.StoredSafetyNumber("Tablet", SafetyNumber.rows(OTHER_SAFETY_NUMBER))
+        assertEquals(expected, vm.storedSafetyNumber.value)
+        answer.complete(SAFETY_NUMBER)
+        assertEquals(expected, vm.storedSafetyNumber.value)
+    }
+
+    @Test
+    fun `checking a saved number leaves the displayed code armed`() = runTest {
+        val device = confirmedDevice("Laptop")
+        coEvery { getStoredSafetyNumber(device) } returns SAFETY_NUMBER
+        val vm = newVm()
+        val code = assertIs<TrustedDevicesViewModel.PairingState.ShowingQr>(vm.pairingState.value)
+
+        vm.onCheckSafetyNumberClick(device)
+        assertEquals("Laptop", vm.storedSafetyNumber.value?.deviceName)
+        assertEquals(code, vm.pairingState.value)
+        vm.onSafetyNumberCheckDismissed()
+
+        assertEquals(code, vm.pairingState.value)
+        assertTrue(nonceArmed)
+        coVerify(exactly = 0) { dismissPairingQr(Unit) }
+        coVerify(exactly = 0) { cancelDevicePairing(Unit) }
+    }
+
+    @Test
+    fun `checking a saved number leaves the pending comparison and its ticks alone`() = runTest {
+        val device = confirmedDevice("Laptop")
+        coEvery { getStoredSafetyNumber(device) } returns OTHER_SAFETY_NUMBER
+        val vm = manualCompareCard()
+        vm.onSafetyNumberRowComparedChanged(1, true)
+        vm.onSafetyNumberRowComparedChanged(3, true)
+        val card = vm.pairingState.value
+
+        vm.onCheckSafetyNumberClick(device)
+        assertEquals(SafetyNumber.rows(OTHER_SAFETY_NUMBER), vm.storedSafetyNumber.value?.rows)
+        assertEquals(card, vm.pairingState.value)
+        assertEquals(setOf(1, 3), vm.comparedRows.value)
+        vm.onSafetyNumberCheckDismissed()
+
+        assertEquals(card, vm.pairingState.value)
+        assertEquals(setOf(1, 3), vm.comparedRows.value)
+        assertEquals("Pixel", vm.pairName.value)
+        coVerify(exactly = 0) { cancelDevicePairing(Unit) }
+        coVerify(exactly = 0) { confirmDevicePairing(any()) }
     }
 
     @Test

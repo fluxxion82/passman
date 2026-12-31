@@ -15,6 +15,7 @@ import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.viewmodel.connectivity.TrustedDevicesViewModel
 import ai.passman.viewmodel.connectivity.TrustedDevicesViewModel.PairingEntryMode
 import ai.passman.viewmodel.connectivity.TrustedDevicesViewModel.PairingState
+import ai.passman.viewmodel.connectivity.TrustedDevicesViewModel.StoredSafetyNumber
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,6 +41,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -51,6 +53,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -78,6 +81,7 @@ import kotlinx.datetime.toLocalDateTime
 @Composable
 fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevicesViewModel) {
     val devices by presenter.devices.collectAsState()
+    val storedSafetyNumber by presenter.storedSafetyNumber.collectAsState()
     val ownFingerprint by presenter.ownFingerprint.collectAsState()
     val ownIp by presenter.ownIp.collectAsState()
     val localAddresses by presenter.localAddresses.collectAsState()
@@ -102,6 +106,10 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
             },
             onDismiss = { showScanner = false },
         )
+    }
+
+    storedSafetyNumber?.let { number ->
+        StoredSafetyNumberDialog(number, onDismiss = presenter::onSafetyNumberCheckDismissed)
     }
 
     var deviceToRemove by remember { mutableStateOf<String?>(null) }
@@ -160,7 +168,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
             )
         } else {
             LazyColumn(
-                modifier = Modifier.height((devices.size * 190).dp.coerceAtMost(560.dp)),
+                modifier = Modifier.heightIn(max = (devices.size * 280).dp.coerceAtMost(560.dp)),
                 contentPadding = PaddingValues(vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -170,6 +178,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
                         onRemove = { deviceToRemove = device.name },
                         onToggleOp = { op, enabled -> presenter.onToggleDeviceOp(device, op, enabled) },
                         onUpgrade = { presenter.onUpgradePairingClick(device) },
+                        onCheckSafetyNumber = { presenter.onCheckSafetyNumberClick(device) },
                     )
                 }
             }
@@ -728,11 +737,49 @@ private fun ConfirmedCard(deviceName: String, onDone: () -> Unit) {
 }
 
 @Composable
+private fun StoredSafetyNumberDialog(number: StoredSafetyNumber, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Safety number for \"${number.deviceName}\"") },
+        text = {
+            if (number.rows.isEmpty()) {
+                Text("This pairing's safety number could not be worked out. Pair the device again with a code.")
+            } else {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = number.rows.joinToString("\n"),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Text(
+                        "Open this on the other device too and compare every row. If they differ, " +
+                            "remove the pairing on both devices and pair again with a code. " +
+                            "The other device needs a version that shows 60 digits.",
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
+}
+
+@Composable
 private fun TrustedDeviceRow(
     device: TrustedDevice,
     onRemove: () -> Unit,
     onToggleOp: (op: String, enabled: Boolean) -> Unit,
     onUpgrade: () -> Unit,
+    onCheckSafetyNumber: () -> Unit,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -789,7 +836,13 @@ private fun TrustedDeviceRow(
                     )
                 }
 
-                PairingSecurity.SignedHybridRequired -> Unit
+                PairingSecurity.SignedHybridRequired -> {
+                    PassmanSecondaryButton(
+                        text = "Check safety number",
+                        onClick = onCheckSafetyNumber,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
     }
