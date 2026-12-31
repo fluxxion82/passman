@@ -31,6 +31,9 @@ interface PasswordDatabaseStorage {
     /** Return null without running the block if cross-process exclusion is unavailable. */
     fun <T> withExclusiveLock(block: () -> T): T?
 
+    /** Refuse a busy lock. If locking is unavailable, staging may use the process monitor alone. */
+    fun <T> withStagingLock(block: () -> T): T? = withExclusiveLock(block)
+
     /**
      * Replace [username]'s vault with [replacement], but only while it still holds exactly [expected].
      *

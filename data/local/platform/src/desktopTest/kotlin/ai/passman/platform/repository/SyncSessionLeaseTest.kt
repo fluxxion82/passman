@@ -551,6 +551,7 @@ class SyncSessionLeaseTest {
         assertIs<Outcome.Success<ByteArray>>(alice.pull(SyncArtifact.Passwords, bob))
         assertTrue(lease.peerHandshakeComplete.value)
 
+        val checkedBytes = bob.stagedSlot.readBytes()
         // The live-vault read inside the subsumption check runs with the slot already claimed.
         val landedDuringTheCheck = bob.sealed(entriesJson(listOf(entry("later", id = "1"))))
         bob.interceptNextVaultRead { bob.stagedSlot.writeBytes(landedDuringTheCheck) }
@@ -562,6 +563,9 @@ class SyncSessionLeaseTest {
             bob.stagedSlot.readBytes(),
             "the arrival owns the slot; putting the checked copy back over it destroys a 200'd push",
         )
+        val leftover = bob.stagedSlot.parentFile!!.listFiles()!!.single { it.name.startsWith(VaultStaging.CHECKING_PREFIX) }
+        assertTrue(leftover.name.startsWith("${VaultStaging.CHECKING_PREFIX}0000000000000000001."))
+        assertContentEquals(checkedBytes, leftover.readBytes())
         assertTrue(bob.hasStagedVault())
     }
 

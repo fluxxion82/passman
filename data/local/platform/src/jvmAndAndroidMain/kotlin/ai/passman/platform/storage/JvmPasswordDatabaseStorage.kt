@@ -141,6 +141,11 @@ class JvmPasswordDatabaseStorage(
         if (lockState.fileLock?.isValid == true) block() else null
     }
 
+    @Synchronized
+    override fun <T> withStagingLock(block: () -> T): T? = withVaultLock {
+        if (lockState.exclusion == VaultExclusion.CONTENDED) null else block()
+    }
+
     internal fun noOlderVaultCopies(username: String): Boolean {
         val directory = File(passwordDbDir).toPath()
         return Files.notExists(directory, NOFOLLOW_LINKS) ||

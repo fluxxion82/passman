@@ -16,15 +16,12 @@ import ai.passman.domain.settings.model.ReconcileAction
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.repository.UserPreferences
 import kotlin.time.Clock
-import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import java.io.File
-import java.nio.file.Files
 import java.nio.file.NoSuchFileException
-import java.nio.file.StandardCopyOption
 
 /**
  * The vault half of the receive side: opening a vault-shaped blob of any generation, and reconciling
@@ -71,8 +68,8 @@ internal class VaultReconciler(
             else -> runCatching {
                 val tmpDirFile = File(tmpDir)
                 val user = userPreferences.getUser() as AppUser.LoggedIn
-                var failedCount = 0
-                var unreadableCount = 0
+                val failures = mutableListOf<StagedFailure>()
+                var newestFailure: StagedFailure? = null
                 var vaultUpdated = false
 
                 if (passwordDatabaseStorage.exists(user.userName)) {
@@ -82,19 +79,22 @@ internal class VaultReconciler(
                     // unread, after k2k had already answered its sender 200. After the rename
                     // every decision here is about a file no other writer knows the name of, and
                     // a new arrival is simply the next reconcile's payload.
-                    val oldestFirst = tmpDirFile.listFiles().orEmpty()
-                        .filter { it.isFile && VaultStaging.isStagedVault(it.name, user.userName) }
-                        .sortedWith(compareBy<File>({ it.lastModified() }, { it.name }))
-                        .mapNotNull { staged ->
+                    val oldestFirst = passwordDatabaseStorage.withStagingLock {
+                        VaultStaging.oldestFirst(tmpDirFile, user.userName).map { staged ->
                             runCatching { VaultStaging.capture(staged) }.onFailure {
                                 if (it is CancellationException) throw it
-                                if (it !is NoSuchFileException) failedCount++
+                                if (it !is NoSuchFileException) failures += StagedFailure.Other
                                 KLogger.w { "reconcile: could not capture ${staged.name} (${it::class.simpleName})" }
                             }.getOrNull()
                         }
+                    } ?: return@runCatching Outcome.Error(
+                        "Could not lock the vault. Try again.",
+                        TransferFailure.GeneralTransferFailure,
+                    )
                     val merging = reconcileAction == ReconcileAction.Merge
                     val pending = if (merging) oldestFirst else oldestFirst.asReversed()
-                    pending.forEach { newDb ->
+                    pending.forEachIndexed { index, newDb ->
+                        if (newDb == null) return@forEachIndexed
                         var opened = false
                         val result = runCatching reconcile@{
                             val newEntries = entriesOf(newDb.readBytes(), allowEmpty = merging)
@@ -186,14 +186,27 @@ internal class VaultReconciler(
                             KLogger.e { "failed to reconcile staged password database ${newDb.name} (${it::class.simpleName})" }
                         }
                         if (result.isFailure) {
-                            failedCount++
-                            if (!opened) unreadableCount++
+                            val failure = when {
+                                result.exceptionOrNull() is EmptyOverwrite -> StagedFailure.Empty
+                                !opened -> StagedFailure.Unreadable
+                                else -> StagedFailure.Other
+                            }
+                            if (!merging && index == 0 && !vaultUpdated) {
+                                newestFailure = failure
+                            } else {
+                                failures += failure
+                            }
                         }
                     }
                 }
+                val failedCount = failures.size + if (newestFailure == null) 0 else 1
                 when {
                     failedCount == 0 -> Outcome.Success(Unit)
-                    vaultUpdated -> partialFailure(failedCount, unreadableCount)
+                    vaultUpdated -> partialFailure(newestFailure, failures)
+                    failedCount == 1 && newestFailure == StagedFailure.Empty -> Outcome.Error(
+                        "The received vault was empty and was kept.",
+                        TransferFailure.GeneralTransferFailure,
+                    )
                     else -> Outcome.Error(
                         "Failed to reconcile $failedCount staged password database(s)",
                         TransferFailure.GeneralTransferFailure,
@@ -208,14 +221,28 @@ internal class VaultReconciler(
         }
     }
 
-    private fun partialFailure(failed: Int, unreadable: Int): Outcome.Error {
-        val detail = when {
-            failed != unreadable && failed == 1 -> "1 received vault still needs attention."
-            failed != unreadable -> "$failed received vaults still need attention."
-            failed == 1 -> "1 received vault could not be opened and was kept."
-            else -> "$failed received vaults could not be opened and were kept."
+    private class EmptyOverwrite : IllegalStateException("empty overwrite payload")
+
+    private enum class StagedFailure(val singular: String, val plural: String) {
+        Empty("was empty and was kept.", "were empty and were kept."),
+        Unreadable("could not be opened and was kept.", "could not be opened and were kept."),
+        Other("still needs attention.", "still need attention."),
+    }
+
+    private fun partialFailure(newest: StagedFailure?, others: List<StagedFailure>): Outcome.Error {
+        val message = buildString {
+            if (newest == null) {
+                append("Your vault was updated.")
+            } else {
+                append("Your vault was replaced by an older received vault. The newest one ")
+                append(if (newest == StagedFailure.Other) "could not be applied and was kept." else newest.singular)
+            }
+            for ((reason, count) in others.groupingBy { it }.eachCount()) {
+                if (count == 1) append(" 1 received vault ${reason.singular}")
+                else append(" $count received vaults ${reason.plural}")
+            }
         }
-        return Outcome.Error("Your vault was updated. $detail", TransferFailure.PartialReconciliation)
+        return Outcome.Error(message, TransferFailure.PartialReconciliation)
     }
 
     /**
@@ -260,14 +287,12 @@ internal class VaultReconciler(
         if (!passwordDatabaseStorage.exists(user.userName)) return false
         val staged = File(tmpDir, VaultStaging.INBOUND_VAULT)
         if (!staged.isFile) return false
-        val claimed = File(tmpDir, "${VaultStaging.CHECKING_PREFIX}${Uuid.random()}")
-        val moved = runCatching {
-            Files.move(staged.toPath(), claimed.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        val claimed = runCatching {
+            passwordDatabaseStorage.withStagingLock { VaultStaging.claimForCheck(staged) }
         }.onFailure {
             if (it is CancellationException) throw it
             KLogger.d { "staged vault check: nothing to claim" }
-        }.isSuccess
-        if (!moved) return false
+        }.getOrNull() ?: return false
 
         val redundant = runCatching {
             claimed.length() == record.length && claimed.lastModified() == record.mtime &&
@@ -335,10 +360,11 @@ internal class VaultReconciler(
      * It can also be one field ahead of this build, hence the lenient [VaultJson].
      */
     private suspend fun entriesOf(sealed: ByteArray, allowEmpty: Boolean = true): List<PasswordEntry> {
+        if (!allowEmpty && sealed.isEmpty()) throw EmptyOverwrite()
         val plaintext = openVault(sealed)
         try {
             if (plaintext.isEmpty()) {
-                check(allowEmpty) { "empty overwrite payload" }
+                if (!allowEmpty) throw EmptyOverwrite()
                 return emptyList()
             }
             return entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(plaintext.decodeToString()))
@@ -349,7 +375,7 @@ internal class VaultReconciler(
 
     private fun restoreClaimed(claimed: File) {
         runCatching {
-            Files.move(claimed.toPath(), File(claimed.parentFile, VaultStaging.INBOUND_VAULT).toPath())
+            passwordDatabaseStorage.withStagingLock { VaultStaging.restoreClaimed(claimed) }
         }.onFailure {
             if (it is CancellationException) throw it
             KLogger.w { "staged vault check: the slot was taken; the copy stays as ${claimed.name}" }
