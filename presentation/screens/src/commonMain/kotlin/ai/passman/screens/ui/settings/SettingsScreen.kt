@@ -71,6 +71,10 @@ fun SettingsScreen(
     val isUpgradingRecovery by presenter.isUpgradingRecovery.collectAsState()
     val recoveryUpgradeError by presenter.recoveryUpgradeError.collectAsState()
     val pendingRecoveryReveal by presenter.pendingRecoveryReveal.collectAsState()
+    val reviewingOlderVaultCopies by presenter.reviewingOlderVaultCopies.collectAsState()
+    val olderVaultCopies by presenter.olderVaultCopies.collectAsState()
+    val removingOlderVaultCopies by presenter.removingOlderVaultCopies.collectAsState()
+    val olderVaultCopiesError by presenter.olderVaultCopiesError.collectAsState()
     val recoveryPasswordError by presenter.recoveryPasswordError.collectAsState()
     val biometricUnlock by presenter.biometricUnlock.collectAsState()
     val biometricPasswordDialogVisible by presenter.biometricPasswordDialogVisible.collectAsState()
@@ -134,13 +138,22 @@ fun SettingsScreen(
         onPortableVaultRecoveryUpgradeConfirmed = presenter::onPortableVaultRecoveryUpgradeConfirmed,
         isUpgradingRecovery = isUpgradingRecovery,
         recoveryUpgradeError = recoveryUpgradeError,
+        olderVaultCopies = olderVaultCopies,
+        removingOlderVaultCopies = removingOlderVaultCopies,
+        olderVaultCopiesError = olderVaultCopiesError,
+        onOlderVaultCopiesClick = presenter::onOlderVaultCopiesClicked,
+        onOlderVaultCopiesConfirmed = presenter::onOlderVaultCopiesConfirmed,
     )
 
     if (pendingRecoveryReveal) {
         MasterPasswordDialog(
             title = "Confirm it's you",
-            message = "Enter your master password to see your recovery details. " +
-                "Anyone with your phrase and vault file can open your vault.",
+            message = if (reviewingOlderVaultCopies) {
+                "Enter your master password to review older vault copies. Nothing will be removed yet."
+            } else {
+                "Enter your master password to see your recovery details. " +
+                    "Anyone with your phrase and vault file can open your vault."
+            },
             error = recoveryPasswordError,
             onConfirm = presenter::onRecoveryPasswordEntered,
             onDismiss = presenter::onRecoveryPasswordDismissed,

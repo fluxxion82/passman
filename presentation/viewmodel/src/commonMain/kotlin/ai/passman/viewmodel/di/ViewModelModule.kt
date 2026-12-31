@@ -94,6 +94,8 @@ val viewModelModule = module {
             getPortableVaultAccess = get(),
             copyToClipboard = get(),
             upgradePortableVaultRecovery = get(),
+            listOlderVaultCopies = get(),
+            removeOlderVaultCopies = get(),
         )
     }
     // Shared between the screens that can fill a password field from the vault. Every session is

@@ -25,7 +25,7 @@ import org.bouncycastle.util.encoders.Hex
  * `keystore/<user>` and on nothing else. Anything that starts bundling the vault directory has to add
  * an exclusion for this suffix first; there is no guard here to rely on.
  */
-private const val PRE_MIGRATION_SUFFIX = ".premigration.v2"
+internal const val PRE_MIGRATION_SUFFIX = ".premigration.v2"
 
 /**
  * The advisory lock every mutating call below takes. One per vault directory rather than one per
@@ -139,6 +139,12 @@ class JvmPasswordDatabaseStorage(
     @Synchronized
     override fun <T> withExclusiveLock(block: () -> T): T? = withVaultLock {
         if (lockState.fileLock?.isValid == true) block() else null
+    }
+
+    internal fun <T> withOlderVaultFiles(username: String, block: (OlderVaultFiles) -> T): T? {
+        val directory = File(passwordDbDir)
+        if (!Files.isDirectory(directory.toPath(), NOFOLLOW_LINKS) || Files.isSymbolicLink(lockFile.toPath())) return null
+        return withExclusiveLock { block(OlderVaultFiles(fileFor(username))) }
     }
 
     @Synchronized

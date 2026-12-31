@@ -1,8 +1,14 @@
 package ai.passman.screens.ui.settings
 
 import ai.passman.domain.base.model.Outcome
+import ai.passman.domain.settings.ListOlderVaultCopies
+import ai.passman.domain.settings.RemoveOlderVaultCopies
 import ai.passman.domain.settings.UpgradePortableVaultRecovery
 import ai.passman.domain.settings.model.ClipboardExpiry
+import ai.passman.domain.settings.model.OlderVaultCopies
+import ai.passman.domain.settings.model.OlderVaultCopy
+import ai.passman.domain.settings.model.OlderVaultCopyStatus
+import ai.passman.domain.settings.model.OlderVaultFormat
 import ai.passman.domain.settings.model.PortableVaultAccess
 import ai.passman.domain.settings.model.PortableVaultRecoveryFormat
 import ai.passman.domain.settings.model.PortableVaultStatus
@@ -73,8 +79,39 @@ class RecoveryPromptTest {
         coVerify(exactly = 0) { upgrade.commit(any()) }
     }
 
+    @Test
+    fun `older copies show what will be kept and report each result after confirmation`() = runComposeUiTest {
+        val list = mockk<ListOlderVaultCopies>()
+        val remove = mockk<RemoveOlderVaultCopies>()
+        val eligible = OlderVaultCopy("vault.premigration.v2", OlderVaultFormat.SuiteFive, OlderVaultCopyStatus.Ready)
+        val kept = OlderVaultCopy("vault.unreadable.other", OlderVaultFormat.PortableRsa, OlderVaultCopyStatus.Unreadable)
+        val review = object : OlderVaultCopies(listOf(eligible, kept)) {}
+        coEvery { list.invoke() } returns Outcome.Success(review)
+        coEvery { remove.invoke(review) } returns Outcome.Success(
+            listOf(eligible.copy(status = OlderVaultCopyStatus.Removed), kept),
+        )
+        openRecoveryPrompt(list = list, remove = remove)
+        onNode(hasSetTextAction()).performTextInput("master")
+        onNodeWithText("Continue").performClick()
+        onNodeWithText("This cannot be undone.", substring = true).performScrollTo().assertIsDisplayed()
+        onNodeWithText("Saving an entry normally replaces .bak.", substring = true).performScrollTo().assertIsDisplayed()
+        onNodeWithText("Copies in backups are not affected.", substring = true).performScrollTo().assertIsDisplayed()
+        onNodeWithText(eligible.name).performScrollTo().assertIsDisplayed()
+        onNodeWithText("Vault protected by your master password").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Portable vault with a P12 file").performScrollTo().assertIsDisplayed()
+        onNodeWithText("not readable by this account", substring = true).performScrollTo().assertIsDisplayed()
+        coVerify(exactly = 0) { remove.invoke(any()) }
+        onNodeWithText("Remove marked copies").performScrollTo().performClick()
+        onNodeWithText("Removed", substring = true).performScrollTo().assertIsDisplayed()
+        onNodeWithText(kept.name).performScrollTo().assertIsDisplayed()
+        onNodeWithText("Remove marked copies").assertDoesNotExist()
+        coVerify(exactly = 1) { remove.invoke(review) }
+    }
+
     private fun ComposeUiTest.openRecoveryPrompt(
         upgrade: UpgradePortableVaultRecovery? = null,
+        list: ListOlderVaultCopies? = null,
+        remove: RemoveOlderVaultCopies? = null,
         visible: () -> Boolean = { true },
     ): SettingsViewModel {
         val access = PortableVaultAccess(
@@ -101,6 +138,8 @@ class RecoveryPromptTest {
             observeSessionLock = mockk { coEvery { this@mockk.invoke(Unit) } returns emptyFlow() },
             getPortableVaultAccess = mockk { coEvery { this@mockk.invoke() } returns Outcome.Success(access) },
             upgradePortableVaultRecovery = upgrade,
+            listOlderVaultCopies = list,
+            removeOlderVaultCopies = remove,
         )
         setContent {
             if (visible()) SettingsScreen(
@@ -111,7 +150,11 @@ class RecoveryPromptTest {
             )
         }
 
-        onNodeWithText("Portable Vault Recovery").performClick()
+        if (list == null) {
+            onNodeWithText("Portable Vault Recovery").performClick()
+        } else {
+            onNodeWithText("Remove older vault copies").performScrollTo().performClick()
+        }
         onNodeWithText("Confirm it's you").assertIsDisplayed()
         return presenter
     }

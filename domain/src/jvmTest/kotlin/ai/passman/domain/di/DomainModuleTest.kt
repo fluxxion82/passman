@@ -2,9 +2,14 @@ package ai.passman.domain.di
 
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.settings.GetPortableVaultAccess
+import ai.passman.domain.settings.ListOlderVaultCopies
+import ai.passman.domain.settings.RemoveOlderVaultCopies
 import ai.passman.domain.settings.UpgradePortableVaultRecovery
+import ai.passman.domain.settings.model.OlderVaultCopies
+import ai.passman.domain.settings.model.OlderVaultCopy
 import ai.passman.domain.settings.model.PortableVaultAccess
 import ai.passman.domain.settings.model.PortableVaultUpgradeProposal
+import ai.passman.domain.settings.repository.OlderVaultCopiesRepository
 import ai.passman.domain.settings.repository.PortableVaultRepository
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -17,6 +22,27 @@ class DomainModuleTest {
     @AfterTest
     fun tearDown() {
         stopKoin()
+    }
+
+    @Test
+    fun `provides both older vault copy actions independently of recovery`() {
+        val koin = startKoin {
+            modules(
+                domainModule,
+                module {
+                    single<OlderVaultCopiesRepository> {
+                        object : OlderVaultCopiesRepository {
+                            override suspend fun list(): Outcome<OlderVaultCopies> = error("unexpected review")
+                            override suspend fun remove(review: OlderVaultCopies): Outcome<List<OlderVaultCopy>> =
+                                error("unexpected removal")
+                        }
+                    }
+                },
+            )
+        }.koin
+
+        assertIs<ListOlderVaultCopies>(koin.get<ListOlderVaultCopies>())
+        assertIs<RemoveOlderVaultCopies>(koin.get<RemoveOlderVaultCopies>())
     }
 
     @Test

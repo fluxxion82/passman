@@ -7,10 +7,16 @@ import ai.passman.domain.settings.GetClipboardExpiry
 import ai.passman.domain.settings.GetPortableVaultAccess
 import ai.passman.domain.settings.GetThemeMode
 import ai.passman.domain.settings.CopyToClipboard
+import ai.passman.domain.settings.ListOlderVaultCopies
+import ai.passman.domain.settings.RemoveOlderVaultCopies
 import ai.passman.domain.settings.SetClipboardExpiry
 import ai.passman.domain.settings.SetThemeMode
 import ai.passman.domain.settings.UpgradePortableVaultRecovery
 import ai.passman.domain.settings.model.ClipboardExpiry
+import ai.passman.domain.settings.model.OlderVaultCopies
+import ai.passman.domain.settings.model.OlderVaultCopy
+import ai.passman.domain.settings.model.OlderVaultCopyStatus
+import ai.passman.domain.settings.model.OlderVaultFormat
 import ai.passman.domain.settings.model.PortableVaultAccess
 import ai.passman.domain.settings.model.PortableVaultRecoveryFormat
 import ai.passman.domain.settings.model.PortableVaultStatus
@@ -97,6 +103,8 @@ class SettingsViewModelTest {
         copyToClipboard: CopyToClipboard? = null,
         upgradePortableVaultRecovery: UpgradePortableVaultRecovery? = null,
         biometrics: FakeBiometricUnlockRepository = biometricUnlock,
+        listOlderVaultCopies: ListOlderVaultCopies? = null,
+        removeOlderVaultCopies: RemoveOlderVaultCopies? = null,
     ) = SettingsViewModel(
         changeUserPassword = ChangeUserPassword(userRepository, RecordingUserPreferences, ValidateSignUpCredentials()),
         getClipboardExpiry = GetClipboardExpiry(preferences),
@@ -111,6 +119,8 @@ class SettingsViewModelTest {
         getPortableVaultAccess = getPortableVaultAccess,
         copyToClipboard = copyToClipboard,
         upgradePortableVaultRecovery = upgradePortableVaultRecovery,
+        listOlderVaultCopies = listOlderVaultCopies,
+        removeOlderVaultCopies = removeOlderVaultCopies,
     )
 
     @Test
@@ -412,6 +422,77 @@ class SettingsViewModelTest {
             "the startup read overwrote the user's selected theme",
         )
         assertEquals(ThemeMode.Dark, themePreferences.stored)
+    }
+
+    private val olderCopy = OlderVaultCopy("vault.premigration.v2", OlderVaultFormat.SuiteFive, OlderVaultCopyStatus.Ready)
+    private val review = object : OlderVaultCopies(listOf(olderCopy)) {}
+
+    @Test
+    fun `older copies need the master password and a separate single confirmation`() = runTest {
+        val list = mockk<ListOlderVaultCopies>()
+        val remove = mockk<RemoveOlderVaultCopies>()
+        val results = listOf(olderCopy.copy(status = OlderVaultCopyStatus.Changed))
+        coEvery { list.invoke() } returns Outcome.Success(review)
+        coEvery { remove.invoke(review) } returns Outcome.Success(results)
+        val vm = newVm(AcceptingUserRepository, listOlderVaultCopies = list, removeOlderVaultCopies = remove)
+        vm.onOlderVaultCopiesClicked()
+        vm.onRecoveryPasswordEntered("wrong")
+        runCurrent()
+        coVerify(exactly = 0) { list.invoke() }
+        assertNull(vm.olderVaultCopies.value)
+        assertEquals("That is not your master password.", vm.recoveryPasswordError.value)
+
+        vm.onRecoveryPasswordEntered(MASTER_PASSWORD)
+        runCurrent()
+        assertEquals(review.files, vm.olderVaultCopies.value)
+        assertNull(vm.portableVaultAccess.value)
+        coVerify(exactly = 0) { remove.invoke(any()) }
+        vm.onOlderVaultCopiesConfirmed()
+        vm.onOlderVaultCopiesConfirmed()
+        runCurrent()
+        assertEquals(results, vm.olderVaultCopies.value)
+        vm.onOlderVaultCopiesConfirmed()
+        runCurrent()
+        coVerify(exactly = 1) { remove.invoke(review) }
+    }
+
+    @Test
+    fun `a refused removal explains why and requires another review`() = runTest {
+        val list = mockk<ListOlderVaultCopies>()
+        val remove = mockk<RemoveOlderVaultCopies>()
+        coEvery { list.invoke() } returns Outcome.Success(review)
+        coEvery { remove.invoke(review) } returns Outcome.Error("Could not lock the vault.", TestFailure)
+        val vm = newVm(AcceptingUserRepository, listOlderVaultCopies = list, removeOlderVaultCopies = remove)
+        vm.onOlderVaultCopiesClicked()
+        vm.onRecoveryPasswordEntered(MASTER_PASSWORD)
+        runCurrent()
+        vm.onOlderVaultCopiesConfirmed()
+        runCurrent()
+        assertEquals("Could not lock the vault.", vm.olderVaultCopiesError.value)
+        assertEquals(OlderVaultCopyStatus.Kept, vm.olderVaultCopies.value?.single()?.status)
+        vm.onOlderVaultCopiesConfirmed()
+        runCurrent()
+        coVerify(exactly = 1) { remove.invoke(review) }
+    }
+
+    @Test
+    fun `dismissal and session lock both discard permission to remove copies`() = runTest {
+        val list = mockk<ListOlderVaultCopies>()
+        val remove = mockk<RemoveOlderVaultCopies>()
+        coEvery { list.invoke() } returns Outcome.Success(review)
+        val vm = newVm(AcceptingUserRepository, listOlderVaultCopies = list, removeOlderVaultCopies = remove)
+        for (lock in listOf(false, true)) {
+            vm.onOlderVaultCopiesClicked()
+            vm.onRecoveryPasswordEntered(MASTER_PASSWORD)
+            runCurrent()
+            assertEquals(review.files, vm.olderVaultCopies.value)
+            if (lock) sessionLock.update() else vm.onPortableVaultDialogDismissed()
+            runCurrent()
+            assertNull(vm.olderVaultCopies.value)
+            vm.onOlderVaultCopiesConfirmed()
+            runCurrent()
+        }
+        coVerify(exactly = 0) { remove.invoke(any()) }
     }
 
     @Test

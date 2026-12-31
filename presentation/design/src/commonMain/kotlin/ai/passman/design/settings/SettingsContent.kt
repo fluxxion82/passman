@@ -1,5 +1,8 @@
 package ai.passman.design.settings
 
+import ai.passman.domain.settings.model.OlderVaultCopy
+import ai.passman.domain.settings.model.OlderVaultCopyStatus
+import ai.passman.domain.settings.model.OlderVaultFormat
 import ai.passman.domain.settings.model.PortableVaultStatus
 import ai.passman.domain.settings.model.ThemeMode
 import ai.passman.domain.settings.model.PortableVaultAccess
@@ -95,6 +98,11 @@ fun SettingsContent(
     isUpgradingRecovery: Boolean,
     recoveryUpgradeError: String?,
     filesAreAppPrivate: Boolean = recoveryFilesAreAppPrivate,
+    olderVaultCopies: List<OlderVaultCopy>? = null,
+    removingOlderVaultCopies: Boolean = false,
+    olderVaultCopiesError: String? = null,
+    onOlderVaultCopiesClick: () -> Unit = {},
+    onOlderVaultCopiesConfirmed: () -> Unit = {},
 ) {
     Column(
         modifier = Modifier
@@ -130,6 +138,12 @@ fun SettingsContent(
             icon = changePassIcon,
             name = "Portable Vault Recovery",
             onClick = onPortableVaultAccessClick,
+        )
+
+        SettingsText(
+            icon = changePassIcon,
+            name = "Remove older vault copies",
+            onClick = onOlderVaultCopiesClick,
         )
 
         SettingsText(
@@ -206,6 +220,16 @@ fun SettingsContent(
                     onConfirm = onBiometricEnrollConfirmed,
                 )
             }
+        }
+
+        if (olderVaultCopies != null) {
+            OlderVaultCopiesDialog(
+                files = olderVaultCopies,
+                busy = removingOlderVaultCopies,
+                error = olderVaultCopiesError,
+                onConfirm = onOlderVaultCopiesConfirmed,
+                onDismiss = onPortableVaultDialogDismissed,
+            )
         }
 
         if (portableVaultDialogVisible) {
@@ -361,6 +385,77 @@ private fun BiometricEnrolDialog(
             }
         }
     }
+}
+
+@Composable
+private fun OlderVaultCopiesDialog(
+    files: List<OlderVaultCopy>,
+    busy: Boolean,
+    error: String?,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val ready = files.any { it.status == OlderVaultCopyStatus.Ready }
+    Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
+        Surface(shape = MaterialTheme.shapes.large) {
+            Column(Modifier.padding(24.dp)) {
+                Text("Older vault copies", style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.height(12.dp))
+                if (busy) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                    Text("Removing copies…")
+                } else {
+                    Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                        if (files.isEmpty()) Text("No older vault copies found.")
+                        if (ready) {
+                            Text("Only files marked for removal will be deleted. This cannot be undone.")
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        Text("Your current vault and .bak stay in place. Saving an entry normally replaces .bak.")
+                        Text("Copies in backups are not affected.")
+                        for (file in files) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(file.name, style = MaterialTheme.typography.bodyMedium)
+                            Text(file.format.label(), style = MaterialTheme.typography.bodySmall)
+                            Text(file.status.label(), fontWeight = FontWeight.Bold)
+                        }
+                        if (ready) {
+                            Spacer(Modifier.height(16.dp))
+                            PassmanPrimaryButton(text = "Remove marked copies", onClick = onConfirm)
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    PassmanPrimaryButton(
+                        text = if (ready) "Cancel" else "Done",
+                        onClick = onDismiss,
+                        modifier = Modifier.align(Alignment.End),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun OlderVaultFormat.label() = when (this) {
+    OlderVaultFormat.Current -> "Portable vault with a recovery password or phrase"
+    OlderVaultFormat.PortableRsa -> "Portable vault with a P12 file"
+    OlderVaultFormat.Rsa -> "Older RSA vault"
+    OlderVaultFormat.SuiteFive -> "Vault protected by your master password"
+    OlderVaultFormat.Unknown -> "Unknown format"
+}
+
+private fun OlderVaultCopyStatus.label() = when (this) {
+    OlderVaultCopyStatus.Ready -> "Marked for removal"
+    OlderVaultCopyStatus.Unreadable -> "Kept, not readable by this account"
+    OlderVaultCopyStatus.Unsafe -> "Kept, could not safely read this file"
+    OlderVaultCopyStatus.UnrecognizedName -> "Kept, could not verify the file name"
+    OlderVaultCopyStatus.InvalidContents -> "Kept, could not read the password list"
+    OlderVaultCopyStatus.Changed -> "Kept, the file changed"
+    OlderVaultCopyStatus.VaultChanged -> "Kept, the vault or recovery details changed"
+    OlderVaultCopyStatus.Failed -> "Could not safely remove this file"
+    OlderVaultCopyStatus.Kept -> "Kept"
+    OlderVaultCopyStatus.Removed -> "Removed"
 }
 
 @Composable

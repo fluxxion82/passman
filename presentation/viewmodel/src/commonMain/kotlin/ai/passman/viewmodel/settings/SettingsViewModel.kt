@@ -5,10 +5,15 @@ import ai.passman.domain.initialization.GetAppVersion
 import ai.passman.domain.settings.GetClipboardExpiry
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.GetThemeMode
+import ai.passman.domain.settings.ListOlderVaultCopies
+import ai.passman.domain.settings.RemoveOlderVaultCopies
 import ai.passman.domain.settings.SetClipboardExpiry
 import ai.passman.domain.settings.SetThemeMode
 import ai.passman.domain.settings.GetPortableVaultAccess
 import ai.passman.domain.settings.UpgradePortableVaultRecovery
+import ai.passman.domain.settings.model.OlderVaultCopies
+import ai.passman.domain.settings.model.OlderVaultCopy
+import ai.passman.domain.settings.model.OlderVaultCopyStatus
 import ai.passman.domain.settings.model.PortableVaultAccess
 import ai.passman.domain.settings.model.ClipboardExpiry
 import ai.passman.domain.settings.model.PortableVaultUpgradeProposal
@@ -46,6 +51,8 @@ open class SettingsViewModel(
     private val getPortableVaultAccess: GetPortableVaultAccess? = null,
     private val copyToClipboard: CopyToClipboard? = null,
     private val upgradePortableVaultRecovery: UpgradePortableVaultRecovery? = null,
+    private val listOlderVaultCopies: ListOlderVaultCopies? = null,
+    private val removeOlderVaultCopies: RemoveOlderVaultCopies? = null,
 ) : BaseViewModel() {
     val navigation = Channel<SettingsNavigation>(Channel.RENDEZVOUS)
     val userMessages = Channel<String>(Channel.BUFFERED)
@@ -104,7 +111,13 @@ open class SettingsViewModel(
     val isUpgradingRecovery = MutableStateFlow(false)
     val recoveryUpgradeError = MutableStateFlow<String?>(null)
 
-    /** True while the master-password prompt is up, which is until the recovery material is read. */
+    private var copyReview: OlderVaultCopies? = null
+    private val copies = MutableStateFlow<List<OlderVaultCopy>?>(null)
+    val olderVaultCopies = copies.asStateFlow()
+    val reviewingOlderVaultCopies = MutableStateFlow(false)
+    val removingOlderVaultCopies = MutableStateFlow(false)
+    val olderVaultCopiesError = MutableStateFlow<String?>(null)
+
     val pendingRecoveryReveal = MutableStateFlow(false)
     val recoveryPasswordError = MutableStateFlow<String?>(null)
     private var revealGeneration = 0L
@@ -359,6 +372,16 @@ open class SettingsViewModel(
         pendingRecoveryReveal.value = true
     }
 
+    fun onOlderVaultCopiesClicked() {
+        invalidateReveal()
+        if (listOlderVaultCopies == null || removeOlderVaultCopies == null) {
+            viewModelScope.launch { userMessages.send("Older vault copies are unavailable") }
+            return
+        }
+        reviewingOlderVaultCopies.value = true
+        pendingRecoveryReveal.value = true
+    }
+
     fun onRecoveryPasswordDismissed() = invalidateReveal()
 
     private fun invalidateReveal() {
@@ -366,6 +389,11 @@ open class SettingsViewModel(
         revealGeneration++
         revealJob?.cancel()
         revealJob = null
+        copyReview = null
+        copies.value = null
+        reviewingOlderVaultCopies.value = false
+        removingOlderVaultCopies.value = false
+        olderVaultCopiesError.value = null
         pendingRecoveryReveal.value = false
         recoveryPasswordError.value = null
         portableVaultDialogVisible.value = false
@@ -386,7 +414,6 @@ open class SettingsViewModel(
      */
     fun onRecoveryPasswordEntered(password: String) {
         if (!pendingRecoveryReveal.value || revealJob?.isActive == true) return
-        val access = getPortableVaultAccess ?: return
         val generation = revealGeneration
         revealJob = viewModelScope.launch {
             val verified = verifyMasterPassword(password)
@@ -399,7 +426,20 @@ open class SettingsViewModel(
             // An upgrade can outlive its dialog and replace the password we would read.
             upgradeJob?.join()
             if (generation != revealGeneration || !isActive) return@launch
-            val outcome = access()
+            if (reviewingOlderVaultCopies.value) {
+                val outcome = listOlderVaultCopies?.invoke() ?: return@launch
+                if (generation != revealGeneration || !isActive) return@launch
+                pendingRecoveryReveal.value = false
+                when (outcome) {
+                    is Outcome.Success -> {
+                        copyReview = outcome.value
+                        copies.value = outcome.value.files
+                    }
+                    is Outcome.Error -> userMessages.send(outcome.message)
+                }
+                return@launch
+            }
+            val outcome = getPortableVaultAccess?.invoke() ?: return@launch
             if (generation != revealGeneration || !isActive) return@launch
             pendingRecoveryReveal.value = false
             when (outcome) {
@@ -409,6 +449,29 @@ open class SettingsViewModel(
                 }
                 is Outcome.Error -> userMessages.send(outcome.message)
             }
+        }
+    }
+
+    fun onOlderVaultCopiesConfirmed() {
+        val review = copyReview ?: return
+        val remove = removeOlderVaultCopies ?: return
+        if (review.files.none { it.status == OlderVaultCopyStatus.Ready }) return
+        copyReview = null
+        removingOlderVaultCopies.value = true
+        val generation = revealGeneration
+        revealJob = viewModelScope.launch {
+            val outcome = remove(review)
+            if (!isActive || generation != revealGeneration) return@launch
+            when (outcome) {
+                is Outcome.Success -> copies.value = outcome.value
+                is Outcome.Error -> {
+                    olderVaultCopiesError.value = outcome.message
+                    copies.value = review.files.map {
+                        if (it.status == OlderVaultCopyStatus.Ready) it.copy(status = OlderVaultCopyStatus.Kept) else it
+                    }
+                }
+            }
+            removingOlderVaultCopies.value = false
         }
     }
 

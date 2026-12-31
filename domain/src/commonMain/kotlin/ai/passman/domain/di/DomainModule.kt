@@ -91,6 +91,8 @@ import ai.passman.domain.settings.ClearSyncLog
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.GetClipboardExpiry
 import ai.passman.domain.settings.GetPortableVaultAccess
+import ai.passman.domain.settings.ListOlderVaultCopies
+import ai.passman.domain.settings.RemoveOlderVaultCopies
 import ai.passman.domain.user.VerifyMasterPassword
 import ai.passman.domain.settings.GetPreservedCopies
 import ai.passman.domain.settings.RestorePreservedCopy
@@ -224,6 +226,8 @@ val domainModule = module {
     single { CopyToClipboard(repository = get()) }
     single { GetClipboardExpiry(preferences = get()) }
     single { GetPortableVaultAccess(repository = get()) }
+    single { ListOlderVaultCopies(repository = get()) }
+    single { RemoveOlderVaultCopies(repository = get()) }
     single { UpgradePortableVaultRecovery(repository = get()) }
     single { SetClipboardExpiry(preferences = get()) }
     single { GetThemeMode(preferences = get()) }

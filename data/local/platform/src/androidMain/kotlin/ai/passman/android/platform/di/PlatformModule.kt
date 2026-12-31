@@ -35,10 +35,12 @@ import ai.passman.platform.service.JvmKeystoreLifecycle
 import ai.passman.platform.service.KeystoreLifecycle
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.platform.storage.PasswordDatabaseStorage
+import ai.passman.platform.recovery.JvmOlderVaultCopiesRepository
 import ai.passman.platform.recovery.JvmPortableVaultRecovery
 import ai.passman.platform.recovery.JvmPortableVaultRepository
 import ai.passman.platform.vault.JvmPortableCmsVaultFormat
 import ai.passman.platform.vault.PortableVaultFormat
+import ai.passman.domain.settings.repository.OlderVaultCopiesRepository
 import ai.passman.domain.settings.repository.PortableVaultRepository
 import ai.passman.platform.connectivity.JvmFingerprintService
 import ai.passman.platform.transfer.JvmPasswordTransferService
@@ -84,7 +86,8 @@ val platformModule = module {
         LocalBiometricUnlockPreferences(encryptedFactory = get(), coroutinesContextFacade = get())
     }
     single { BiometricUnlock(bioAuthService = get(), store = get()) }
-    single<PasswordDatabaseStorage> { JvmPasswordDatabaseStorage(platform = get()) }
+    single { JvmPasswordDatabaseStorage(platform = get()) }
+    single<PasswordDatabaseStorage> { get<JvmPasswordDatabaseStorage>() }
     single<KeyringRepository> { KeyringStore(platform = get()) }
     single<KeystoreLifecycle> { JvmKeystoreLifecycle(keystoreClient = get()) }
     single<PasswordTransferService> { JvmPasswordTransferService(client = get()) }
@@ -103,6 +106,15 @@ val platformModule = module {
     single<PasswordHasher> { JvmPasswordHasher() }
     single<SecureRandomService> { JvmSecureRandomService() }
     single { JvmPortableVaultRecovery(platform = get(), random = get()) }
+    single<OlderVaultCopiesRepository> {
+        JvmOlderVaultCopiesRepository(
+            userPreferences = get(),
+            recovery = get(),
+            storage = get(),
+            vaultCipher = get(),
+            coroutinesContextFacade = get(),
+        )
+    }
     single<PortableVaultRepository> {
         JvmPortableVaultRepository(
             userPreferences = get(),

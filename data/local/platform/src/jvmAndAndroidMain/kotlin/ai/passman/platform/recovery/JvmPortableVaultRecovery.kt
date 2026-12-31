@@ -160,6 +160,10 @@ class JvmPortableVaultRecovery(
         }
     }
 
+    // Reviewing copies must never restore or replace a P12.
+    internal fun readPinnedMaterial(username: String, record: RecoveryRecord): RecoveryKeyMaterial =
+        pinnedMaterial(keyStore(username, record.p12Password), record)
+
     internal fun open(username: String, sessionKey: VaultSessionKey): RecoveryKeyMaterial {
         val record = readRecord(username, sessionKey)
         val store = try {
