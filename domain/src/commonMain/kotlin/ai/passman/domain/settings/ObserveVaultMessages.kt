@@ -4,21 +4,20 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
 
 class ObserveVaultMessages {
-    private val messages = Channel<String>(Channel.BUFFERED)
+    private val messages = Channel<String>(Channel.UNLIMITED)
 
-    internal fun removalInterrupted() {
-        messages.trySend("Removing copies was interrupted. Check the list again.")
+    internal fun removalInterrupted(username: String) {
+        messages.trySend("Removing copies for $username was interrupted. Check the list again.")
     }
 
-    internal fun upgradeFinished(success: Boolean) {
-        messages.trySend(if (success) UPGRADE_SUCCEEDED else UNFINISHED_UPGRADE)
+    internal fun upgradeFinished(username: String, success: Boolean) {
+        val message = if (success) {
+            "Recovery phrase upgraded for $username."
+        } else {
+            "The recovery phrase upgrade for $username did not finish. Open Portable Vault Recovery to check."
+        }
+        messages.trySend(message)
     }
 
     operator fun invoke() = messages.receiveAsFlow()
-
-    companion object {
-        const val UPGRADE_SUCCEEDED = "Recovery phrase upgraded."
-        const val UNFINISHED_UPGRADE =
-            "The recovery phrase upgrade did not finish. Open Portable Vault Recovery to check."
-    }
 }

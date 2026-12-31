@@ -38,6 +38,9 @@ import org.koin.core.scope.Scope
 
 private const val NOT_CONVERTED = "Open your password list first."
 private const val UNREADABLE_VAULT = "The current vault cannot be opened. All copies were kept."
+private const val RSA_OPEN_FAILURE =
+    "The current vault could not be opened. Open your password list to try again. All copies were kept."
+private const val UPGRADE_PENDING = "Finish the recovery phrase upgrade first. All copies were kept."
 private const val EMPTY_PASSWORD_LIST = "Your password list is empty. All copies were kept."
 
 internal class JvmOlderVaultCopiesRepository(
@@ -57,15 +60,15 @@ internal class JvmOlderVaultCopiesRepository(
     )
 
     private class Review(
-        val username: String,
+        username: String,
         val sessionId: String,
         val candidates: List<Candidate>,
-    ) : OlderVaultCopies(candidates.map { it.item }) {
+    ) : OlderVaultCopies(username, candidates.map { it.item }) {
         var used = false
     }
 
     override suspend fun list(): Outcome<OlderVaultCopies> =
-        withVault<OlderVaultCopies>(ifEmpty = object : OlderVaultCopies(emptyList()) {}) { vault ->
+        withVault<OlderVaultCopies>(ifEmpty = { username -> object : OlderVaultCopies(username, emptyList()) {} }) { vault ->
             val candidates = vault.files.names().map { vault.inspect(it) }
             Outcome.Success(Review(vault.username, vault.sessionId, candidates))
         }
@@ -81,13 +84,16 @@ internal class JvmOlderVaultCopiesRepository(
         }
     }
 
-    private suspend fun <T : Any> withVault(ifEmpty: T? = null, action: (Vault) -> Outcome<T>): Outcome<T> =
+    private suspend fun <T : Any> withVault(
+        ifEmpty: ((String) -> T)? = null,
+        action: (Vault) -> Outcome<T>,
+    ): Outcome<T> =
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
                 val user = userPreferences.getUser() as? AppUser.LoggedIn
                     ?: return@catchingCancellable failure("Sign in first.")
                 if (ifEmpty != null && storage.noOlderVaultCopies(user.userName)) {
-                    return@catchingCancellable Outcome.Success(ifEmpty)
+                    return@catchingCancellable Outcome.Success(ifEmpty(user.userName))
                 }
                 val sessionId = userPreferences.getSessionId()
                 passmanSessionScope(sessionId) { scope ->
@@ -116,10 +122,14 @@ internal class JvmOlderVaultCopiesRepository(
                             val readable = catchingCancellable {
                                 openRsaVault(live, user.userName, snapshot.record).fill(0)
                             }.isSuccess
-                            return@withOlderVaultFiles failure(if (readable) NOT_CONVERTED else UNREADABLE_VAULT)
+                            return@withOlderVaultFiles failure(if (readable) NOT_CONVERTED else RSA_OPEN_FAILURE)
                         }
                         val opened = CmsKekVaultCodec.open(live, listOf(snapshot.record.secret))
-                        if (opened !is CmsKekVaultCodec.Opened) return@withOlderVaultFiles failure(UNREADABLE_VAULT)
+                        if (opened !is CmsKekVaultCodec.Opened) {
+                            val previous = snapshot.record.legacySecret
+                            val pending = previous != null && recovery.opensWith(live, previous)
+                            return@withOlderVaultFiles failure(if (pending) UPGRADE_PENDING else UNREADABLE_VAULT)
+                        }
                         if (opened.plaintext.isEmpty()) return@withOlderVaultFiles failure(EMPTY_PASSWORD_LIST)
                         val rows = entries(opened.plaintext)
                         if (rows == null) {

@@ -443,8 +443,10 @@ private fun OlderVaultCopiesDialog(
                                 OlderVaultCopyStatus.Ready
                             } else file.status
                             val extra = file.extraEntryCount ?: 0
-                            val detail = if (extra > 0 && status != OlderVaultCopyStatus.Removed) {
-                                val label = if (extra == 1) "1 entry or newer version" else "$extra entries or newer versions"
+                            val compared = status == OlderVaultCopyStatus.Ready ||
+                                status == OlderVaultCopyStatus.HasOwnEntries || status == OlderVaultCopyStatus.Kept
+                            val detail = if (extra > 0 && compared) {
+                                val label = if (extra == 1) "1 entry or version" else "$extra entries or versions"
                                 ", has $label that your current vault does not have"
                             } else ""
                             Text(status.label() + detail, fontWeight = FontWeight.Bold)

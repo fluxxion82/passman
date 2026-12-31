@@ -208,11 +208,11 @@ class JvmPortableVaultRepositoryTest {
 
     @Test
     fun `commitUpgrade propagates cancellation while reading the user`() =
-        assertReadCancellation { repository.commitUpgrade(object : PortableVaultUpgradeProposal("unused") {}) }
+        assertReadCancellation { repository.commitUpgrade(object : PortableVaultUpgradeProposal("work", "unused") {}) }
 
     @Test
     fun `commitUpgrade maps a user read exception to PortableVaultFailure`() =
-        assertReadFailure { repository.commitUpgrade(object : PortableVaultUpgradeProposal("unused") {}) }
+        assertReadFailure { repository.commitUpgrade(object : PortableVaultUpgradeProposal("work", "unused") {}) }
 
     private suspend fun access(): PortableVaultAccess =
         assertIs<Outcome.Success<PortableVaultAccess>>(repository.getAccess()).value
@@ -292,6 +292,7 @@ class JvmPortableVaultRepositoryTest {
             assertContentEquals(rsa, storage.read("work"))
 
             val abandoned = assertIs<Outcome.Success<PortableVaultUpgradeProposal>>(repository.proposeUpgrade()).value
+            assertEquals("work", abandoned.username)
             assertTrue(abandoned.isNew)
             assertTrue(Bip39RecoveryPhrase.isValid(abandoned.phrase))
             assertFalse(abandoned.toString().contains(abandoned.phrase))

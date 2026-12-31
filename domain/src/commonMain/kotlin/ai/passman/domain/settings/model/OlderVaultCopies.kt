@@ -1,7 +1,7 @@
 package ai.passman.domain.settings.model
 
 /** Confirmation must return the original review, never a list of paths supplied by the screen. */
-abstract class OlderVaultCopies(val files: List<OlderVaultCopy>)
+abstract class OlderVaultCopies(val username: String, val files: List<OlderVaultCopy>)
 
 data class OlderVaultCopy(
     val name: String,

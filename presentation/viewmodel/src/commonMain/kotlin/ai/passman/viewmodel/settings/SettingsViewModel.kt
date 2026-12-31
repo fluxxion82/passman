@@ -6,8 +6,6 @@ import ai.passman.domain.settings.GetClipboardExpiry
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.GetThemeMode
 import ai.passman.domain.settings.ListOlderVaultCopies
-import ai.passman.domain.settings.ObserveVaultMessages.Companion.UNFINISHED_UPGRADE
-import ai.passman.domain.settings.ObserveVaultMessages.Companion.UPGRADE_SUCCEEDED
 import ai.passman.domain.settings.RemoveOlderVaultCopies
 import ai.passman.domain.settings.SetClipboardExpiry
 import ai.passman.domain.settings.SetThemeMode
@@ -128,7 +126,6 @@ open class SettingsViewModel(
     private var revealGeneration = 0L
     private var revealJob: Job? = null
     private var upgradeJob: Job? = null
-    private var unreportedCommitFailure = false
 
     /**
      * Enrolment state for the signed-in account.
@@ -393,10 +390,6 @@ open class SettingsViewModel(
     private fun invalidateReveal() {
         // Key derivation can still return after cancellation.
         revealGeneration++
-        if (unreportedCommitFailure) {
-            unreportedCommitFailure = false
-            userMessages.trySend(UNFINISHED_UPGRADE)
-        }
         revealJob?.cancel()
         revealJob = null
         copyReview = null
@@ -544,7 +537,7 @@ open class SettingsViewModel(
                     proposal.value = outcome.value
                     isUpgradingRecovery.value = false
                 }
-                is Outcome.Error -> refreshRecovery(generation, outcome.message)
+                is Outcome.Error -> refreshRecovery(generation, proposalError = outcome.message)
             }
         }
     }
@@ -560,37 +553,31 @@ open class SettingsViewModel(
         // Dismissal clears the screen but must not interrupt a confirmed write.
         upgradeJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             val outcome = upgrade.commit(saved)
-            if (!isActive) return@launch
-            if (generation != revealGeneration) {
-                val message = when (outcome) {
-                    is Outcome.Success -> UPGRADE_SUCCEEDED
-                    is Outcome.Error -> UNFINISHED_UPGRADE
-                }
-                userMessages.send(message)
-                return@launch
-            }
-            unreportedCommitFailure = outcome is Outcome.Error
+            if (!isActive || generation != revealGeneration) return@launch
             revealJob = viewModelScope.launch {
-                refreshRecovery(generation, (outcome as? Outcome.Error)?.message)
+                refreshRecovery(generation, commitError = (outcome as? Outcome.Error)?.message)
             }
         }
     }
 
     // A failed proposal can still convert the vault, and a failed commit can install the phrase.
-    private suspend fun refreshRecovery(generation: Long, error: String?) {
+    private suspend fun refreshRecovery(
+        generation: Long,
+        proposalError: String? = null,
+        commitError: String? = null,
+    ) {
         val outcome = getPortableVaultAccess?.invoke() ?: return
         if (!currentCoroutineContext().isActive || generation != revealGeneration) return
-        unreportedCommitFailure = false
         isUpgradingRecovery.value = false
         when (outcome) {
             is Outcome.Success -> {
                 portableVaultAccess.value = outcome.value
-                recoveryUpgradeError.value = error
-                if (error != null) userMessages.send(error)
+                recoveryUpgradeError.value = proposalError ?: commitError
+                if (proposalError != null) userMessages.send(proposalError)
             }
             is Outcome.Error -> {
                 portableVaultDialogVisible.value = false
-                userMessages.send(if (error == null) outcome.message else "$error\n${outcome.message}")
+                userMessages.send(if (proposalError == null) outcome.message else "$proposalError\n${outcome.message}")
             }
         }
     }

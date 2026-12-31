@@ -14,7 +14,7 @@ class RemoveOlderVaultCopies(
         try {
             repository.remove(review, chosen)
         } catch (cancelled: CancellationException) {
-            messages.removalInterrupted()
+            messages.removalInterrupted(review.username)
             throw cancelled
         }
 }

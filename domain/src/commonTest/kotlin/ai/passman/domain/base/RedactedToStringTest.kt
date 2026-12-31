@@ -103,7 +103,7 @@ class RedactedToStringTest {
 
     @Test
     fun `a proposed recovery phrase is redacted even inside an outcome`() {
-        val proposal = object : PortableVaultUpgradeProposal("$SECRET-proposed") {}
+        val proposal = object : PortableVaultUpgradeProposal("work", "$SECRET-proposed") {}
         assertRedacted(proposal)
         assertRedacted(Outcome.Success(proposal))
     }

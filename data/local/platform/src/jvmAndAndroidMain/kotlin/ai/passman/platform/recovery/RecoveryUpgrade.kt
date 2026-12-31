@@ -19,8 +19,8 @@ internal class RecoveryUpgrade(
     private val format: PortableVaultFormat,
     private val storage: PasswordDatabaseStorage,
 ) {
-    class Proposal(val username: String, val before: ByteArray, phrase: String, isNew: Boolean) :
-        PortableVaultUpgradeProposal(phrase, isNew)
+    class Proposal(username: String, val before: ByteArray, phrase: String, isNew: Boolean) :
+        PortableVaultUpgradeProposal(username, phrase, isNew)
 
     fun propose(username: String, key: VaultSessionKey): Proposal {
         check(storage.exists(username)) { "no vault to upgrade" }

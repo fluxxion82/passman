@@ -165,11 +165,12 @@ internal class LiveVaultEntries(entries: List<PasswordEntry>) {
                 uncovered.addAll(indices)
                 continue
             }
+            val allDeleted = local.all { it.isTombstoned }
             val remaining = local.toMutableList()
             for (index in indices) {
                 val entry = rows[index]
                 val match = remaining.firstOrNull { sameContent(it, entry) }
-                    ?: remaining.firstOrNull { it.isTombstoned && !entry.isTombstoned }
+                    ?: remaining.firstOrNull()?.takeIf { allDeleted && !entry.isTombstoned }
                     ?: local.singleOrNull()?.takeIf {
                         indices.size == 1 && it.dateCreated > entry.dateCreated && unchangedByMerge(it, entry)
                     }

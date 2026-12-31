@@ -63,7 +63,7 @@ class RecoveryPromptTest {
     fun `leaving Settings drops the proposed phrase without committing it`() = runComposeUiTest {
         val visible = mutableStateOf(true)
         val upgrade = mockk<UpgradePortableVaultRecovery>()
-        val proposal = object : PortableVaultUpgradeProposal("new phrase") {}
+        val proposal = object : PortableVaultUpgradeProposal("work", "new phrase") {}
         coEvery { upgrade.propose() } returns Outcome.Success(proposal)
         val presenter = openRecoveryPrompt(upgrade) { visible.value }
         onNode(hasSetTextAction()).performTextInput("master")
@@ -88,7 +88,7 @@ class RecoveryPromptTest {
         val remove = mockk<RemoveOlderVaultCopies>()
         val eligible = OlderVaultCopy("vault.premigration.v2", OlderVaultFormat.SuiteFive, OlderVaultCopyStatus.Ready)
         val kept = OlderVaultCopy("vault.unreadable.other", OlderVaultFormat.PortableRsa, OlderVaultCopyStatus.Unreadable)
-        val review = object : OlderVaultCopies(listOf(eligible, kept)) {}
+        val review = object : OlderVaultCopies("work", listOf(eligible, kept)) {}
         coEvery { list.invoke() } returns Outcome.Success(review)
         coEvery { remove.invoke(review, emptySet()) } returns Outcome.Success(
             listOf(eligible.copy(status = OlderVaultCopyStatus.Removed), kept),
@@ -124,7 +124,7 @@ class RecoveryPromptTest {
         )
         val second = first.copy(name = "vault.unreadable.second", modifiedAtMs = date + 86_400_000L, entryCount = 1, extraEntryCount = 1)
         val kept = first.copy(name = "vault.unreadable.other", status = OlderVaultCopyStatus.Changed, entryCount = 5, extraEntryCount = 4)
-        val review = object : OlderVaultCopies(listOf(first, second, kept)) {}
+        val review = object : OlderVaultCopies("work", listOf(first, second, kept)) {}
         coEvery { list.invoke() } returns Outcome.Success(review)
         coEvery { remove.invoke(review, setOf(second.name)) } returns Outcome.Success(
             listOf(first.copy(status = OlderVaultCopyStatus.Kept), second.copy(status = OlderVaultCopyStatus.Removed), kept),
@@ -133,8 +133,8 @@ class RecoveryPromptTest {
         onNode(hasSetTextAction()).performTextInput("master")
         onNodeWithText("Continue").performClick()
         onNodeWithText("${formatDate(date)} · 7 entries").performScrollTo().assertIsDisplayed()
-        onNodeWithText("Kept, has 2 entries or newer versions that your current vault does not have").performScrollTo().assertIsDisplayed()
-        onNodeWithText("Kept, has 1 entry or newer version that your current vault does not have").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Kept, has 2 entries or versions that your current vault does not have").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Kept, has 1 entry or version that your current vault does not have").performScrollTo().assertIsDisplayed()
         onNodeWithText("for good", substring = true).assertDoesNotExist()
         onNodeWithText("Remove ${kept.name}").assertDoesNotExist()
         onNodeWithText("Remove ${first.name}").performScrollTo().performClick()
@@ -145,6 +145,8 @@ class RecoveryPromptTest {
         coVerify(exactly = 0) { remove.invoke(any(), any()) }
         onNodeWithText("Remove 1 file and lose up to 1 entry for good").performScrollTo().performClick()
         onNodeWithText("Remove ${first.name}").assertDoesNotExist()
+        onNodeWithText("Kept, the copy or your current password list changed").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Kept, has 2 entries or versions that your current vault does not have").performScrollTo().assertIsDisplayed()
         coVerify(exactly = 1) { remove.invoke(review, setOf(second.name)) }
     }
 
@@ -153,7 +155,7 @@ class RecoveryPromptTest {
         val list = mockk<ListOlderVaultCopies>()
         val remove = mockk<RemoveOlderVaultCopies>()
         val item = OlderVaultCopy("vault.premigration.v2", OlderVaultFormat.SuiteFive, OlderVaultCopyStatus.Ready)
-        val review = object : OlderVaultCopies(listOf(item)) {}
+        val review = object : OlderVaultCopies("work", listOf(item)) {}
         val result = CompletableDeferred<Outcome<List<OlderVaultCopy>>>()
         coEvery { list.invoke() } returns Outcome.Success(review)
         coEvery { remove.invoke(review, emptySet()) } coAnswers { result.await() }

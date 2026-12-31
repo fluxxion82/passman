@@ -79,7 +79,7 @@ class JvmPortableVaultRecovery(
         PortableVaultStatus.Unreadable
     }
 
-    private fun opensWith(bytes: ByteArray, secret: String): Boolean {
+    internal fun opensWith(bytes: ByteArray, secret: String): Boolean {
         val result = CmsKekVaultCodec.open(bytes, listOf(secret))
         if (result !is CmsKekVaultCodec.Opened) return false
         result.plaintext.fill(0)
