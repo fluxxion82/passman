@@ -178,7 +178,7 @@ class ConfirmDevicePairingTest {
         pendingPairingState.replace(
             PendingPairing(
                 peerBundleBytes = "{}".encodeToByteArray(),
-                safetyNumber = "00000 00000 00000 00000 00000",
+                safetyNumber = "00000 00000 00000 00000 00000 00000 00000 00000 00000 00000 00000 00000",
                 peerAddress = PAIRING_PEER_HOST,
             ),
             PAIRING_OWNER,

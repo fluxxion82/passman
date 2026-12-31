@@ -237,7 +237,7 @@ class GetArmedQrPairingTest {
         fixture.pendingPairingState.replace(
             PendingPairing(
                 peerBundleBytes = fixture.encoded(SCANNER_BUNDLE),
-                safetyNumber = "12345 67890 12345 67890 12345",
+                safetyNumber = "12345 67890 12345 67890 12345 67890 12345 67890 12345 67890 12345 67890",
                 peerAddress = REMOTE_HOST,
             ),
             OWNER,

@@ -35,7 +35,7 @@ sealed interface QrPairingEvent {
  * The QR carries a random nonce that never leaves this device except on that screen. A peer that
  * scanned it can key an HMAC on it over both canonical identity bundles; nobody who only reached the
  * plaintext pairing port can. So a proof that verifies is a possession proof — evidence the peer
- * physically saw this screen — and it is what lets the ceremony skip the 25-digit compare that
+ * physically saw this screen — and it is what lets the ceremony skip the 60-digit compare that
  * otherwise carries the whole burden of proving there is no machine in the middle. Because the proof
  * covers both bundles, it also binds that possession to *these two identities*: an attacker who
  * relays a scanned code cannot swap in its own bundle without invalidating the proof.

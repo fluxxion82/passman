@@ -101,7 +101,7 @@ class PendingPairingState(
  * to what the code said before this device pushes anything back — a code pointing at a machine in
  * the middle fails here, having told that machine nothing. And the push carries a proof that this
  * device saw the code: an HMAC keyed on the code's nonce over both canonical bundles, which is what
- * lets the peer skip the manual compare. Without a code, every byte of this is what it always was.
+ * lets the peer skip the manual compare.
  */
 class BeginDevicePairing(
     private val fingerprintService: FingerprintService,
@@ -162,6 +162,17 @@ class BeginDevicePairing(
             is Outcome.Success -> result.value
             is Outcome.Error -> return result
         }
+        // Typing or scanning this device's own address would pair it with itself.
+        val localEncoding = local.canonicalEncoding()
+        val peerEncoding = peer.canonicalEncoding()
+        if (localEncoding.contentEquals(peerEncoding)) {
+            return Outcome.Error(
+                "The device at this address has the same identity as this one. " +
+                    "Check that you entered the other device's address.",
+                TransferFailure.GeneralTransferFailure,
+            )
+        }
+
         // Own bundle first, the fetched one second. The order is frozen protocol, not taste: the
         // peer rebuilds these same bytes from the other side (QrPairingSession.onInboundBundle,
         // where its own roles are reversed) and a proof over any other ordering will not verify.
@@ -169,7 +180,7 @@ class BeginDevicePairing(
             PROOF_BASE64.encode(
                 fingerprintService.hmacSha256(
                     key = qr.nonce,
-                    data = local.canonicalEncoding() + peer.canonicalEncoding(),
+                    data = localEncoding + peerEncoding,
                 ),
             )
         }
