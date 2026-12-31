@@ -97,7 +97,7 @@ fun PgpKeyDetailsScreen(
                 buildList {
                     key?.publicKey?.fingerprint?.let { add("Fingerprint: $it") }
                     for (name in pending.unreadableFiles) {
-                        add("Could not read $name. This export may lack newer subkeys.")
+                        add("$name could not be fully checked. This export may lack newer subkeys.")
                     }
                 }.joinToString("\n")
             } else {

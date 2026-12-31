@@ -9,7 +9,8 @@ import ai.passman.domain.pgp.repository.PgpRepository
  * Returns a temporary armored copy of the selected secret ring. Every non-empty secret must
  * be protected and the passphrase must unlock the primary. The copy retains that protection.
  * Signature packets are copied as they are, including versions this app cannot read.
- * Show the names of any unreadable copies before the user confirms the export.
+ * Files known to hold this key that could not be fully checked are named; show them before the
+ * user confirms the export. A damaged file whose key cannot be identified is not among them.
  *
  * Call [discard] when the copy is no longer needed. Android recipients may read it later,
  * but logout, idle lock, process start or another export can remove it before they do.

@@ -228,8 +228,8 @@ class PgpDeletionScreenTest {
 
         onNodeWithText(
             "Fingerprint: FP42\n" +
-                "Could not read damaged.asc. This export may lack newer subkeys.\n" +
-                "Could not read partial.gpg. This export may lack newer subkeys.",
+                "damaged.asc could not be fully checked. This export may lack newer subkeys.\n" +
+                "partial.gpg could not be fully checked. This export may lack newer subkeys.",
         ).assertIsDisplayed()
         onNodeWithText("Export").assertIsEnabled()
     }
