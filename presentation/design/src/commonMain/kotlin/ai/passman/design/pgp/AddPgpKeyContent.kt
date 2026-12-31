@@ -131,6 +131,19 @@ fun AddPgpKeyContent(
             },
         )
 
+        val showKeySizeNotice = when (currentAlgorithm) {
+            PgpKeyAlgorithm.ED25519, PgpKeyAlgorithm.ED25519_X25519 -> true
+            PgpKeyAlgorithm.ECDSA_ECDH -> currentLength == "256"
+            else -> false
+        }
+        if (showKeySizeNotice) {
+            Text(
+                text = "NIST is retiring this key size. It is still widely used and existing keys keep working.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Start) {
             Checkbox(
                 checked = isExpirationChecked,

@@ -8,6 +8,7 @@ import ai.passman.domain.pgp.GetPgpKey
 import ai.passman.domain.pgp.ModifySubKey
 import ai.passman.domain.pgp.UpdateUserId
 import ai.passman.domain.pgp.exception.PgpFailure
+import ai.passman.domain.pgp.model.PgpKeyAlgorithm
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.SubKeyAction
 import ai.passman.domain.pgp.model.UserId
@@ -64,6 +65,40 @@ import kotlinx.coroutines.awaitCancellation
 
 @OptIn(ExperimentalTestApi::class)
 class PgpCreationScreenTest {
+    @Test
+    fun addPgpKey_showsKeySizeNoticeOnlyForBothEd25519ChoicesAndP256() = runComposeUiTest {
+        val notice = "NIST is retiring this key size. It is still widely used and existing keys keep working."
+        val requests = mutableListOf<CreatePgpKeyPair.CreatePgpKey>()
+        val create = mockk<CreatePgpKeyPair>()
+        coEvery { create(capture(requests)) } returns Outcome.Success("created")
+        val vm = PgpAddKeyViewModel(create, mockk(), mockk())
+        val host = SnackbarHostState()
+        openForm { AddPgpKeyScreen(it, host, vm) }
+
+        onNodeWithText(notice).assertDoesNotExist()
+        runOnIdle { vm.onAlgorithmSelected(PgpKeyAlgorithm.ED25519) }
+        onNodeWithText(notice).assertIsDisplayed()
+        runOnIdle { vm.onAlgorithmSelected(PgpKeyAlgorithm.ED448_X448) }
+        onNodeWithText(notice).assertDoesNotExist()
+        runOnIdle { vm.onAlgorithmSelected(PgpKeyAlgorithm.ED25519_X25519) }
+        onNodeWithText(notice).assertIsDisplayed()
+
+        runOnIdle { vm.onAlgorithmSelected(PgpKeyAlgorithm.ECDSA_ECDH) }
+        onNodeWithText(notice).assertDoesNotExist()
+        runOnIdle { vm.onLengthSelected("521") }
+        onNodeWithText(notice).assertDoesNotExist()
+        runOnIdle { vm.onLengthSelected("256") }
+        onNodeWithText(notice).assertIsDisplayed()
+
+        field("Password").performTextInput("key passphrase")
+        onNodeWithText("Create Key").performClick()
+        runOnIdle {
+            val request = requests.single()
+            assertEquals(PgpKeyAlgorithm.ECDSA_ECDH, request.algorithm)
+            assertEquals(256, request.length)
+        }
+    }
+
     @Test
     fun addPgpKey_unconfirmedSaveRequiresAcknowledgementEvenAfterEscape() = runComposeUiTest {
         val create = mockk<CreatePgpKeyPair>()
