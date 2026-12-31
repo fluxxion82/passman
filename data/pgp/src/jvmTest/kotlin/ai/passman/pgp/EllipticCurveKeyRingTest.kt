@@ -6,6 +6,7 @@ import ai.passman.keys.model.ED448
 import ai.passman.keys.model.PGPKeyAlgo
 import ai.passman.keys.model.X25519
 import ai.passman.keys.model.X448
+import ai.passman.pgp.utils.PgpGenerationException
 import ai.passman.pgp.utils.PgpHelper
 import ai.passman.pgp.utils.PgpKeyRingSupport
 import ai.passman.pgp.utils.PgpKeys
@@ -51,6 +52,21 @@ class EllipticCurveKeyRingTest {
         assertEquals(256, ringFor(ECDSA, length = 256).first.bitStrength)
         assertEquals(384, ringFor(ECDSA, length = 384).first.bitStrength)
         assertEquals(521, ringFor(ECDSA, length = 521).first.bitStrength)
+    }
+
+    @Test
+    fun `a NIST length of 512 still generates P-521 keys`() {
+        val (primary, subkey) = ringFor(ECDSA, length = 512)
+
+        assertEquals(521, primary.bitStrength)
+        assertEquals(521, subkey.bitStrength)
+    }
+
+    @Test
+    fun `an unknown NIST length is refused`() {
+        assertFailsWith<PgpGenerationException> {
+            ringFor(ECDSA, length = 255)
+        }
     }
 
     @Test

@@ -75,14 +75,11 @@ object PgpKeys {
      */
     private val SELF_SIGNING_PRIMARIES = setOf<PGPKeyAlgo>(EDDSA, ED25519, ED448, ECDSA)
 
-    /**
-     * The NIST curve behind a requested key length. P-521 is offered as "521" because that is its
-     * real field size; anything unrecognised lands on P-256, the curve the dropdown defaults to.
-     */
     private fun curveForLength(length: Int): ECCurve = when (length) {
         384 -> ECCurve.NIST_P384
         521, 512 -> ECCurve.NIST_P521
-        else -> ECCurve.NIST_P256
+        256 -> ECCurve.NIST_P256
+        else -> throw PgpGenerationException("Unsupported NIST curve length: $length")
     }
     private val HASH_PREFERENCES = intArrayOf(
         HashAlgorithmTags.SHA512,

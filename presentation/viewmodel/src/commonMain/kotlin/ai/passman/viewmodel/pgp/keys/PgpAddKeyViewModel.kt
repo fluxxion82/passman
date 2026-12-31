@@ -83,7 +83,7 @@ class PgpAddKeyViewModel(
             PgpKeyAlgorithm.RSA_ENCRYPT -> rsaLengths
             PgpKeyAlgorithm.ED25519,
             PgpKeyAlgorithm.ED25519_X25519 -> listOf("256")
-            PgpKeyAlgorithm.ECDSA_ECDH -> listOf("256", "384", "521")
+            PgpKeyAlgorithm.ECDSA_ECDH -> listOf("384", "521", "256")
             PgpKeyAlgorithm.ED448_X448 -> listOf("448")
         }
         lengthState.value = lengthOptions.value.first()

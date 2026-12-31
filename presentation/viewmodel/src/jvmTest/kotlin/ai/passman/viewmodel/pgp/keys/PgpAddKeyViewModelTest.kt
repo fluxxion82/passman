@@ -66,6 +66,18 @@ class PgpAddKeyViewModelTest {
         assertEquals(rsa.associateWith { listOf("4096", "3072") }, options, "RSA must offer only 4096 and 3072")
     }
 
+    @Test
+    fun onAlgorithmSelected_defaultsNistTo384() = runTest {
+        val vm = PgpAddKeyViewModel(createPgpKey, addPassword, mockk())
+        assertEquals(PgpKeyAlgorithm.RSA_ENCRYPT, vm.currentAlgorithm.value)
+
+        vm.onAlgorithmSelected(PgpKeyAlgorithm.ECDSA_ECDH)
+        runCurrent()
+
+        assertEquals(listOf("384", "521", "256"), vm.lengthOptions.value)
+        assertEquals("384", vm.lengthState.value)
+    }
+
     /**
      * RSA-4096 generation takes seconds — the widest double-tap window in the app. The existing
      * isLoading flag flipped inside the coroutine, which leaves a race before it runs; the guard
