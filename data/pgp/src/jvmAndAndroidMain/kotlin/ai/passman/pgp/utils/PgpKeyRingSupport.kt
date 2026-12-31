@@ -4,6 +4,7 @@ import org.bouncycastle.bcpg.ArmoredInputStream
 import org.bouncycastle.bcpg.BCPGInputStream
 import org.bouncycastle.bcpg.BCPGOutputStream
 import org.bouncycastle.bcpg.PacketTags
+import org.bouncycastle.bcpg.PublicKeyAlgorithmTags
 import org.bouncycastle.bcpg.PublicKeyPacket
 import org.bouncycastle.openpgp.PGPUtil
 import org.bouncycastle.openpgp.operator.bc.BcKeyFingerprintCalculator
@@ -26,9 +27,8 @@ import java.io.InputStream
  *   success — and because the dropped subkey's signature packets are left unread, every *later*
  *   subkey is silently lost too. The ring looks whole and is not.
  * - A **v6 key** with an unknown algorithm is accepted outright as an opaque blob, with a
- *   `bitStrength` derived from the raw material length. This is the case that matters for the
- *   post-quantum algorithms of RFC 9580, which require v6: such a key lists as a normal entry,
- *   reports thousands of "bits", and fails only later with a generic error.
+ *   `bitStrength` derived from the raw material length. Such a key can list as a normal entry
+ *   and fail only later with a generic error.
  *
  * Reading the packet headers ourselves catches all three with one pass, and reports the algorithm
  * id so the user is told what their key actually uses instead of "import failed".
@@ -123,6 +123,7 @@ fun inspectKeyRingSupport(bytes: ByteArray): PgpKeyRingSupport =
 private fun inspectKeyRingPackets(packets: ByteArray): PgpKeyRingSupport {
     val reader = PacketReader(packets)
     var sawKeyPacket = false
+    var primaryVersion: Int? = null
 
     while (true) {
         // Anything other than a clean end of input means the rest of the file is unaccounted for,
@@ -137,9 +138,10 @@ private fun inspectKeyRingPackets(packets: ByteArray): PgpKeyRingSupport {
         }
         if (packet.tag !in KEY_PACKET_TAGS) continue
         sawKeyPacket = true
+        if (packet.isPrimary) primaryVersion = packet.version
 
         val algorithm = packet.algorithmId() ?: return PgpKeyRingSupport.NotAKeyRing
-        if (algorithm !in SUPPORTED_ALGORITHMS) {
+        if (!packet.supports(algorithm, primaryVersion)) {
             return PgpKeyRingSupport.UnsupportedAlgorithm(algorithm)
         }
     }
@@ -223,7 +225,7 @@ private fun scanDeletionPackets(packets: ByteArray, primaries: MutableList<Delet
     val reader = PacketReader(packets)
     val calculator = BcKeyFingerprintCalculator()
     var complete = true
-    var inRing = false
+    var primaryVersion: Int? = null
     while (reader.position < packets.size) {
         val start = reader.position
         val packet = try {
@@ -236,16 +238,18 @@ private fun scanDeletionPackets(packets: ByteArray, primaries: MutableList<Delet
             continue
         }
         if (packet.truncated) complete = false
-        val primary = packet.tag == TAG_PUBLIC_KEY || packet.tag == TAG_SECRET_KEY
-        if (primary) inRing = true
-        if (!inRing) complete = false
+        if (packet.isPrimary) primaryVersion = packet.version
+        if (primaryVersion == null) complete = false
         when (packet.tag) {
             TAG_PUBLIC_SUBKEY, TAG_SECRET_SUBKEY -> {
                 // Even an unknown subkey algorithm belongs to the preceding primary. Its
                 // packet boundary is enough to continue looking for other owners.
                 val algorithm = packet.algorithmId()
-                if (algorithm == null) complete = false
-                if (algorithm !in SUPPORTED_ALGORITHMS) continue
+                if (algorithm == null) {
+                    complete = false
+                    continue
+                }
+                if (!packet.supports(algorithm, primaryVersion)) continue
             }
             TAG_PUBLIC_KEY, TAG_SECRET_KEY, PacketTags.SIGNATURE, PacketTags.TRUST,
             PacketTags.USER_ID, PacketTags.USER_ATTRIBUTE -> Unit
@@ -257,7 +261,7 @@ private fun scanDeletionPackets(packets: ByteArray, primaries: MutableList<Delet
         // Decode one bounded packet at a time so a bad packet cannot hide the next primary.
         try {
             val input = BCPGInputStream.wrap(packets.inputStream(start, reader.position - start))
-            if (!primary) {
+            if (!packet.isPrimary) {
                 val decoded = input.readPacket()
                 // Surplus bytes after the key material could be another ring.
                 if (packet.tag == TAG_PUBLIC_SUBKEY &&
@@ -290,7 +294,7 @@ private fun scanDeletionPackets(packets: ByteArray, primaries: MutableList<Delet
             complete = false
         }
     }
-    return complete && inRing
+    return complete && primaryVersion != null
 }
 
 /** What one step of [PacketReader] produced. */
@@ -302,13 +306,21 @@ private sealed interface PacketRead {
     data object Unreadable : PacketRead
 
     data class Packet(val tag: Int, val body: ByteArray, val truncated: Boolean) : PacketRead {
+        val isPrimary: Boolean get() = tag == TAG_PUBLIC_KEY || tag == TAG_SECRET_KEY
+        val version: Int? get() = body.firstOrNull()?.toInt()?.and(0xFF)
+
+        fun supports(algorithm: Int, primaryVersion: Int?): Boolean =
+            algorithm in SUPPORTED_ALGORITHMS ||
+                (algorithm == PublicKeyAlgorithmTags.MLKEM768_X25519 &&
+                    (tag == TAG_PUBLIC_SUBKEY || tag == TAG_SECRET_SUBKEY) &&
+                    version == PublicKeyPacket.VERSION_4 && primaryVersion == PublicKeyPacket.VERSION_4)
+
         /**
          * The algorithm byte, or null if the body is too short or the version is one nobody has
          * defined. v4, v5 (LibrePGP) and v6 all place it directly after the 4-byte creation time;
          * only v2/v3 differ, by carrying a validity period first.
          */
         fun algorithmId(): Int? {
-            val version = body.firstOrNull()?.toInt()?.and(0xFF) ?: return null
             val offset = when (version) {
                 2, 3 -> ALGORITHM_OFFSET_V3
                 4, 5, 6 -> ALGORITHM_OFFSET_V4

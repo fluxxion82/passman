@@ -8,6 +8,8 @@ import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.domain.pgp.model.PgpVerifiedText
 import ai.passman.pgp.service.PgpClient
 import ai.passman.pgp.utils.PgpKeyRingSupport
+import ai.passman.pgp.utils.PgpKeys
+import ai.passman.pgp.utils.inspectKeyFileForDeletion
 import ai.passman.pgp.utils.inspectKeyRingSupport
 import java.io.File
 import java.nio.file.Files
@@ -17,6 +19,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 class HistoricalKeyInputTest {
     private val client = PgpClient()
@@ -42,6 +45,39 @@ class HistoricalKeyInputTest {
     @Test
     fun rsa2048_existingKeysRemainUsable() {
         assertUsable("rsa2048", "F38F91976A88F7182A552E8A8E14ED38ED57292D")
+    }
+
+    @Test
+    fun rfc9980_v4MlKemSubkeyOpensBothMessageFormats() {
+        val primary = "342e5db2de345215cb2c944f7102ffed3b9cf12d"
+        val subkey = "e51dbfea51936988b5428fffa4f95f985ed61a51"
+
+        fun fixture(name: String) = assertNotNull(javaClass.getResourceAsStream("/rfc9980/$name.asc"))
+            .use { it.readBytes() }
+
+        fun keyFile(kind: String): File {
+            val bytes = fixture("v4-$kind")
+            assertEquals(PgpKeyRingSupport.Supported, inspectKeyRingSupport(bytes))
+            val inventory = inspectKeyFileForDeletion(bytes)
+            assertTrue(inventory.complete)
+            val owner = inventory.primaries.single()
+            assertEquals(primary, owner.fingerprint)
+            assertEquals(kind == "secret", owner.secret)
+            return File(directory, "$kind.asc").apply { writeBytes(bytes) }
+        }
+
+        val public = PgpKeys.loadPublicKeyRing(keyFile("public").path)
+        val secret = PgpKeyRef(keyFile("secret").path, primary.uppercase())
+        val encryptionKey = public.publicKeys.asSequence().single { !it.isMasterKey }
+        assertEquals(35, encryptionKey.algorithm)
+        assertEquals(subkey, encryptionKey.fingerprint.toHexString())
+        val privateKey = PgpKeys.loadSecretKeyRing(secret).secretKeys.asSequence().single { !it.isMasterKey }
+        assertEquals(subkey, privateKey.fingerprint.toHexString())
+
+        for (format in listOf("seipd-v1", "seipd-v2")) {
+            val result = client.decryptPgpMessage(fixture(format).decodeToString(), secret, "")
+            assertEquals("Testing\n", assertIs<Outcome.Success<PgpDecryption>>(result, format).value.output, format)
+        }
     }
 
     private fun assertUsable(name: String, fingerprint: String) {

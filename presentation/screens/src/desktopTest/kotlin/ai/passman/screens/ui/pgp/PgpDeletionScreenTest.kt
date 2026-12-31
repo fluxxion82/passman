@@ -168,6 +168,22 @@ class PgpDeletionScreenTest {
     }
 
     @Test
+    fun subKeys_omitBitStrengthOnlyForMlKem() = runComposeUiTest {
+        val hybrid = key(7L).publicKey
+        every { hybrid.algorithm } returns "ML-KEM-768+X25519"
+        every { hybrid.bitStrength } returns 192
+        val classical = key(8L).publicKey
+        every { classical.algorithm } returns "ECDH"
+        every { classical.bitStrength } returns 192
+        openDetails(key(42L, subKeys = listOf(hybrid, classical)), null)
+
+        onNodeWithText("Sub Keys").performClick()
+        onNodeWithText("ML-KEM-768+X25519", useUnmergedTree = true).assertIsDisplayed()
+        onNodeWithText("ML-KEM-768+X25519 · 192 bit", useUnmergedTree = true).assertDoesNotExist()
+        onNodeWithText("ECDH · 192 bit", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
     fun subKeys_shorteningClearsSelection() = runComposeUiTest {
         val subKeys = listOf(key(7L).publicKey, key(8L).publicKey)
         val events = openDetails(key(42L, subKeys = subKeys), key(42L, subKeys = subKeys.drop(1)))

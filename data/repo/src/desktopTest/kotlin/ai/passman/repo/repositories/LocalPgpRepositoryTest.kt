@@ -2,7 +2,9 @@ package ai.passman.repo.repositories
 
 import ai.passman.domain.pgp.model.PgpKeyRef
 import ai.passman.domain.connectivity.model.TrustedDevice
+import ai.passman.keys.model.ECDSA
 import ai.passman.keys.model.EDDSA
+import ai.passman.keys.model.RSA
 import ai.passman.pgp.bundled.BundledDeveloperKey
 import ai.passman.pgp.service.PgpClient
 import ai.passman.pgp.utils.PgpHelper
@@ -14,6 +16,7 @@ import ai.passman.crypto.io.DurableFiles
 import ai.passman.crypto.io.DurableWriter
 import ai.passman.domain.pgp.model.PgpKeyAlgorithm
 import ai.passman.repo.Platform
+import ai.passman.repo.datamapper.toAlgorithm
 import ai.passman.domain.base.DefaultContextFacade
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
@@ -35,6 +38,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.util.Base64
+import java.util.Date
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -60,6 +64,8 @@ import org.bouncycastle.bcpg.SignaturePacket
 import org.bouncycastle.bcpg.SymmetricKeyAlgorithmTags
 import org.bouncycastle.bcpg.TrustPacket
 import org.bouncycastle.bcpg.UserIDPacket
+import org.bouncycastle.bcpg.sig.KeyFlags
+import org.bouncycastle.openpgp.PGPKeyPair
 import org.bouncycastle.openpgp.PGPObjectFactory
 import org.bouncycastle.openpgp.PGPPublicKey
 import org.bouncycastle.openpgp.PGPPublicKeyRing
@@ -68,11 +74,13 @@ import org.bouncycastle.openpgp.PGPSecretKey
 import org.bouncycastle.openpgp.PGPSecretKeyRing
 import org.bouncycastle.openpgp.PGPSignature
 import org.bouncycastle.openpgp.PGPSignatureGenerator
+import org.bouncycastle.openpgp.PGPSignatureSubpacketGenerator
 import org.bouncycastle.openpgp.operator.bc.BcKeyFingerprintCalculator
 import org.bouncycastle.openpgp.operator.bc.BcPBESecretKeyDecryptorBuilder
 import org.bouncycastle.openpgp.operator.bc.BcPGPContentSignerBuilder
 import org.bouncycastle.openpgp.operator.bc.BcPGPContentVerifierBuilderProvider
 import org.bouncycastle.openpgp.operator.bc.BcPGPDigestCalculatorProvider
+import org.bouncycastle.openpgp.operator.bc.BcPGPKeyPairGeneratorProvider
 
 class LocalPgpRepositoryTest {
     private lateinit var localDir: File
@@ -809,6 +817,55 @@ class LocalPgpRepositoryTest {
             assertEquals("ECDH", pair.publicKey.subKeys.single().algorithm)
             assertEquals("ECDH", assertNotNull(pair.secretKey).subKeys.single().algorithm)
         }
+    }
+
+    @Test
+    fun getKeys_labelsMlKemSubkeysOnEd25519RsaAndP384Rings() = runBlocking {
+        saveWithMlKemSubkey("key", publicRing, secretRing)
+        for ((algorithm, length) in listOf(RSA to 3072, ECDSA to 384)) {
+            val generator = PgpKeys.createPgpKeyRingGenerator(
+                userId = "$algorithm <user@example.com>",
+                algorithm = algorithm,
+                length = length,
+                expirationInSeconds = 0,
+                password = "test-password",
+                s2kCount = 0x60,
+            )
+            saveWithMlKemSubkey("$algorithm", generator.generatePublicKeyRing(), generator.generateSecretKeyRing())
+        }
+
+        val pairs = repository.getKeys()
+        assertEquals(3, pairs.size)
+        for (pair in pairs) {
+            assertTrue(pair.hasPublicKeyFile)
+            assertTrue(pair.canSign)
+            val public = pair.publicKey.subKeys.single { it.algorithm == "ML-KEM-768+X25519" }
+            val secret = assertNotNull(pair.secretKey).subKeys.single { it.fingerprint == public.fingerprint }
+            assertEquals(public.algorithm, secret.algorithm)
+            assertEquals(35, public.algorithm.toAlgorithm())
+        }
+    }
+
+    private fun saveWithMlKemSubkey(name: String, public: PGPPublicKeyRing, secret: PGPSecretKeyRing) {
+        val generator = BcPGPKeyPairGeneratorProvider().get(4, Date())
+        val primary = PGPKeyPair(public.publicKey, PgpKeys.getPrivateKey(secret.secretKey, "test-password"))
+        val flags = PGPSignatureSubpacketGenerator()
+        flags.setKeyFlags(false, KeyFlags.ENCRYPT_COMMS or KeyFlags.ENCRYPT_STORAGE)
+        val subkey = PGPSecretKey(
+            primary,
+            generator.generateMLKEM768X25519KeyPair(),
+            BcPGPDigestCalculatorProvider()[HashAlgorithmTags.SHA1],
+            flags.generate(),
+            null,
+            BcPGPContentSignerBuilder(public.publicKey.algorithm, HashAlgorithmTags.SHA512),
+            PgpKeys.createSecretKeyEncryptor("test-password".toCharArray(), s2kCount = 0x60),
+        )
+        PgpKeys.saveSecretKeyRingToFile(
+            PGPSecretKeyRing.insertSecretKey(secret, subkey), File(pgpUserDir, "${name}_secret_ring.asc").path,
+        )
+        PgpKeys.savePublicKeyRingToFile(
+            PGPPublicKeyRing.insertPublicKey(public, subkey.publicKey), File(pgpUserDir, "${name}_public_ring.asc").path,
+        )
     }
 
     @Test

@@ -3,6 +3,7 @@ package ai.passman.design.pgp
 import ai.passman.design.core.button.passmanButtonBorder
 import ai.passman.design.passmanColors
 import ai.passman.design.util.formatDate
+import ai.passman.domain.pgp.model.MLKEM768_X25519_LABEL
 import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.model.PgpKeyPair
 import ai.passman.domain.pgp.model.UserId
@@ -159,7 +160,9 @@ fun PgpKeyDetails(
                     }}")
                     Text("Key ID: ${longToHex(pgpKeyPair.publicKey.keyId).takeLast(8)}")
                     Text("Algorithm: ${pgpKeyPair.publicKey.algorithm}")
-                    Text("Bit Strength: ${pgpKeyPair.publicKey.bitStrength}")
+                    if (pgpKeyPair.publicKey.algorithm != MLKEM768_X25519_LABEL) {
+                        Text("Bit Strength: ${pgpKeyPair.publicKey.bitStrength}")
+                    }
                     Text("Creation Time: ${formatDate(pgpKeyPair.publicKey.creationTime)}")
                     pgpKeyPair.publicKey.expirationTime?.let { expirationTime ->
                         Text("Expiration Time: ${formatDate(expirationTime)}")
@@ -379,7 +382,11 @@ fun SubKeyDetails(
                             }
                         }
                         Text(
-                            text = "${it.algorithm} · ${it.bitStrength} bit",
+                            text = if (it.algorithm == MLKEM768_X25519_LABEL) {
+                                it.algorithm
+                            } else {
+                                "${it.algorithm} · ${it.bitStrength} bit"
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

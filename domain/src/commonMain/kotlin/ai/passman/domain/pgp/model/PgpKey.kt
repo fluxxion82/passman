@@ -3,6 +3,8 @@ package ai.passman.domain.pgp.model
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
+const val MLKEM768_X25519_LABEL = "ML-KEM-768+X25519"
+
 // trust, validity
 @Serializable
 data class PgpKey(

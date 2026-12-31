@@ -1,5 +1,7 @@
 package ai.passman.repo.datamapper
 
+import ai.passman.domain.pgp.model.MLKEM768_X25519_LABEL
+
 fun Int.toAlgorithm(): String {
     return when (this) {
         1 -> "RSA"
@@ -16,9 +18,9 @@ fun Int.toAlgorithm(): String {
         26 -> "X448"
         27 -> "Ed25519"
         28 -> "Ed448"
+        35 -> MLKEM768_X25519_LABEL
         in 100..110 -> "EXPERIMENTAL ($this)"
-        // Keep the id. A key from a newer implementation renders here, and "Unknown" alone leaves
-        // the user with nothing to search for; "Unknown (35)" is an answer.
+        // Keep the id so the user can look up an unfamiliar algorithm.
         else -> "Unknown ($this)"
     }
 }
@@ -39,6 +41,7 @@ fun String.toAlgorithm(): Int {
         "X448" -> 26
         "Ed25519" -> 27
         "Ed448" -> 28
+        MLKEM768_X25519_LABEL -> 35
         else -> 100
     }
 }

@@ -7,9 +7,11 @@ import org.bouncycastle.bcpg.PaddingPacket
 import org.bouncycastle.openpgp.PGPPublicKeyRing
 import org.bouncycastle.openpgp.PGPUtil
 import org.bouncycastle.openpgp.jcajce.JcaPGPObjectFactory
+import org.bouncycastle.openpgp.operator.bc.BcPGPKeyPairGeneratorProvider
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.Base64
+import java.util.Date
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -164,6 +166,57 @@ class PgpKeyRingSupportTest {
     @Test
     fun `algorithms with composite key parsers still need explicit application support`() {
         for (id in listOf(30, 35)) assertUnsupported(id)
+    }
+
+    @Test
+    fun `ML-KEM is never a primary or a standalone subkey`() {
+        val unsupported = PgpKeyRingSupport.UnsupportedAlgorithm(35)
+        for (tag in listOf(PacketTags.PUBLIC_KEY, PacketTags.SECRET_KEY)) {
+            assertEquals(unsupported, inspectKeyRingSupport(developerRingBytes() + keyPacket(tag, 4, 35)))
+        }
+        for (tag in listOf(PacketTags.PUBLIC_SUBKEY, PacketTags.SECRET_SUBKEY)) {
+            val orphan = keyPacket(tag, 4, 35)
+            assertEquals(unsupported, inspectKeyRingSupport(orphan))
+            assertFalse(inspectKeyFileForDeletion(orphan).complete)
+        }
+    }
+
+    @Test
+    fun `ML-KEM requires version four on both the subkey and its current primary`() {
+        val unsupported = PgpKeyRingSupport.UnsupportedAlgorithm(35)
+        for (tag in listOf(PacketTags.PUBLIC_SUBKEY, PacketTags.SECRET_SUBKEY)) {
+            val primaryTag = if (tag == PacketTags.PUBLIC_SUBKEY) PacketTags.PUBLIC_KEY else PacketTags.SECRET_KEY
+            val primary = keyPacket(primaryTag, 4, RSA)
+            val subkey = keyPacket(tag, 4, 35)
+            for (version in listOf(2, 3, 5, 6)) {
+                val otherPrimary = keyPacket(primaryTag, version, RSA)
+                assertEquals(unsupported, inspectKeyRingSupport(primary + otherPrimary + subkey))
+                assertEquals(unsupported, inspectKeyRingSupport(primary + keyPacket(tag, version, 35)))
+            }
+        }
+    }
+
+    @Test
+    fun `other composite algorithms remain unsupported as primaries and subkeys`() {
+        for (id in listOf(30, 31, 36)) {
+            assertUnsupported(id)
+            for (tag in listOf(PacketTags.PUBLIC_SUBKEY, PacketTags.SECRET_SUBKEY)) {
+                val packets = developerRingBytes() + keyPacket(tag, 4, id)
+                assertEquals(PgpKeyRingSupport.UnsupportedAlgorithm(id), inspectKeyRingSupport(packets))
+            }
+        }
+    }
+
+    @Test
+    fun `deletion checks damaged ML-KEM subkeys only in supported rings`() {
+        val v4 = developerRingBytes()
+        val v6 = BcPGPKeyPairGeneratorProvider().get(6, Date()).generateEd25519KeyPair().publicKey.encoded
+        for (tag in listOf(PacketTags.PUBLIC_SUBKEY, PacketTags.SECRET_SUBKEY)) {
+            val damaged = keyPacket(tag, 4, 35)
+            assertFalse(inspectKeyFileForDeletion(v4 + damaged).complete)
+            assertTrue(inspectKeyFileForDeletion(v4 + keyPacket(tag, 6, 35)).complete)
+            assertTrue(inspectKeyFileForDeletion(v4 + v6 + damaged).complete)
+        }
     }
 
     @Test
