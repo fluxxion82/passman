@@ -255,7 +255,7 @@ internal class VaultReconciler(
         val staged = entriesOf(claimed.readBytes())
         if (staged.isEmpty()) return true
         val live = LiveVaultEntries(entriesOf(passwordDatabaseStorage.read(userName)))
-        return live.countUncovered(staged) == 0
+        return live.subsumes(staged)
     }
 
     private suspend fun prepareReplacement(

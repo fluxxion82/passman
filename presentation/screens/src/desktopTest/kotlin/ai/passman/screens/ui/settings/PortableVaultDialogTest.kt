@@ -136,6 +136,16 @@ class PortableVaultDialogTest {
     }
 
     @Test
+    fun `private files keep the older backup warning without asking for an inaccessible backup`() = runComposeUiTest {
+        showDialog(PortableVaultRecoveryFormat.Bip39English24, true, status = PortableVaultStatus.Ready)
+        onNodeWithText("Make a new backup of the vault file.", substring = true).assertDoesNotExist()
+        onNodeWithText(
+            "Backups made before this version still need their P12 file.",
+            substring = true,
+        ).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
     fun `a ready vault shows an existing P12 for older backups only`() = runComposeUiTest {
         showDialog(PortableVaultRecoveryFormat.Bip39English24, false, status = PortableVaultStatus.Ready, hasP12 = true)
         onNodeWithText("P12 for older backups only: profile/recovery.p12").performScrollTo().assertIsDisplayed()
@@ -185,6 +195,13 @@ class PortableVaultDialogTest {
         showDialog(PortableVaultRecoveryFormat.Bip39English24, false, status = PortableVaultStatus.Unreadable)
         onNodeWithText("The vault on this device cannot be opened. This phrase opens backups made with it").assertIsDisplayed()
         onNodeWithText("Phrase and vault file are enough", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `the same outside click closes recovery when no phrase is proposed`() = runComposeUiTest {
+        showDialog(PortableVaultRecoveryFormat.LegacyBase64Url, false)
+        onNode(isDialog()).performMouseInput { click(Offset(5f, 5f)) }
+        onNode(isDialog()).assertDoesNotExist()
     }
 
     @Test

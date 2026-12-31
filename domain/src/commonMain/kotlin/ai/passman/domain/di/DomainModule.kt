@@ -51,7 +51,7 @@ import ai.passman.domain.keystore.persistence.KeystoreEventPersistence
 import ai.passman.domain.password.AddPassword
 import ai.passman.domain.password.DecodeTotpQrImage
 import ai.passman.domain.password.GenerateTotpCode
-import ai.passman.domain.settings.ObserveVaultCopyRemovalInterruptions
+import ai.passman.domain.settings.ObserveVaultMessages
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 import ai.passman.domain.password.DeletePassword
@@ -228,9 +228,9 @@ val domainModule = module {
     single { GetClipboardExpiry(preferences = get()) }
     single { GetPortableVaultAccess(repository = get()) }
     single { ListOlderVaultCopies(repository = get()) }
-    single { ObserveVaultCopyRemovalInterruptions() }
-    single { RemoveOlderVaultCopies(repository = get(), interruptions = get()) }
-    single { UpgradePortableVaultRecovery(repository = get()) }
+    single { ObserveVaultMessages() }
+    single { RemoveOlderVaultCopies(repository = get(), messages = get()) }
+    single { UpgradePortableVaultRecovery(repository = get(), messages = get()) }
     single { SetClipboardExpiry(preferences = get()) }
     single { GetThemeMode(preferences = get()) }
     single { SetThemeMode(preferences = get()) }

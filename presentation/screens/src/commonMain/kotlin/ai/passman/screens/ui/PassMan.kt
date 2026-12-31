@@ -108,7 +108,7 @@ fun PassMan(
     // always on the stack, so popping through it keeps Back from returning to Home.
     val sessionLock: SessionLockViewModel = koinViewModel()
     LaunchedEffect(sessionLock, snackbarHostState) {
-        sessionLock.removalInterruptions.collect { snackbarHostState.showSnackbar(it) }
+        sessionLock.vaultMessages.collect { snackbarHostState.showSnackbar(it) }
     }
     LaunchedEffect(navController) {
         sessionLock.locks.collect {

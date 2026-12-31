@@ -33,10 +33,11 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import org.bouncycastle.asn1.ASN1Primitive
 import org.koin.core.qualifier.named
 import org.koin.core.scope.Scope
 
+private const val NOT_CONVERTED = "Open your password list first."
+private const val UNREADABLE_VAULT = "The current vault cannot be opened. All copies were kept."
 private const val EMPTY_PASSWORD_LIST = "Your password list is empty. All copies were kept."
 
 internal class JvmOlderVaultCopiesRepository(
@@ -48,7 +49,12 @@ internal class JvmOlderVaultCopiesRepository(
     private val entryIdentity: PasswordEntryIdentity,
     private val afterDelete: () -> Unit = {},
 ) : OlderVaultCopiesRepository {
-    private class Candidate(val item: OlderVaultCopy, val ciphertext: ByteArray? = null)
+    private class Candidate(
+        val item: OlderVaultCopy,
+        val ciphertext: ByteArray? = null,
+        // The copy must be byte-identical at confirmation, so positions identify even twin rows.
+        val uncovered: Set<Int> = emptySet(),
+    )
 
     private class Review(
         val username: String,
@@ -95,18 +101,25 @@ internal class JvmOlderVaultCopiesRepository(
                         context.ensureActive()
                         val live = catchingCancellable { files.readLive() }.getOrNull()
                             ?: return@withOlderVaultFiles failure("Could not read the current vault. All copies were kept.")
-                        if (live.isEmpty()) return@withOlderVaultFiles failure(EMPTY_PASSWORD_LIST)
-                        if (vaultKind(live) != VaultKind.Current) {
-                            return@withOlderVaultFiles failure("Open your password list first.")
+                        if (live.isEmpty()) {
+                            return@withOlderVaultFiles failure("The current vault file is empty. All copies were kept.")
+                        }
+                        val kind = vaultKind(live)
+                        if (kind == VaultKind.NotPortable) {
+                            if (live[0] == 0x30.toByte()) return@withOlderVaultFiles failure(UNREADABLE_VAULT)
+                            val readable = catchingCancellable { openImport(live, key, scope).plaintext.fill(0) }.isSuccess
+                            return@withOlderVaultFiles failure(if (readable) NOT_CONVERTED else UNREADABLE_VAULT)
                         }
                         val snapshot = catchingCancellable { recovery.snapshot(user.userName, key) }.getOrNull()
                             ?: return@withOlderVaultFiles failure("Could not read the recovery record. All copies were kept.")
-                        val opened = CmsKekVaultCodec.open(live, listOf(snapshot.record.secret))
-                        if (opened !is CmsKekVaultCodec.Opened) {
-                            return@withOlderVaultFiles failure(
-                                "Could not open the current vault with your recovery details. All copies were kept.",
-                            )
+                        if (kind == VaultKind.LegacyRsa) {
+                            val readable = catchingCancellable {
+                                openRsaVault(live, user.userName, snapshot.record).fill(0)
+                            }.isSuccess
+                            return@withOlderVaultFiles failure(if (readable) NOT_CONVERTED else UNREADABLE_VAULT)
                         }
+                        val opened = CmsKekVaultCodec.open(live, listOf(snapshot.record.secret))
+                        if (opened !is CmsKekVaultCodec.Opened) return@withOlderVaultFiles failure(UNREADABLE_VAULT)
                         if (opened.plaintext.isEmpty()) return@withOlderVaultFiles failure(EMPTY_PASSWORD_LIST)
                         val rows = entries(opened.plaintext)
                         if (rows == null) {
@@ -140,8 +153,7 @@ internal class JvmOlderVaultCopiesRepository(
             checkSession()
             val bytes = catchingCancellable { files.readCopy(name) }.getOrNull()
                 ?: return Candidate(OlderVaultCopy(name, OlderVaultFormat.Unknown, OlderVaultCopyStatus.Unsafe))
-            val item = describe(name, bytes)
-            return Candidate(item, bytes.takeIf { item.extraEntryCount != null })
+            return describe(name, bytes)
         }
 
         fun remove(candidate: Candidate, chosen: Set<String>): OlderVaultCopy {
@@ -154,10 +166,11 @@ internal class JvmOlderVaultCopiesRepository(
                 if (!bytes.contentEquals(expected)) {
                     return@catchingCancellable item.copy(status = OlderVaultCopyStatus.Changed)
                 }
-                val checked = describe(item.name, bytes)
+                val currentCopy = describe(item.name, bytes)
                 checkSession()
-                val extras = checked.extraEntryCount ?: return@catchingCancellable checked
-                if (extras > checkNotNull(item.extraEntryCount)) {
+                val checked = currentCopy.item
+                if (currentCopy.ciphertext == null) return@catchingCancellable checked
+                if (!candidate.uncovered.containsAll(currentCopy.uncovered)) {
                     return@catchingCancellable checked.copy(status = OlderVaultCopyStatus.Changed)
                 }
                 if (!item.isMarkedForRemoval(chosen) || !checked.isMarkedForRemoval(chosen)) {
@@ -177,7 +190,7 @@ internal class JvmOlderVaultCopiesRepository(
             }.getOrElse { item.copy(status = OlderVaultCopyStatus.Failed) }.also { checkSession() }
         }
 
-        private fun describe(name: String, bytes: ByteArray): OlderVaultCopy {
+        private fun describe(name: String, bytes: ByteArray): Candidate {
             val kind = vaultKind(bytes)
             var format = when (kind) {
                 VaultKind.Current -> OlderVaultFormat.Current
@@ -185,9 +198,9 @@ internal class JvmOlderVaultCopiesRepository(
                 VaultKind.NotPortable -> importFormat(bytes)
             }
             val modifiedAt = catchingCancellable { files.modifiedAtMs(name) }.getOrNull()
-                ?: return OlderVaultCopy(name, format, OlderVaultCopyStatus.Unsafe)
+                ?: return Candidate(OlderVaultCopy(name, format, OlderVaultCopyStatus.Unsafe))
             if (!files.matchesName(name, bytes)) {
-                return OlderVaultCopy(name, format, OlderVaultCopyStatus.UnrecognizedName, modifiedAt)
+                return Candidate(OlderVaultCopy(name, format, OlderVaultCopyStatus.UnrecognizedName, modifiedAt))
             }
             val plaintext = catchingCancellable {
                 when (kind) {
@@ -195,28 +208,29 @@ internal class JvmOlderVaultCopiesRepository(
                         val result = CmsKekVaultCodec.open(bytes, listOfNotNull(record.secret, record.legacySecret))
                         (result as? CmsKekVaultCodec.Opened)?.plaintext
                     }
-                    VaultKind.LegacyRsa -> {
-                        // The legacy reader can open the first envelope and ignore trailing bytes.
-                        ASN1Primitive.fromByteArray(bytes)
-                        openLegacyVault(bytes, recovery.readPinnedMaterial(username, record))
-                    }
+                    VaultKind.LegacyRsa -> openRsaVault(bytes, username, record)
                     VaultKind.NotPortable -> {
-                        val opened = vaultCipher.decryptVault(bytes, key) {
-                            scope.get<CryptoKey>(named(PRIVATE_DECRYPTION_KEY_HANDLE))
-                        }
+                        val opened = openImport(bytes, key, scope)
                         format = if (opened.needsMigration) OlderVaultFormat.Rsa else OlderVaultFormat.SuiteFive
                         opened.plaintext
                     }
                 }
             }.getOrNull()
-            if (plaintext == null) return OlderVaultCopy(name, format, OlderVaultCopyStatus.Unreadable, modifiedAt)
+            if (plaintext == null) return Candidate(OlderVaultCopy(name, format, OlderVaultCopyStatus.Unreadable, modifiedAt))
             val rows = if (plaintext.isEmpty()) emptyList() else entries(plaintext)?.live()
-            if (rows == null) return OlderVaultCopy(name, format, OlderVaultCopyStatus.InvalidContents, modifiedAt)
-            val extras = current.countUncovered(rows)
-            val status = if (extras == 0) OlderVaultCopyStatus.Ready else OlderVaultCopyStatus.HasOwnEntries
-            return OlderVaultCopy(name, format, status, modifiedAt, entryCount = rows.size, extraEntryCount = extras)
+            if (rows == null) return Candidate(OlderVaultCopy(name, format, OlderVaultCopyStatus.InvalidContents, modifiedAt))
+            val uncovered = current.uncoveredRows(rows)
+            val status = if (uncovered.isEmpty()) OlderVaultCopyStatus.Ready else OlderVaultCopyStatus.HasOwnEntries
+            val item = OlderVaultCopy(name, format, status, modifiedAt, entryCount = rows.size, extraEntryCount = uncovered.size)
+            return Candidate(item, bytes, uncovered)
         }
     }
+
+    private fun openRsaVault(bytes: ByteArray, username: String, record: RecoveryRecord): ByteArray =
+        openLegacyVault(bytes, recovery.readPinnedMaterial(username, record))
+
+    private fun openImport(bytes: ByteArray, key: VaultSessionKey, scope: Scope) =
+        vaultCipher.decryptVault(bytes, key) { scope.get<CryptoKey>(named(PRIVATE_DECRYPTION_KEY_HANDLE)) }
 
     private fun importFormat(bytes: ByteArray): OlderVaultFormat {
         if (bytes.size < 6 || bytes.decodeToString(0, 4) != "PMNV" || bytes[4] != 1.toByte()) {

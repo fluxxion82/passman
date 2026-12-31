@@ -8,7 +8,7 @@ import ai.passman.domain.settings.GetPortableVaultAccess
 import ai.passman.domain.settings.GetThemeMode
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.ListOlderVaultCopies
-import ai.passman.domain.settings.ObserveVaultCopyRemovalInterruptions
+import ai.passman.domain.settings.ObserveVaultMessages
 import ai.passman.domain.settings.RemoveOlderVaultCopies
 import ai.passman.domain.settings.SetClipboardExpiry
 import ai.passman.domain.settings.SetThemeMode
@@ -49,6 +49,7 @@ import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import ai.passman.domain.user.repository.UserRepository
 import ai.passman.viewmodel.lock.SessionLockViewModel
+import androidx.lifecycle.ViewModelStore
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -90,6 +91,7 @@ class SettingsViewModelTest {
     private val biometricUnlock = FakeBiometricUnlockRepository()
     private val sessionLock = InMemorySessionLockPersistence()
     private val vault = GatedPortableVaultRepository()
+    private val vaultMessages = ObserveVaultMessages()
     private val verifier = GatedVerifier()
 
     @BeforeTest
@@ -466,7 +468,7 @@ class SettingsViewModelTest {
     @Test
     fun `leaving Settings or locking interrupts removal and reports it beyond the screen`() = runTest {
         for (lock in listOf(false, true)) {
-            val notices = ObserveVaultCopyRemovalInterruptions()
+            val notices = ObserveVaultMessages()
             var stopped = false
             val repository = object : OlderVaultCopiesRepository {
                 override suspend fun list(): Outcome<OlderVaultCopies> = Outcome.Success(review)
@@ -494,7 +496,7 @@ class SettingsViewModelTest {
             assertTrue(stopped)
             assertNull(vm.olderVaultCopies.value)
             val root = SessionLockViewModel(RecordUserActivity(UserActivityClock()), ObserveSessionLock(sessionLock), notices)
-            assertEquals("Removing copies was interrupted. Check the list again.", root.removalInterruptions.first())
+            assertEquals("Removing copies was interrupted. Check the list again.", root.vaultMessages.first())
         }
     }
 
@@ -586,7 +588,7 @@ class SettingsViewModelTest {
         val vm = newVm(
             userRepository = AcceptingUserRepository,
             getPortableVaultAccess = GetPortableVaultAccess(vault),
-            upgradePortableVaultRecovery = UpgradePortableVaultRecovery(vault),
+            upgradePortableVaultRecovery = UpgradePortableVaultRecovery(vault, vaultMessages),
             copyToClipboard = copy,
         )
         vm.revealRecovery()
@@ -869,7 +871,7 @@ class SettingsViewModelTest {
     private fun recoveryVm(userRepository: UserRepository = AcceptingUserRepository) = newVm(
         userRepository = userRepository,
         getPortableVaultAccess = GetPortableVaultAccess(vault),
-        upgradePortableVaultRecovery = UpgradePortableVaultRecovery(vault),
+        upgradePortableVaultRecovery = UpgradePortableVaultRecovery(vault, vaultMessages),
     )
 
     private fun TestScope.startVerification(password: String = MASTER_PASSWORD): SettingsViewModel {
@@ -1105,6 +1107,44 @@ class SettingsViewModelTest {
             "Recovery phrase upgraded.",
             vm.userMessages.tryReceive().getOrNull(),
         )
+    }
+
+    @Test
+    fun `clearing Settings during a successful commit reports success at the navigation root`() = runTest {
+        val vm = startUpgrade()
+        val store = ViewModelStore().apply { put("settings", vm) }
+        vm.onSettingsLeft()
+        store.clear()
+        vault.upgrade.complete(Outcome.Success(phraseAccess()))
+        runCurrent()
+
+        assertTrue(vault.upgradeFinished)
+        val root = SessionLockViewModel(RecordUserActivity(UserActivityClock()), ObserveSessionLock(sessionLock), vaultMessages)
+        assertEquals("Recovery phrase upgraded.", root.vaultMessages.first())
+        assertNull(vm.userMessages.tryReceive().getOrNull())
+        assertEquals(1, vault.reads)
+        assertNull(vm.portableVaultAccess.value)
+    }
+
+    @Test
+    fun `locking and clearing Settings during a failed commit warns at the root without the phrase`() = runTest {
+        val vm = startUpgrade()
+        val store = ViewModelStore().apply { put("settings", vm) }
+        sessionLock.update()
+        runCurrent()
+        store.clear()
+        vault.upgrade.complete(Outcome.Error(vault.proposal.phrase, TestFailure))
+        runCurrent()
+
+        assertTrue(vault.upgradeFinished)
+        val root = SessionLockViewModel(RecordUserActivity(UserActivityClock()), ObserveSessionLock(sessionLock), vaultMessages)
+        assertEquals(
+            "The recovery phrase upgrade did not finish. Open Portable Vault Recovery to check.",
+            root.vaultMessages.first(),
+        )
+        assertNull(vm.userMessages.tryReceive().getOrNull())
+        assertNull(vm.recoveryProposal.value)
+        assertEquals(1, vault.reads)
     }
 
     @Test

@@ -9,9 +9,10 @@ import ai.passman.crypto.vault.VaultSessionKey
 import ai.passman.domain.base.defaultContextFacade
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
+import ai.passman.domain.password.model.EntryActivity
 import ai.passman.domain.password.model.PasswordEntry
 import ai.passman.domain.settings.ListOlderVaultCopies
-import ai.passman.domain.settings.ObserveVaultCopyRemovalInterruptions
+import ai.passman.domain.settings.ObserveVaultMessages
 import ai.passman.domain.settings.RemoveOlderVaultCopies
 import ai.passman.domain.settings.model.OlderVaultCopies
 import ai.passman.domain.settings.model.OlderVaultCopy
@@ -79,8 +80,8 @@ class JvmOlderVaultCopiesRepositoryTest {
         preferences, recovery, storage, cipher, defaultContextFacade(), identityForMerge,
     )
     private val list = ListOlderVaultCopies(repository)
-    private val interruptions = ObserveVaultCopyRemovalInterruptions()
-    private val remove = RemoveOlderVaultCopies(repository, interruptions)
+    private val vaultMessages = ObserveVaultMessages()
+    private val remove = RemoveOlderVaultCopies(repository, vaultMessages)
     private val live = File(root, "database/${user.hashCode()}_encrypted_passman.database")
     private val backup = File(live.path + ".bak")
     private val entries = "[]".encodeToByteArray()
@@ -254,6 +255,83 @@ class JvmOlderVaultCopiesRepositoryTest {
     }
 
     @Test
+    fun `a hand edited password tied on time survives Overwrite and recovery of its P12`() = runTest {
+        val writer = LegacyVaultWriter(root, user)
+        writer.install(1, key)
+        val edited = writer.seal(json(mail.copy(password = "hand-edited")))
+        storage.create(user, edited)
+        val redundant = keep(mail.copy(id = "9"))
+        assertEquals("Open your password list first.", assertIs<Outcome.Error>(list()).message)
+        val saved = File(root, "saved.p12")
+        assertTrue(writer.p12.renameTo(saved))
+        assertEquals("The current vault cannot be opened. All copies were kept.", assertIs<Outcome.Error>(list()).message)
+        overwriteWith(mail)
+        assertTrue(saved.renameTo(writer.p12))
+        val review = review()
+        val restored = review.files.single { it.format == OlderVaultFormat.PortableRsa }
+        assertTrue(".unreadable." in restored.name)
+        assertEquals(OlderVaultCopyStatus.HasOwnEntries, restored.status)
+        assertEquals(1, restored.extraEntryCount)
+        assertEquals(OlderVaultCopyStatus.Ready, review.files.single { it.name == redundant.name }.status)
+        val results = confirm(review)
+        assertEquals(OlderVaultCopyStatus.Kept, results[restored.name]?.status)
+        assertContentEquals(edited, File(live.parentFile, restored.name).readBytes())
+        assertFalse(redundant.exists())
+    }
+
+    @Test
+    fun `a newer live twin cannot cover an edited password on the other row`() = runTest {
+        val a = mail.copy(uuid = "", dateCreated = 2, createdAt = 1)
+        val b = a.copy(id = "2", password = "second", dateCreated = 9)
+        val edited = a.copy(password = "edited", dateCreated = 5)
+        writeLive(a, b)
+        val single = keep(edited)
+        val both = keep(edited, b.copy(password = "older", dateCreated = 1))
+        val matching = keep(b.copy(id = "7"), a.copy(id = "8"))
+        val review = review()
+        val files = review.files.associateBy { it.name }
+        assertEquals(1, files[single.name]?.extraEntryCount)
+        assertEquals(2, files[both.name]?.extraEntryCount)
+        assertEquals(0, files[matching.name]?.extraEntryCount)
+        confirm(review)
+        assertTrue(single.exists() && both.exists())
+        assertFalse(matching.exists())
+    }
+
+    @Test
+    fun `a tied edit or additional history needs consent but a superseded single row does not`() = runTest {
+        val current = mail.copy(dateCreated = 9, createdAt = 2)
+        writeLive(current)
+        val older = keep(current.copy(dateCreated = 5, password = "superseded"))
+        val edited = keep(current.copy(notes = "different"))
+        val createdEarlier = keep(current.copy(createdAt = 1))
+        val history = keep(current.copy(activity = listOf(EntryActivity(5, EntryActivity.KIND_EDITED))))
+        val files = review().files.associateBy { it.name }
+        assertEquals(0, files[older.name]?.extraEntryCount)
+        for (copy in listOf(edited, createdEarlier, history)) {
+            assertEquals(1, files[copy.name]?.extraEntryCount)
+        }
+    }
+
+    @Test
+    fun `a different uncovered row with the same count needs new consent while a subset is safe`() = runTest {
+        writeLive(mail)
+        val changed = keep(mail, bank)
+        val bytes = changed.readBytes()
+        val subset = keep(bank, mail.copy(uuid = "third"))
+        val review = review()
+        assertEquals(1, review.files.single { it.name == changed.name }.extraEntryCount)
+        assertEquals(2, review.files.single { it.name == subset.name }.extraEntryCount)
+        writeLive(bank)
+        val result = confirm(review, setOf(changed.name, subset.name))
+        assertEquals(OlderVaultCopyStatus.Changed, result[changed.name]?.status)
+        assertEquals(1, result[changed.name]?.extraEntryCount)
+        assertContentEquals(bytes, changed.readBytes())
+        assertEquals(OlderVaultCopyStatus.Removed, result[subset.name]?.status)
+        assertFalse(subset.exists())
+    }
+
+    @Test
     fun `twins in a copy are compared separately and all live twins remain available`() = runTest {
         val first = mail.copy(uuid = "", createdAt = 1)
         val newer = first.copy(id = "2", password = "other-password", dateCreated = 3)
@@ -305,20 +383,24 @@ class JvmOlderVaultCopiesRepositoryTest {
         assertContentEquals(old, file.readBytes())
     }
 
+    private suspend fun overwriteWith(row: PasswordEntry) {
+        val tmp = File(root, "database/tmp").apply { mkdirs() }
+        File(tmp, VaultStaging.INBOUND_VAULT).writeBytes(cipher.encryptVault(json(row), key))
+        val reconciler = VaultReconciler(
+            storage, preferences, cipher, identityForMerge, tmp.absolutePath,
+            sessionKey = { key }, legacyKeyHandle = { { null } }, portableVaultFormat = format,
+        )
+        assertIs<Outcome.Success<Unit>>(reconciler.executeReconcileAction(ReconcileAction.Overwrite))
+    }
+
     @Test
     fun `an RSA vault displaced by Overwrite survives a save and default removal`() = runTest {
         val writer = LegacyVaultWriter(root, user)
         writer.install(1, key)
         val rsa = writer.seal(json(mail))
         storage.create(user, rsa)
-        val tmp = File(root, "database/tmp").apply { mkdirs() }
-        File(tmp, VaultStaging.INBOUND_VAULT).writeBytes(cipher.encryptVault(json(bank), key))
-        val reconciler = VaultReconciler(
-            storage, preferences, cipher, identityForMerge, tmp.absolutePath,
-            sessionKey = { key }, legacyKeyHandle = { { null } }, portableVaultFormat = format,
-        )
-        assertIs<Outcome.Success<Unit>>(reconciler.executeReconcileAction(ReconcileAction.Overwrite))
-        writeLive(bank.copy(notes = "saved"))
+        overwriteWith(bank)
+        writeLive(bank.copy(notes = "saved", dateCreated = 2, createdAt = 1))
         assertFalse(backup.readBytes().contentEquals(rsa))
         val redundant = keep(bank)
         val review = review()
@@ -377,14 +459,14 @@ class JvmOlderVaultCopiesRepositoryTest {
                 },
             )
             val review = assertIs<Outcome.Success<OlderVaultCopies>>(repo.list()).value
-            RemoveOlderVaultCopies(repo, interruptions)(review, emptySet())
+            RemoveOlderVaultCopies(repo, vaultMessages)(review, emptySet())
         }
         job.join()
         assertTrue(job.isCancelled)
         assertEquals(1, deletions)
         assertFalse(files.first().exists())
         assertContentEquals(remaining, files.last().readBytes())
-        assertEquals("Removing copies was interrupted. Check the list again.", interruptions().first())
+        assertEquals("Removing copies was interrupted. Check the list again.", vaultMessages().first())
     }
 
     @Test
@@ -529,7 +611,11 @@ class JvmOlderVaultCopiesRepositoryTest {
         val badJson = format.seal(user, "[{}]".encodeToByteArray(), key)
         val empty = format.seal(user, ByteArray(0), key)
         val damaged = current.copyOf().also { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
-        for (bad in listOf(null, damaged, badJson, empty, ByteArray(0), bytes)) {
+        val truncated = current.copyOf(current.size / 2)
+        val zero = ByteArray(0)
+        val garbage = byteArrayOf(1, 2, 3)
+        val rsaImport = JvmCryptoService().encryptBytes(entries, CryptoKey(identity.public))
+        for (bad in listOf(null, damaged, truncated, garbage, badJson, empty, zero, bytes, rsaImport)) {
             live.writeBytes(current)
             val review = review()
             if (bad == null) assertTrue(live.delete()) else live.writeBytes(bad)
@@ -538,10 +624,11 @@ class JvmOlderVaultCopiesRepositoryTest {
             assertEquals(refusal.message, confirmation.message)
             when (bad) {
                 null -> assertTrue("read the current vault" in refusal.message)
-                bytes -> assertEquals("Open your password list first.", refusal.message)
+                bytes, rsaImport -> assertEquals("Open your password list first.", refusal.message)
                 badJson -> assertTrue("valid password list" in refusal.message)
-                damaged -> assertTrue("open the current vault" in refusal.message)
-                else -> assertEquals("Your password list is empty. All copies were kept.", refusal.message)
+                zero -> assertEquals("The current vault file is empty. All copies were kept.", refusal.message)
+                empty -> assertEquals("Your password list is empty. All copies were kept.", refusal.message)
+                else -> assertEquals("The current vault cannot be opened. All copies were kept.", refusal.message)
             }
             assertContentEquals(bytes, file.readBytes())
         }

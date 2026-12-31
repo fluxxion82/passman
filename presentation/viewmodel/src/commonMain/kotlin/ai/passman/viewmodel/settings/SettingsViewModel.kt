@@ -6,6 +6,8 @@ import ai.passman.domain.settings.GetClipboardExpiry
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.GetThemeMode
 import ai.passman.domain.settings.ListOlderVaultCopies
+import ai.passman.domain.settings.ObserveVaultMessages.Companion.UNFINISHED_UPGRADE
+import ai.passman.domain.settings.ObserveVaultMessages.Companion.UPGRADE_SUCCEEDED
 import ai.passman.domain.settings.RemoveOlderVaultCopies
 import ai.passman.domain.settings.SetClipboardExpiry
 import ai.passman.domain.settings.SetThemeMode
@@ -38,9 +40,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-
-private const val UNFINISHED_UPGRADE =
-    "The recovery phrase upgrade did not finish. Open Portable Vault Recovery to check."
 
 open class SettingsViewModel(
     val changeUserPassword: ChangeUserPassword,
@@ -559,11 +558,12 @@ open class SettingsViewModel(
         portableVaultAccess.value = null
         isUpgradingRecovery.value = true
         // Dismissal clears the screen but must not interrupt a confirmed write.
-        upgradeJob = viewModelScope.launch {
+        upgradeJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
             val outcome = upgrade.commit(saved)
+            if (!isActive) return@launch
             if (generation != revealGeneration) {
                 val message = when (outcome) {
-                    is Outcome.Success -> "Recovery phrase upgraded."
+                    is Outcome.Success -> UPGRADE_SUCCEEDED
                     is Outcome.Error -> UNFINISHED_UPGRADE
                 }
                 userMessages.send(message)

@@ -103,13 +103,13 @@ class RecoveryPromptTest {
         onNodeWithText("Vault protected by your master password").performScrollTo().assertIsDisplayed()
         onNodeWithText("Portable vault with a P12 file").performScrollTo().assertIsDisplayed()
         onNodeWithText(
-            "Kept, could not be opened. It may belong to another account, or its key file is missing.",
+            "Kept, could not be opened. It may be damaged, belong to another account, or its key file is missing.",
         ).performScrollTo().assertIsDisplayed()
         coVerify(exactly = 0) { remove.invoke(any(), any()) }
-        onNodeWithText("Remove 1 file (0 entries lost)").performScrollTo().performClick()
+        onNodeWithText("Remove 1 file").performScrollTo().performClick()
         onNodeWithText("Removed", substring = true).performScrollTo().assertIsDisplayed()
         onNodeWithText(kept.name).performScrollTo().assertIsDisplayed()
-        onNodeWithText("Remove 1 file (0 entries lost)").assertDoesNotExist()
+        onNodeWithText("Remove 1 file").assertDoesNotExist()
         coVerify(exactly = 1) { remove.invoke(review, emptySet()) }
     }
 
@@ -133,17 +133,17 @@ class RecoveryPromptTest {
         onNode(hasSetTextAction()).performTextInput("master")
         onNodeWithText("Continue").performClick()
         onNodeWithText("${formatDate(date)} · 7 entries").performScrollTo().assertIsDisplayed()
-        onNodeWithText("Kept, has 2 entries your current vault does not have").performScrollTo().assertIsDisplayed()
-        onNodeWithText("Kept, has 1 entry your current vault does not have").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Kept, has 2 entries or newer versions that your current vault does not have").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Kept, has 1 entry or newer version that your current vault does not have").performScrollTo().assertIsDisplayed()
         onNodeWithText("for good", substring = true).assertDoesNotExist()
         onNodeWithText("Remove ${kept.name}").assertDoesNotExist()
         onNodeWithText("Remove ${first.name}").performScrollTo().performClick()
-        onNodeWithText("Remove 1 file and lose 2 entries for good").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Remove 1 file and lose up to 2 entries for good").performScrollTo().assertIsDisplayed()
         onNodeWithText("Remove ${second.name}").performScrollTo().performClick()
-        onNodeWithText("Remove 2 files and lose 3 entries for good").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Remove 2 files and lose up to 3 entries for good").performScrollTo().assertIsDisplayed()
         onNodeWithText("Remove ${first.name}").performScrollTo().performClick()
         coVerify(exactly = 0) { remove.invoke(any(), any()) }
-        onNodeWithText("Remove 1 file and lose 1 entry for good").performScrollTo().performClick()
+        onNodeWithText("Remove 1 file and lose up to 1 entry for good").performScrollTo().performClick()
         onNodeWithText("Remove ${first.name}").assertDoesNotExist()
         coVerify(exactly = 1) { remove.invoke(review, setOf(second.name)) }
     }
@@ -161,7 +161,7 @@ class RecoveryPromptTest {
         val presenter = openRecoveryPrompt(list = list, remove = remove, visible = { visible.value })
         onNode(hasSetTextAction()).performTextInput("master")
         onNodeWithText("Continue").performClick()
-        onNodeWithText("Remove 1 file (0 entries lost)").performScrollTo().performClick()
+        onNodeWithText("Remove 1 file").performScrollTo().performClick()
         onNodeWithText("Removing copies…").assertIsDisplayed()
         runOnIdle { visible.value = false }
         runOnIdle {

@@ -157,26 +157,49 @@ internal fun mergeEntry(current: PasswordEntry, incoming: PasswordEntry): Passwo
 internal class LiveVaultEntries(entries: List<PasswordEntry>) {
     private val byUuid = entries.groupBy { it.uuid }
 
-    fun countUncovered(rows: List<PasswordEntry>): Int {
-        var extra = 0
-        for ((uuid, incoming) in rows.groupBy { it.uuid }) {
+    fun uncoveredRows(rows: List<PasswordEntry>): Set<Int> {
+        val uncovered = mutableSetOf<Int>()
+        for ((uuid, indices) in rows.indices.groupBy { rows[it].uuid }) {
             val local = byUuid[uuid]
             if (local == null) {
-                extra += incoming.size
-            } else if (incoming.size == 1) {
-                if (local.none { covers(it, incoming.single()) }) extra++
-            } else {
-                // A single newer row must not stand in for both twins.
-                val remaining = local.toMutableList()
-                for (entry in incoming.sortedByDescending { it.dateCreated }) {
-                    val match = remaining.firstOrNull { covers(it, entry) }
-                    if (match == null) extra++ else remaining.remove(match)
-                }
+                uncovered.addAll(indices)
+                continue
+            }
+            val remaining = local.toMutableList()
+            for (index in indices) {
+                val entry = rows[index]
+                val match = remaining.firstOrNull { sameContent(it, entry) }
+                    ?: remaining.firstOrNull { it.isTombstoned && !entry.isTombstoned }
+                    ?: local.singleOrNull()?.takeIf {
+                        indices.size == 1 && it.dateCreated > entry.dateCreated && unchangedByMerge(it, entry)
+                    }
+                if (match == null) uncovered.add(index) else remaining.remove(match)
             }
         }
-        return extra
+        return uncovered
     }
 
-    private fun covers(local: PasswordEntry, entry: PasswordEntry): Boolean =
+    fun subsumes(staged: List<PasswordEntry>): Boolean {
+        for ((uuid, incoming) in staged.groupBy { it.uuid }) {
+            val local = byUuid[uuid] ?: return false
+            // Merge starts with the last live row for a UUID, even when an earlier twin matches.
+            if (incoming.any { !unchangedByMerge(local.last(), it) }) return false
+            if (local.size == 1) continue
+            val remaining = local.toMutableList()
+            for (entry in incoming) {
+                val match = remaining.firstOrNull { sameContent(it, entry) } ?: return false
+                remaining.remove(match)
+            }
+        }
+        return true
+    }
+
+    private fun sameContent(local: PasswordEntry, entry: PasswordEntry): Boolean {
+        if (entry.copy(id = local.id, activity = local.activity, createdAt = local.createdAt) != local) return false
+        val merged = mergeEntry(local, entry)
+        return merged.createdAt == local.createdAt && local.activity.containsAll(merged.activity)
+    }
+
+    private fun unchangedByMerge(local: PasswordEntry, entry: PasswordEntry): Boolean =
         mergeEntry(local, entry).copy(id = local.id) == local
 }

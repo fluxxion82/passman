@@ -325,11 +325,13 @@ class SyncSessionLeaseTest {
      */
     @Test
     fun aStagedVaultTheLiveVaultAlreadyCarriesIsDroppedAfterTheHandshake() = runBlocking {
-        bob.installVault(listOf(entry("shared", id = "1"), entry("bob-only", id = "2")))
+        val tied = entry("tied", id = "3")
+        bob.installVault(listOf(entry("shared", id = "1"), entry("bob-only", id = "2"), tied))
         val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
 
+        val staged = listOf(entry("shared", id = "7"), tied.copy(password = "other"))
         assertIs<Outcome.Success<Unit>>(
-            alice.push(SyncArtifact.Passwords, entriesJson(listOf(entry("shared", id = "7"))), bob),
+            alice.push(SyncArtifact.Passwords, entriesJson(staged), bob),
         )
         assertIs<Outcome.Success<ByteArray>>(alice.pull(SyncArtifact.Passwords, bob))
         assertTrue(bob.hasStagedVault(), "the push raised a conflict and staged")
@@ -339,6 +341,31 @@ class SyncSessionLeaseTest {
 
         assertFalse(bob.hasStagedVault(), "nothing in it was new, so there is nothing to reconcile")
         assertFalse(bob.stagedSlot.exists())
+    }
+
+    @Test
+    fun aStagedEditBetweenTwoLiveTwinsSurvivesTheHandshake() = checkStagedTwin("edited", 5)
+
+    @Test
+    fun aStagedEditOlderThanBothLiveTwinsStillNeedsAMatchingRow() = checkStagedTwin("older", 1)
+
+    @Test
+    fun matchingTheFirstTwinCannotDiscardAnEditThatWouldReplaceTheLastTwin() = checkStagedTwin("first", 9)
+
+    private fun checkStagedTwin(password: String, date: Long) = runBlocking {
+        val a = entry("shared", "1", dateCreated = 9).copy(createdAt = 1, password = "first")
+        val b = a.copy(id = "2", password = "second", dateCreated = 2)
+        bob.installVault(listOf(a, b))
+        val lease = bob.lease(SyncOps.PASSWORDS, alice.fingerprint)
+        val edit = a.copy(password = password, dateCreated = date)
+        assertIs<Outcome.Success<Unit>>(alice.push(SyncArtifact.Passwords, entriesJson(listOf(edit)), bob))
+        assertIs<Outcome.Success<ByteArray>>(alice.pull(SyncArtifact.Passwords, bob))
+        val bytes = bob.stagedSlot.readBytes()
+
+        lease.dropRedundantStagedVault()
+
+        assertTrue(bob.hasStagedVault())
+        assertContentEquals(bytes, bob.stagedSlot.readBytes())
     }
 
     /** One row the live vault lacks is the whole reason the prompt exists. Never dropped. */

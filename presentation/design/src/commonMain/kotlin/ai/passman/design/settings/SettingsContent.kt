@@ -444,8 +444,8 @@ private fun OlderVaultCopiesDialog(
                             } else file.status
                             val extra = file.extraEntryCount ?: 0
                             val detail = if (extra > 0 && status != OlderVaultCopyStatus.Removed) {
-                                val label = if (extra == 1) "1 entry" else "$extra entries"
-                                ", has $label your current vault does not have"
+                                val label = if (extra == 1) "1 entry or newer version" else "$extra entries or newer versions"
+                                ", has $label that your current vault does not have"
                             } else ""
                             Text(status.label() + detail, fontWeight = FontWeight.Bold)
                             if (file.status == OlderVaultCopyStatus.HasOwnEntries) {
@@ -469,9 +469,9 @@ private fun OlderVaultCopiesDialog(
                             val fileCount = if (marked.size == 1) "1 file" else "${marked.size} files"
                             val entryCount = if (extras == 1L) "1 entry" else "$extras entries"
                             val label = if (extras == 0L) {
-                                "Remove $fileCount (0 entries lost)"
+                                "Remove $fileCount"
                             } else {
-                                "Remove $fileCount and lose $entryCount for good"
+                                "Remove $fileCount and lose up to $entryCount for good"
                             }
                             PassmanPrimaryButton(onClick = { onConfirm(chosen) }) {
                                 Text(label, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
@@ -501,7 +501,8 @@ private fun OlderVaultFormat.label() = when (this) {
 private fun OlderVaultCopyStatus.label() = when (this) {
     OlderVaultCopyStatus.Ready -> "Marked for removal"
     OlderVaultCopyStatus.HasOwnEntries -> "Kept"
-    OlderVaultCopyStatus.Unreadable -> "Kept, could not be opened. It may belong to another account, or its key file is missing."
+    OlderVaultCopyStatus.Unreadable ->
+        "Kept, could not be opened. It may be damaged, belong to another account, or its key file is missing."
     OlderVaultCopyStatus.Unsafe -> "Kept, could not safely read this file"
     OlderVaultCopyStatus.UnrecognizedName -> "Kept, could not verify the file name"
     OlderVaultCopyStatus.InvalidContents -> "Kept, could not read the password list"
@@ -602,8 +603,9 @@ private fun RecoveryDetails(
     val guidance = when (access.status) {
         PortableVaultStatus.Ready -> {
             val label = if (legacy) "Recovery password" else "Phrase"
+            val backup = if (filesAreAppPrivate) "" else "Make a new backup of the vault file. "
             "$label and vault file are enough. Anyone with both can open your vault. " +
-                "Make a new backup of the vault file. Backups made before this version still need their P12 file. " +
+                "${backup}Backups made before this version still need their P12 file. " +
                 "Save your $secret separately, outside Passman."
         }
         PortableVaultStatus.UpgradePending ->
