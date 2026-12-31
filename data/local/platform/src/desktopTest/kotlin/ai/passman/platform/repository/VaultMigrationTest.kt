@@ -33,6 +33,7 @@ import ai.passman.domain.base.CoroutinesContextFacade
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
 import ai.passman.domain.password.AddPassword
+import ai.passman.domain.password.GetPassword
 import ai.passman.domain.password.model.PasswordEntry
 import ai.passman.domain.settings.model.ReconcileAction
 import ai.passman.domain.user.models.AppUser
@@ -1187,6 +1188,28 @@ class VaultMigrationTest {
             repository().getPasswordEntries().map { it.entryName },
             "the save's entry must survive a migration that landed under it",
         )
+    }
+
+    /** The steps on the sync page of the website. Change that page when this changes. */
+    @Test
+    fun `two legacy rows with the same identity can be separated one after the other`() = runBlocking<Unit> {
+        val old = entries("bank")
+        legacyVault(listOf(old.single().copy(password = "one"), old.single().copy(id = "2", password = "two")))
+        val repository = repository()
+        val open = GetPassword(repository)
+        val listed = repository.getPasswordEntries().map { it.uuid }
+        assertEquals(1, listed.toSet().size)
+        assertEquals(listOf("one", "one"), listed.map { open(it)?.password }, "both rows open the first credential")
+
+        repository.addPasswordEntry(entryData("bank A").copy(password = open(listed.first())!!.password))
+        assertTrue(repository.deletePasswordEntry(listed.first()))
+        assertEquals("two", open(listed.first())?.password, "the row that is left opens the second credential")
+        repository.addPasswordEntry(entryData("bank B").copy(password = open(listed.first())!!.password))
+        assertTrue(repository.deletePasswordEntry(listed.first()))
+
+        val separated = repository.getPasswordEntries()
+        assertEquals(mapOf("bank A" to "one", "bank B" to "two"), separated.associate { it.entryName to it.password })
+        assertEquals(2, separated.map { it.uuid }.toSet().size)
     }
 
     // ---------------------------------------------------------------- setup

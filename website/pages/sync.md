@@ -56,9 +56,19 @@ Entries are matched by their UUID, an internal identifier. Two entries called "g
 - **Deletion records expire after 90 days.** A device that has been out of contact for longer can bring an entry back when it finally syncs. Expiry keeps old deleted entries from accumulating in the vault.
 - **Entry history is combined.** The merge keeps the earliest known creation time (`createdAt`) and combines activity records from both devices, removing duplicates. It keeps up to 20 records, giving deletion records priority and filling the remaining space with the newest other records.
 - **A UUID survives a rename.** When Passman first reads a legacy row without a UUID, it derives one from the row's name and username. If either value already differs between the two devices, the copies can appear as separate entries after sync. Delete the extra if both represent the same credential.
-- **Two legacy rows with the same name and username share one UUID.** Passman cannot tell them apart. A merge keeps only one of them, and deleting one can make a later merge delete the other too. If you have such a pair from an old version, first add both credentials again as new entries and check them. Only then delete the two old ones.
+- **Two legacy rows with the same name and username share one UUID.** Passman cannot tell them apart. A merge keeps only one of them, and deleting one can make a later merge delete the other too. If you have such a pair from an old version, separate it as described below before you sync again.
 
 Passman checks the TLS pin and applies the saved pairing's payload rules before accepting incoming vault data. A signed pairing requires a hybrid envelope and a signature verified against the peer's pinned signing key. A legacy pairing can also accept unsigned payloads. Passman seals the merged vault under this device's own keys.
+
+### Separate two old entries with the same name and username
+
+While both rows exist, **each of them opens the same credential**, the first of the two. Checking one after the other does not show you the second one, so do not delete both together.
+
+1. Do not sync until you have finished, and keep a copy of your vault file and what you need to open it.
+2. Open one of the two rows. Add its credential as a new entry with a different name, then open the new entry and check it.
+3. Delete only one of the old rows. Passman deletes the one you have just copied.
+4. Open the old row that is left. It now shows the second credential. If it shows the first one again, stop and keep everything.
+5. Add this one as a new entry too and check it. Then delete the last old row.
 
 ## How PGP keys and keystores merge
 
