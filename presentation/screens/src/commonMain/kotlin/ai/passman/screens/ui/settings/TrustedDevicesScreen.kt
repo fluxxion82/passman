@@ -87,6 +87,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
     val localAddresses by presenter.localAddresses.collectAsState()
     val pairAddress by presenter.pairAddress.collectAsState()
     val pairName by presenter.pairName.collectAsState()
+    val replacedPairing by presenter.replacedPairing.collectAsState()
     val rePairing by presenter.rePairing.collectAsState()
     val comparedRows by presenter.comparedRows.collectAsState()
     val pairingState by presenter.pairingState.collectAsState()
@@ -292,7 +293,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
             is PairingState.CompareSafetyNumber -> CompareSafetyNumberCard(
                 state = state,
                 pairName = pairName,
-                rePairing = rePairing,
+                replacedPairing = replacedPairing,
                 comparedRows = comparedRows,
                 canConfirm = canConfirm,
                 presenter = presenter,
@@ -613,7 +614,7 @@ private fun PairingFailedCard(message: String, onShowQr: () -> Unit, onEnterManu
 private fun CompareSafetyNumberCard(
     state: PairingState.CompareSafetyNumber,
     pairName: String,
-    rePairing: String?,
+    replacedPairing: String?,
     comparedRows: Set<Int>,
     canConfirm: Boolean,
     presenter: TrustedDevicesViewModel,
@@ -658,7 +659,7 @@ private fun CompareSafetyNumberCard(
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
-                        text = "Verified via QR — both devices confirmed each other cryptographically.",
+                        text = "Verified with the pairing code. Confirm only if the other device shows this card too.",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = LocalContentColor.current,
@@ -715,9 +716,9 @@ private fun CompareSafetyNumberCard(
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
-    if (rePairing != null) {
+    if (replacedPairing != null) {
         Text(
-            text = "This replaces the saved pairing \"$rePairing\". " +
+            text = "This replaces the saved pairing \"$replacedPairing\". " +
                 "If this is a different device, change the name first.",
             color = MaterialTheme.colorScheme.onSurface,
         )
@@ -790,6 +791,7 @@ private fun StoredSafetyNumberDialog(number: StoredSafetyNumber, onDismiss: () -
                     Text(
                         "Open this on the other device too and compare every row. If they differ, " +
                             "remove the pairing on both devices and pair again with a code. " +
+                            "A new pairing allows all kinds of sync, so set Allowed sync again on both devices before syncing. " +
                             "The other device needs a version that shows 60 digits.",
                     )
                 }

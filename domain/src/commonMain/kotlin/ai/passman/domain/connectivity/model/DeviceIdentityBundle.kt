@@ -19,7 +19,7 @@ data class DeviceIdentityBundle(
     val capabilityBits: UInt,
 ) {
     init {
-        validateKeyLengths()
+        validateKeyLengths(hybridPublicKey, mldsaPublicKey)
         require(rsaSpki.size <= MAX_U16) { "RSA SPKI is too large for the identity bundle" }
     }
 
@@ -31,7 +31,7 @@ data class DeviceIdentityBundle(
      */
     fun canonicalEncoding(): ByteArray {
         // Byte arrays are mutable, so re-check them in case a caller changed one after construction.
-        validateKeyLengths()
+        validateKeyLengths(hybridPublicKey, mldsaPublicKey)
         require(rsaSpki.size <= MAX_U16) { "RSA SPKI is too large for the identity bundle" }
 
         val out = ByteArray(
@@ -76,35 +76,6 @@ data class DeviceIdentityBundle(
         else -> false
     }
 
-    private fun validateKeyLengths() {
-        val embeddedMlKemLength = if (hybridPublicKey.size >= HYBRID_ML_KEM_LENGTH_OFFSET + U16_BYTES) {
-            readU16(hybridPublicKey, HYBRID_ML_KEM_LENGTH_OFFSET)
-        } else {
-            -1
-        }
-        if (embeddedMlKemLength != ML_KEM_PUBLIC_KEY_BYTES) {
-            throw InvalidDeviceIdentityKeyLength(
-                key = InvalidDeviceIdentityKeyLength.Key.ML_KEM,
-                expectedBytes = ML_KEM_PUBLIC_KEY_BYTES,
-                actualBytes = embeddedMlKemLength,
-            )
-        }
-        if (hybridPublicKey.size != HYBRID_ML_KEM_BYTES_OFFSET + embeddedMlKemLength) {
-            throw InvalidDeviceIdentityKeyLength(
-                key = InvalidDeviceIdentityKeyLength.Key.HYBRID,
-                expectedBytes = HYBRID_ML_KEM_BYTES_OFFSET + embeddedMlKemLength,
-                actualBytes = hybridPublicKey.size,
-            )
-        }
-        if (mldsaPublicKey.size != ML_DSA_PUBLIC_KEY_BYTES) {
-            throw InvalidDeviceIdentityKeyLength(
-                key = InvalidDeviceIdentityKeyLength.Key.ML_DSA,
-                expectedBytes = ML_DSA_PUBLIC_KEY_BYTES,
-                actualBytes = mldsaPublicKey.size,
-            )
-        }
-    }
-
     companion object {
         private val IDENTITY_DOMAIN = "passman-device-identity-v1".encodeToByteArray()
         private const val U16_BYTES = 2
@@ -114,6 +85,35 @@ data class DeviceIdentityBundle(
         private const val HYBRID_ML_KEM_BYTES_OFFSET = HYBRID_ML_KEM_LENGTH_OFFSET + U16_BYTES
         private const val ML_KEM_PUBLIC_KEY_BYTES = 1_184
         private const val ML_DSA_PUBLIC_KEY_BYTES = 1_952
+
+        internal fun validateKeyLengths(hybridPublicKey: ByteArray, mldsaPublicKey: ByteArray) {
+            val embeddedMlKemLength = if (hybridPublicKey.size >= HYBRID_ML_KEM_LENGTH_OFFSET + U16_BYTES) {
+                readU16(hybridPublicKey, HYBRID_ML_KEM_LENGTH_OFFSET)
+            } else {
+                -1
+            }
+            if (embeddedMlKemLength != ML_KEM_PUBLIC_KEY_BYTES) {
+                throw InvalidDeviceIdentityKeyLength(
+                    key = InvalidDeviceIdentityKeyLength.Key.ML_KEM,
+                    expectedBytes = ML_KEM_PUBLIC_KEY_BYTES,
+                    actualBytes = embeddedMlKemLength,
+                )
+            }
+            if (hybridPublicKey.size != HYBRID_ML_KEM_BYTES_OFFSET + embeddedMlKemLength) {
+                throw InvalidDeviceIdentityKeyLength(
+                    key = InvalidDeviceIdentityKeyLength.Key.HYBRID,
+                    expectedBytes = HYBRID_ML_KEM_BYTES_OFFSET + embeddedMlKemLength,
+                    actualBytes = hybridPublicKey.size,
+                )
+            }
+            if (mldsaPublicKey.size != ML_DSA_PUBLIC_KEY_BYTES) {
+                throw InvalidDeviceIdentityKeyLength(
+                    key = InvalidDeviceIdentityKeyLength.Key.ML_DSA,
+                    expectedBytes = ML_DSA_PUBLIC_KEY_BYTES,
+                    actualBytes = mldsaPublicKey.size,
+                )
+            }
+        }
 
         private fun readU16(bytes: ByteArray, offset: Int): Int =
             ((bytes[offset].toInt() and 0xFF) shl 8) or (bytes[offset + 1].toInt() and 0xFF)

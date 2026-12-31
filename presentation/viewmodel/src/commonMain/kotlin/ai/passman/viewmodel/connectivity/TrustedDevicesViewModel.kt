@@ -109,7 +109,7 @@ class TrustedDevicesViewModel(
         data class CompareSafetyNumber(
             val safetyNumber: String,
             val peerAddress: String,
-            /** True when the QR possession proof already verified both identities — no manual compare. */
+            /** True when this device verified the pairing code exchange and can skip the manual compare. */
             val verifiedViaQr: Boolean = false,
         ) : PairingState {
             val rows: List<String> get() = SafetyNumber.rows(safetyNumber)
@@ -136,6 +136,7 @@ class TrustedDevicesViewModel(
     private val _storedSafetyNumber = MutableStateFlow<StoredSafetyNumber?>(null)
     val storedSafetyNumber: StateFlow<StoredSafetyNumber?> = _storedSafetyNumber.asStateFlow()
     private var safetyNumberCheckJob: Job? = null
+    private var checkedPairing: TrustedDevice? = null
 
     private val _entryMode = MutableStateFlow(PairingEntryMode.QR)
     val entryMode: StateFlow<PairingEntryMode> = _entryMode.asStateFlow()
@@ -155,6 +156,10 @@ class TrustedDevicesViewModel(
 
     val pairAddress = MutableStateFlow("")
     val pairName = MutableStateFlow("")
+    val replacedPairing: StateFlow<String?> = combine(devices, pairName) { saved, name ->
+        val trimmedName = name.trim()
+        saved.firstOrNull { it.name == trimmedName }?.name
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
     private val _rePairing = MutableStateFlow<String?>(null)
     val rePairing: StateFlow<String?> = _rePairing.asStateFlow()
     private var prefilledPairAddress: String? = null
@@ -199,7 +204,11 @@ class TrustedDevicesViewModel(
 
     init {
         viewModelScope.launch {
-            getTrustedDevices().collect { devices.value = it }
+            getTrustedDevices().collect { saved ->
+                devices.value = saved
+                val checked = checkedPairing
+                if (checked != null && !isCurrentPairing(checked)) onSafetyNumberCheckDismissed()
+            }
         }
         viewModelScope.launch {
             ownFingerprint.value = when (val outcome = getOwnFingerprint()) {
@@ -744,17 +753,30 @@ class TrustedDevicesViewModel(
 
     fun onCheckSafetyNumberClick(device: TrustedDevice) {
         onSafetyNumberCheckDismissed()
+        if (!isCurrentPairing(device)) return
+        checkedPairing = device
         safetyNumberCheckJob = viewModelScope.launch {
             val number = getStoredSafetyNumber(device)
             // The identity lookup may finish after the dialog was dismissed or another device was picked.
             ensureActive()
+            if (!isCurrentPairing(device)) return@launch
             _storedSafetyNumber.value = StoredSafetyNumber(device.name, number?.let(SafetyNumber::rows).orEmpty())
         }
+    }
+
+    private fun isCurrentPairing(device: TrustedDevice): Boolean = devices.value.any { saved ->
+        saved.name == device.name &&
+            saved.fingerprint == device.fingerprint &&
+            saved.pairingSecurity == device.pairingSecurity &&
+            saved.identityDigest == device.identityDigest &&
+            saved.hybridPublicKey == device.hybridPublicKey &&
+            saved.mldsaPublicKey == device.mldsaPublicKey
     }
 
     fun onSafetyNumberCheckDismissed() {
         safetyNumberCheckJob?.cancel()
         safetyNumberCheckJob = null
+        checkedPairing = null
         _storedSafetyNumber.value = null
     }
 

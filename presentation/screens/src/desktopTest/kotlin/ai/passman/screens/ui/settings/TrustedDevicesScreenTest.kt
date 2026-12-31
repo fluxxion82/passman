@@ -45,8 +45,12 @@ class TrustedDevicesScreenTest {
     private val legacy = TrustedDevice(name = "Laptop", fingerprint = "AA:BB", lastHost = "192.0.2.20")
     private val signed = legacy.copy(pairingSecurity = PairingSecurity.SignedHybridRequired)
     private val qrEvents = MutableSharedFlow<QrPairingEvent>(extraBufferCapacity = 1)
-    private val replacementWarning =
-        "This replaces the saved pairing \"Laptop\". If this is a different device, change the name first."
+    private val tablet = signed.copy(name = "Tablet", fingerprint = "EE:FF")
+    private val codeVerification =
+        "Verified with the pairing code. Confirm only if the other device shows this card too."
+
+    private fun replacementWarning(name: String) =
+        "This replaces the saved pairing \"$name\". If this is a different device, change the name first."
 
     @Test
     fun `manual pairing needs all four matching rows before confirmation`() = runComposeUiTest {
@@ -71,7 +75,7 @@ class TrustedDevicesScreenTest {
     fun `a code verified comparison shows the rows without checkboxes`() = runComposeUiTest {
         showDevices(verifiedViaQr = true)
 
-        onNodeWithText("Verified via QR", substring = true).performScrollTo().assertIsDisplayed()
+        onNodeWithText(codeVerification).performScrollTo().assertIsDisplayed()
         onNodeWithText("This replaces the saved pairing", substring = true).assertDoesNotExist()
         onNodeWithText(rows.joinToString("\n")).assertExists()
         onAllNodes(isToggleable()).assertCountEquals(0)
@@ -86,6 +90,10 @@ class TrustedDevicesScreenTest {
         onNodeWithText("Safety number for \"Laptop\"").assertIsDisplayed()
         onNodeWithText(rows.joinToString("\n")).assertIsDisplayed()
         onNodeWithText("compare every row", substring = true).assertExists()
+        onNodeWithText(
+            "A new pairing allows all kinds of sync, so set Allowed sync again on both devices before syncing.",
+            substring = true,
+        ).assertExists()
         onNodeWithText("Close").performClick()
         onNode(isDialog()).assertDoesNotExist()
     }
@@ -112,15 +120,15 @@ class TrustedDevicesScreenTest {
     }
 
     @Test
-    fun `a verified re-pair warns about replacement until the name is edited`() = runComposeUiTest {
+    fun `a verified re-pair warns about replacement until renamed to an unused name`() = runComposeUiTest {
         showDevices(devices = listOf(legacy))
         onNodeWithText("Upgrade pairing security").performScrollTo().performClick()
         runOnIdle {
             assertTrue(qrEvents.tryEmit(QrPairingEvent.VerifiedInbound(rows.joinToString(" "), legacy.lastHost)))
         }
 
-        onNodeWithText("Verified via QR", substring = true).performScrollTo().assertIsDisplayed()
-        onNodeWithText(replacementWarning).performScrollTo().assertIsDisplayed()
+        onNodeWithText(codeVerification).performScrollTo().assertIsDisplayed()
+        onNodeWithText(replacementWarning("Laptop")).performScrollTo().assertIsDisplayed()
         onNode(hasSetTextAction()).performScrollTo().performTextReplacement("Tablet")
 
         onNode(hasSetTextAction() and hasText("Tablet")).assertExists()
@@ -134,9 +142,24 @@ class TrustedDevicesScreenTest {
         onNodeWithText("Enter address manually").performScrollTo().performClick()
         onNodeWithText("Start pairing").performScrollTo().performClick()
 
-        onNodeWithText(replacementWarning).performScrollTo().assertIsDisplayed()
+        onNodeWithText(replacementWarning("Laptop")).performScrollTo().assertIsDisplayed()
+        onNode(hasSetTextAction()).performScrollTo().performTextReplacement(" Laptop ")
+        onNodeWithText(replacementWarning("Laptop")).performScrollTo().assertIsDisplayed()
         onNodeWithText("Stop re-pairing").assertDoesNotExist()
         onNodeWithText("Cancel").assertExists()
+    }
+
+    @Test
+    fun `renaming a typed re-pair to another saved device warns about that device`() = runComposeUiTest {
+        showDevices(devices = listOf(legacy, tablet))
+        onNodeWithText("Upgrade pairing security").performScrollTo().performClick()
+        onNodeWithText("Pairing again with \"Laptop\".", substring = true).assertIsDisplayed()
+        onNodeWithText("Enter address manually").performScrollTo().performClick()
+        onNodeWithText("Start pairing").performScrollTo().performClick()
+        onNode(hasSetTextAction()).performScrollTo().performTextReplacement("Tablet")
+
+        onNodeWithText(replacementWarning("Tablet")).performScrollTo().assertIsDisplayed()
+        onNodeWithText(replacementWarning("Laptop")).assertDoesNotExist()
     }
 
     @Test

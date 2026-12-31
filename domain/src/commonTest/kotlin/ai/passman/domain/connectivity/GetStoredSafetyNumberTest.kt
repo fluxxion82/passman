@@ -6,6 +6,8 @@ import ai.passman.domain.connectivity.model.PairingSecurity
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.connectivity.service.FingerprintService
 import ai.passman.domain.settings.exception.TransferFailure
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -13,6 +15,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlinx.coroutines.test.runTest
 
+@OptIn(ExperimentalEncodingApi::class)
 class GetStoredSafetyNumberTest {
     private val own = pairingBundle(0x11)
     private val peer = pairingBundle(0x22)
@@ -59,6 +62,20 @@ class GetStoredSafetyNumberTest {
     }
 
     @Test
+    fun `returns null when the stored hybrid key is missing or unusable`() = runTest {
+        for (key in listOf(null, "", "  ", "!", "AQ==")) {
+            assertNull(getStoredSafetyNumber(device.copy(hybridPublicKey = key)))
+        }
+    }
+
+    @Test
+    fun `returns null when the stored ML-DSA key is missing or unusable`() = runTest {
+        for (key in listOf(null, "", "  ", "!", "AQ==")) {
+            assertNull(getStoredSafetyNumber(device.copy(mldsaPublicKey = key)))
+        }
+    }
+
+    @Test
     fun `returns null for a legacy pairing`() = runTest {
         assertNull(getStoredSafetyNumber(device.copy(pairingSecurity = PairingSecurity.LegacyRsa)))
     }
@@ -82,6 +99,8 @@ class GetStoredSafetyNumberTest {
         name = "desktop",
         fingerprint = fingerprints.fingerprintOf(bundle.rsaSpki),
         lastHost = PAIRING_PEER_HOST,
+        hybridPublicKey = Base64.Default.encode(bundle.hybridPublicKey),
+        mldsaPublicKey = Base64.Default.encode(bundle.mldsaPublicKey),
         identityDigest = fingerprints.fingerprintOf(bundle.canonicalEncoding()),
         pairingSecurity = PairingSecurity.SignedHybridRequired,
     )

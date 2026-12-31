@@ -18,6 +18,7 @@ import ai.passman.domain.connectivity.UpdateTrustedDeviceOps
 import ai.passman.domain.connectivity.model.PairingQrPayload
 import ai.passman.domain.connectivity.model.PairingSecurity
 import ai.passman.domain.connectivity.model.SafetyNumber
+import ai.passman.domain.connectivity.model.SyncOps
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.GetIpAddress
@@ -46,6 +47,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -357,6 +359,7 @@ class TrustedDevicesViewModelTest {
     @Test
     fun `checking a saved device shows its name and four rows until dismissed`() = runTest {
         val device = confirmedDevice("Laptop")
+        coEvery { getTrustedDevices(Unit) } returns flowOf(listOf(device))
         coEvery { getStoredSafetyNumber(device) } returns SAFETY_NUMBER
         val vm = newVm()
 
@@ -373,6 +376,7 @@ class TrustedDevicesViewModelTest {
     @Test
     fun `an unavailable stored number shows the device name with no rows`() = runTest {
         val device = confirmedDevice("Laptop")
+        coEvery { getTrustedDevices(Unit) } returns flowOf(listOf(device))
         coEvery { getStoredSafetyNumber(device) } returns null
         val vm = newVm()
 
@@ -384,6 +388,7 @@ class TrustedDevicesViewModelTest {
     @Test
     fun `dismissing a running check prevents a late result from opening the dialog`() = runTest {
         val device = confirmedDevice("Laptop")
+        coEvery { getTrustedDevices(Unit) } returns flowOf(listOf(device))
         val answer = CompletableDeferred<String>()
         coEvery { getStoredSafetyNumber(device) } coAnswers {
             // A platform lookup can finish even after the caller has cancelled it.
@@ -404,6 +409,7 @@ class TrustedDevicesViewModelTest {
         val laptop = confirmedDevice("Laptop")
         val tablet = confirmedDevice("Tablet")
         val answer = CompletableDeferred<String>()
+        coEvery { getTrustedDevices(Unit) } returns flowOf(listOf(laptop, tablet))
         coEvery { getStoredSafetyNumber(laptop) } coAnswers { withContext(NonCancellable) { answer.await() } }
         coEvery { getStoredSafetyNumber(tablet) } returns OTHER_SAFETY_NUMBER
         val vm = newVm()
@@ -419,8 +425,75 @@ class TrustedDevicesViewModelTest {
     }
 
     @Test
+    fun `removing or replacing a pairing during a lookup prevents a late dialog`() = runTest {
+        val device = confirmedDevice("Laptop")
+        val savedDevices = MutableStateFlow(listOf(device))
+        coEvery { getTrustedDevices(Unit) } returns savedDevices
+        val replacement = device.copy(identityDigest = "33:44")
+        val vm = newVm()
+
+        for (updatedDevices in listOf(emptyList(), listOf(replacement))) {
+            savedDevices.value = listOf(device)
+            val answer = CompletableDeferred<String>()
+            coEvery { getStoredSafetyNumber(device) } coAnswers { withContext(NonCancellable) { answer.await() } }
+            vm.onCheckSafetyNumberClick(device)
+            assertNull(vm.storedSafetyNumber.value)
+
+            savedDevices.value = updatedDevices
+            answer.complete(SAFETY_NUMBER)
+
+            assertNull(vm.storedSafetyNumber.value)
+        }
+        coVerify(exactly = 2) { getStoredSafetyNumber(device) }
+    }
+
+    @Test
+    fun `removing or replacing a pairing closes its open dialog`() = runTest {
+        val device = confirmedDevice("Laptop")
+        val savedDevices = MutableStateFlow(listOf(device))
+        coEvery { getTrustedDevices(Unit) } returns savedDevices
+        coEvery { getStoredSafetyNumber(device) } returns SAFETY_NUMBER
+        val vm = newVm()
+
+        for (updatedDevices in listOf(emptyList(), listOf(device.copy(identityDigest = "33:44")))) {
+            savedDevices.value = listOf(device)
+            vm.onCheckSafetyNumberClick(device)
+            assertEquals(SafetyNumber.rows(SAFETY_NUMBER), vm.storedSafetyNumber.value?.rows)
+
+            savedDevices.value = updatedDevices
+
+            assertNull(vm.storedSafetyNumber.value)
+        }
+    }
+
+    @Test
+    fun `sync time and allowed operations can change during and after a safety number lookup`() = runTest {
+        val device = confirmedDevice("Laptop")
+        val savedDevices = MutableStateFlow(listOf(device))
+        val answer = CompletableDeferred<String>()
+        coEvery { getTrustedDevices(Unit) } returns savedDevices
+        coEvery { getStoredSafetyNumber(device) } coAnswers { answer.await() }
+        val vm = newVm()
+        val synced = device.copy(lastSyncedAt = 123L)
+        val restricted = synced.copy(allowedOps = setOf(SyncOps.PASSWORDS))
+        val expected = TrustedDevicesViewModel.StoredSafetyNumber("Laptop", SafetyNumber.rows(SAFETY_NUMBER))
+
+        vm.onCheckSafetyNumberClick(device)
+        savedDevices.value = listOf(synced)
+        savedDevices.value = listOf(restricted)
+        answer.complete(SAFETY_NUMBER)
+        assertEquals(expected, vm.storedSafetyNumber.value)
+
+        savedDevices.value = listOf(restricted.copy(lastSyncedAt = 456L))
+        assertEquals(expected, vm.storedSafetyNumber.value)
+        savedDevices.value = listOf(restricted.copy(lastSyncedAt = 456L, allowedOps = SyncOps.ALL))
+        assertEquals(expected, vm.storedSafetyNumber.value)
+    }
+
+    @Test
     fun `checking a saved number leaves the displayed code armed`() = runTest {
         val device = confirmedDevice("Laptop")
+        coEvery { getTrustedDevices(Unit) } returns flowOf(listOf(device))
         coEvery { getStoredSafetyNumber(device) } returns SAFETY_NUMBER
         val vm = newVm()
         val code = assertIs<TrustedDevicesViewModel.PairingState.ShowingQr>(vm.pairingState.value)
@@ -439,6 +512,7 @@ class TrustedDevicesViewModelTest {
     @Test
     fun `checking a saved number leaves the pending comparison and its ticks alone`() = runTest {
         val device = confirmedDevice("Laptop")
+        coEvery { getTrustedDevices(Unit) } returns flowOf(listOf(device))
         coEvery { getStoredSafetyNumber(device) } returns OTHER_SAFETY_NUMBER
         val vm = manualCompareCard()
         vm.onSafetyNumberRowComparedChanged(1, true)
@@ -772,6 +846,35 @@ class TrustedDevicesViewModelTest {
         assertEquals("Work Laptop", vm.pairName.value)
         vm.onConfirmPairingClick()
         coVerify(exactly = 1) { confirmDevicePairing.invoke(ConfirmDevicePairing.Parameters("Work Laptop")) }
+    }
+
+    @Test
+    fun `replacement follows the trimmed name during re-pairing and ordinary pairing`() = runTest {
+        val laptop = TrustedDevice(name = "Laptop", fingerprint = "AA:BB", lastHost = PEER_HOST)
+        val tablet = TrustedDevice(name = "Tablet", fingerprint = "CC:DD", lastHost = QR_HOST)
+        coEvery { getTrustedDevices(Unit) } returns flowOf(listOf(laptop, tablet))
+        coEvery { beginDevicePairing.invoke(any()) } returns Outcome.Success(pending())
+        val vm = newVm()
+
+        vm.onUpgradePairingClick(laptop)
+        pushVerifiedInbound()
+        assertEquals("Laptop", vm.replacedPairing.value)
+
+        vm.onPairNameChanged("Tablet")
+        assertEquals("Tablet", vm.replacedPairing.value)
+        vm.onPairNameChanged("Work Laptop")
+        assertNull(vm.replacedPairing.value)
+
+        vm.onCancelPairingClick()
+        vm.onEnterManualMode()
+        vm.onPairAddressChanged(PEER_HOST)
+        vm.onBeginPairingClick()
+        assertIs<TrustedDevicesViewModel.PairingState.CompareSafetyNumber>(vm.pairingState.value)
+        assertNull(vm.rePairing.value)
+        vm.onPairNameChanged("Laptop")
+        assertEquals("Laptop", vm.replacedPairing.value)
+        vm.onPairNameChanged("  Tablet  ")
+        assertEquals("Tablet", vm.replacedPairing.value)
     }
 
     @Test

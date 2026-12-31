@@ -22,7 +22,7 @@ One device shows a QR code. The other scans it on Android. **Scan QR** appears o
 1. Device A shows its pairing code under **Pair with this device**. If A has several network addresses, pick the one B can reach and Passman rebuilds the code for it.
 2. On device B, tap **Scan QR** and point the camera at A's code. You can also [paste the code](#paste-a-code).
 3. B fetches A's identity bundle from the address in the code and checks it against the digest in the code. Then B sends its own bundle to A with a proof, an HMAC over both bundles keyed by the code's single-use nonce.
-4. B shows the confirmation card after checking the digest and sending its bundle. A shows its card after verifying the proof. Both cards still display the 60-digit safety number, which you can compare if you want to.
+4. B shows the confirmation card after checking the digest and sending its bundle. A shows its card after verifying the proof. Both cards also show the 60-digit safety number, which you can compare if you want to. A device with 1.0.7 or older shows 25 digits instead. Skip the comparison then; the code has already checked the pairing.
 5. Once both screens show a confirmation card, enter a name for the other device on each one and tap **Confirm pairing** on each.
 
 ### Paste a code
@@ -57,7 +57,7 @@ Each half depends on one device's bundle and nothing else, including all three o
 
 On a device labelled **Post-quantum signed sync**, tap **Check safety number** on its card. Do the same on the other device and compare the rows. Passman works the number out from what it saved when you paired, so nothing is sent and the pairing is not changed.
 
-If the numbers match, each device holds the other's real keys. If they differ, remove the pairing on both devices and pair again with a code. Numbers can also differ because one device has replaced its keys since you paired. Both devices need a version that shows 60 digits.
+If the numbers match, each device holds the other's real keys. If they differ, remove the pairing on both devices and pair again with a code. A new pairing allows all kinds of sync, so set **Allowed sync** again on both devices before syncing. Numbers can also differ because one device has replaced its keys since you paired. Both devices need a version that shows 60 digits.
 
 ## What gets pinned
 
