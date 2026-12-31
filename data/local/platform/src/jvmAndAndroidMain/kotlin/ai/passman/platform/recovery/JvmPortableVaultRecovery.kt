@@ -66,7 +66,12 @@ class JvmPortableVaultRecovery(
                 openLegacyVault(bytes, open(username, sessionKey)).fill(0)
                 PortableVaultStatus.NeedsP12
             }
-            VaultKind.NotPortable -> if (bytes.isEmpty()) PortableVaultStatus.Unreadable else PortableVaultStatus.NotConverted
+            // A truncated CMS sequence can lose its content type.
+            VaultKind.NotPortable -> if (bytes.isEmpty() || bytes[0] == 0x30.toByte()) {
+                PortableVaultStatus.Unreadable
+            } else {
+                PortableVaultStatus.NotConverted
+            }
         }
     } catch (failure: Exception) {
         if (failure is CancellationException) throw failure
@@ -124,9 +129,12 @@ class JvmPortableVaultRecovery(
         val file = materialFile(username)
         if (Files.notExists(file.toPath(), NOFOLLOW_LINKS)) {
             val vault = vaultFile(username)
-            val portable = !Files.notExists(vault.toPath(), NOFOLLOW_LINKS) &&
-                vaultKind(vault.readBytes()) != VaultKind.NotPortable
-            throw MissingRecoveryRecord(portable)
+            val kind = if (Files.notExists(vault.toPath(), NOFOLLOW_LINKS)) {
+                VaultKind.NotPortable
+            } else {
+                vaultKind(vault.readBytes())
+            }
+            throw MissingRecoveryRecord(kind)
         }
         val bytes = file.readBytes()
         return Snapshot(bytes, unseal(username, sessionKey, bytes))

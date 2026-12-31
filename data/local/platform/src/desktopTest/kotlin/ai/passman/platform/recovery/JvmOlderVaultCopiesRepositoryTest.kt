@@ -9,6 +9,7 @@ import ai.passman.crypto.vault.VaultSessionKey
 import ai.passman.domain.base.defaultContextFacade
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
+import ai.passman.domain.password.model.PasswordEntry
 import ai.passman.domain.settings.ListOlderVaultCopies
 import ai.passman.domain.settings.RemoveOlderVaultCopies
 import ai.passman.domain.settings.model.OlderVaultCopies
@@ -19,6 +20,9 @@ import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import ai.passman.platform.crypto.JvmSecureRandomService
+import ai.passman.platform.crypto.JvmSha256Service
+import ai.passman.platform.repository.PasswordEntryIdentity
+import ai.passman.platform.repository.tombstoned
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.platform.storage.VaultCopy
 import ai.passman.platform.vault.JvmPortableCmsVaultFormat
@@ -37,8 +41,10 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import org.koin.core.context.startKoin
 import org.koin.core.context.stopKoin
 import org.koin.core.qualifier.named
@@ -58,7 +64,10 @@ class JvmOlderVaultCopiesRepositoryTest {
     private val session = VaultSession()
     private val key = cipher.createSession("login").sessionKey
     private val identity by lazy { KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair() }
-    private val repository = JvmOlderVaultCopiesRepository(preferences, recovery, storage, cipher, defaultContextFacade())
+    private val identityForMerge = PasswordEntryIdentity(JvmSha256Service())
+    private val repository = JvmOlderVaultCopiesRepository(
+        preferences, recovery, storage, cipher, defaultContextFacade(), identityForMerge,
+    )
     private val list = ListOlderVaultCopies(repository)
     private val remove = RemoveOlderVaultCopies(repository)
     private val live = File(root, "database/${user.hashCode()}_encrypted_passman.database")
@@ -94,6 +103,99 @@ class JvmOlderVaultCopiesRepositoryTest {
 
     private suspend fun confirm(review: OlderVaultCopies) =
         assertIs<Outcome.Success<List<OlderVaultCopy>>>(remove(review)).value.associateBy { it.name }
+
+    private val mail = PasswordEntry(
+        id = "1",
+        entryName = "private-site",
+        username = "private-login",
+        password = "private-password",
+        website = "",
+        notes = "",
+        dateCreated = 1,
+        uuid = "mail-id",
+    )
+    private val bank = mail.copy(id = "2", entryName = "bank", uuid = "bank-id")
+
+    private fun json(vararg rows: PasswordEntry) = Json.encodeToString(rows.toList()).encodeToByteArray()
+
+    private fun writeLive(vararg rows: PasswordEntry) {
+        storage.write(user, format.seal(user, json(*rows), key))
+    }
+
+    private fun keep(vararg rows: PasswordEntry) =
+        retain(cipher.encryptVault(json(*rows), key), VaultCopy.Unreadable)
+
+    @Test
+    fun `review shows file dates and counts without exposing rows or counting renumbering as loss`() = runTest {
+        writeLive(mail)
+        val same = keep(mail.copy(id = "9"))
+        val extra = keep(mail, bank)
+        assertTrue(extra.setLastModified(1_700_000_000_000L))
+        val review = review()
+        val byName = review.files.associateBy { it.name }
+        assertEquals(1, byName[same.name]?.entryCount)
+        assertEquals(0, byName[same.name]?.extraEntryCount)
+        assertEquals(extra.lastModified(), byName[extra.name]?.modifiedAtMs)
+        assertEquals(2, byName[extra.name]?.entryCount)
+        assertEquals(1, byName[extra.name]?.extraEntryCount)
+        for (secret in listOf(mail.entryName, mail.username, mail.password)) {
+            assertFalse(secret in review.files.toString())
+        }
+        assertEquals(OlderVaultCopyStatus.Removed, confirm(review)[extra.name]?.status)
+    }
+
+    @Test
+    fun `an entry deleted later is extra and a deletion marker in a copy is not an entry`() = runTest {
+        writeLive(mail, bank.tombstoned(5))
+        keep(mail.tombstoned(4), bank)
+        val item = review().files.single()
+        assertEquals(1, item.entryCount)
+        assertEquals(1, item.extraEntryCount)
+    }
+
+    @Test
+    fun `a copy without UUIDs matches the identities that Merge derives on either side`() = runTest {
+        val old = mail.copy(uuid = "")
+        val stable = identityForMerge.stabilize(listOf(old)).single()
+        writeLive(stable)
+        val file = keep(old.copy(id = "5"))
+        assertEquals(0, review().files.single().extraEntryCount)
+        writeLive(old)
+        val other = keep(stable.copy(id = "6"))
+        val items = review().files.associateBy { it.name }
+        assertEquals(0, items[other.name]?.extraEntryCount)
+        assertEquals(0, items[file.name]?.extraEntryCount)
+    }
+
+    @Test
+    fun `both empty copy formats have zero entries and unreadable copies have no counts`() = runTest {
+        createLive()
+        val zero = retain(cipher.encryptVault(ByteArray(0), key))
+        val empty = keep()
+        val broken = retain(byteArrayOf(1, 2, 3), VaultCopy.Unreadable)
+        val items = review().files.associateBy { it.name }
+        for (file in listOf(zero, empty)) {
+            assertEquals(0, items[file.name]?.entryCount)
+            assertEquals(0, items[file.name]?.extraEntryCount)
+        }
+        val unreadable = assertNotNull(items[broken.name])
+        assertEquals(broken.lastModified(), unreadable.modifiedAtMs)
+        assertNull(unreadable.entryCount)
+        assertNull(unreadable.extraEntryCount)
+    }
+
+    @Test
+    fun `a copy is kept if an entry disappeared from the live vault after review`() = runTest {
+        writeLive(mail, bank)
+        val file = keep(mail, bank)
+        val bytes = file.readBytes()
+        val review = review()
+        writeLive(mail)
+        val result = assertNotNull(confirm(review)[file.name])
+        assertEquals(OlderVaultCopyStatus.Changed, result.status)
+        assertContentEquals(bytes, file.readBytes())
+        assertEquals(1, result.extraEntryCount)
+    }
 
     @Test
     fun `confirmation removes only the reviewed readable files and leaves the profile intact`() = runTest {
@@ -193,7 +295,9 @@ class JvmOlderVaultCopiesRepositoryTest {
                 legacyPrivateKey: () -> CryptoKey?,
             ) = cipher.decryptVault(ciphertext, sessionKey, legacyPrivateKey).also { change() }
         }
-        val repo = JvmOlderVaultCopiesRepository(preferences, recovery, storage, racing, defaultContextFacade())
+        val repo = JvmOlderVaultCopiesRepository(
+            preferences, recovery, storage, racing, defaultContextFacade(), identityForMerge,
+        )
         suspend fun race(action: () -> Unit) {
             change = {}
             val review = assertIs<Outcome.Success<OlderVaultCopies>>(repo.list()).value

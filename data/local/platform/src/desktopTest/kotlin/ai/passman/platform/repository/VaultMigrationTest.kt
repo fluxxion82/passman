@@ -302,7 +302,8 @@ class VaultMigrationTest {
             storage.write(user, vault)
             var notice: String? = null
             assertTrue(repo.getPasswordEntries { notice = it }.isEmpty())
-            assertEquals("The recovery record of this vault is missing. Restore the keystore folder from a backup", notice)
+            val advice = "The recovery record of this vault is missing. Your saved recovery phrase or password can still open a copy of the vault file."
+            assertEquals(if (vault === rsa) "$advice For this vault, you also need its P12 file." else advice, notice)
             assertFalse(legacy.record.exists())
             assertContentEquals(vault, storage.read(user))
         }
@@ -401,6 +402,28 @@ class VaultMigrationTest {
         val kept = retained(upgraded, ".unreadable.").readBytes()
         assertContentEquals(upgraded, kept)
         assertIs<CmsKekVaultCodec.Opened>(CmsKekVaultCodec.open(kept, listOf(phrase)))
+    }
+
+    @Test
+    fun confirmationCannotCrossAccountsEvenWhenTheSealedRecordsMatch() {
+        installPortable()
+        val upgrade = RecoveryUpgrade(recovery, format, storage)
+        val proposal = upgrade.propose(user, sessionKey)
+        val firstVault = storage.read(user)
+        val firstRecord = legacy.record.readBytes()
+        val other = "bob"
+        val secondRecord = File(root, "keystore/$other/portable-recovery.pmk")
+        assertTrue(secondRecord.parentFile.mkdirs())
+        secondRecord.writeBytes(firstRecord)
+        val secondVault = format.seal(other, "[]".encodeToByteArray(), sessionKey)
+        storage.create(other, secondVault)
+        assertContentEquals(proposal.before, secondRecord.readBytes())
+
+        assertFailsWith<IllegalStateException> { upgrade.commit(other, sessionKey, proposal) }
+        assertContentEquals(firstVault, storage.read(user))
+        assertContentEquals(secondVault, storage.read(other))
+        assertContentEquals(firstRecord, legacy.record.readBytes())
+        assertContentEquals(firstRecord, secondRecord.readBytes())
     }
 
     @Test

@@ -10,17 +10,20 @@ import ai.passman.domain.user.models.BiometricUnlockState
 import ai.passman.screens.ui.assertFullyInside
 import ai.passman.screens.ui.runWindowTest
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.v2.runComposeUiTest
 import kotlin.test.Test
@@ -118,14 +121,24 @@ class PortableVaultDialogTest {
     }
 
     @Test
-    fun `a ready phrase needs only the vault file and warns about sharing it`() = runComposeUiTest {
+    fun `a ready phrase opens the current file but older backups still need their P12`() = runComposeUiTest {
         showDialog(PortableVaultRecoveryFormat.Bip39English24, false, status = PortableVaultStatus.Ready)
         onNodeWithText("Phrase and vault file are enough", substring = true).assertIsDisplayed()
         onNodeWithText("Anyone with both can open your vault.", substring = true).assertIsDisplayed()
-        onNodeWithText("You no longer need a P12 file.", substring = true).assertIsDisplayed()
+        onNodeWithText(
+            "Make a new backup of the vault file. Backups made before this version still need their P12 file.",
+            substring = true,
+        ).performScrollTo().assertIsDisplayed()
         onNodeWithText("Vault: profile/vault").performScrollTo().assertIsDisplayed()
         onNodeWithText("P12:", substring = true).assertDoesNotExist()
+        onNodeWithText("P12 for older backups only", substring = true).assertDoesNotExist()
         onNodeWithText("Certificate:", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `a ready vault shows an existing P12 for older backups only`() = runComposeUiTest {
+        showDialog(PortableVaultRecoveryFormat.Bip39English24, false, status = PortableVaultStatus.Ready, hasP12 = true)
+        onNodeWithText("P12 for older backups only: profile/recovery.p12").performScrollTo().assertIsDisplayed()
     }
 
     @Test
@@ -133,10 +146,14 @@ class PortableVaultDialogTest {
         var requests = 0
         showDialog(
             PortableVaultRecoveryFormat.Bip39English24, false, status = PortableVaultStatus.UpgradePending,
-            previous = "old-secret", onUpgrade = { requests++ },
+            previous = "old-secret", hasP12 = true, onUpgrade = { requests++ },
         )
         onNodeWithText("Not finished yet. The vault file still opens only with your previous recovery password").assertIsDisplayed()
-        onNodeWithText("Previous recovery password, only for backups made before the upgrade").performScrollTo().assertIsDisplayed()
+        onNodeWithText(
+            "Previous recovery password for backups made before the upgrade. " +
+                "Backups made before this version also need their P12 file.",
+        ).performScrollTo().assertIsDisplayed()
+        onNodeWithText("P12 for older backups only: profile/recovery.p12").performScrollTo().assertIsDisplayed()
         onNodeWithText("old-secret").performScrollTo().assertIsDisplayed()
         onNodeWithText("Finish upgrade").performScrollTo().performClick()
         runOnIdle { assertEquals(1, requests) }
@@ -144,8 +161,14 @@ class PortableVaultDialogTest {
 
     @Test
     fun `a restored vault points to the previous password for its P12`() = runComposeUiTest {
-        showDialog(PortableVaultRecoveryFormat.Bip39English24, false, previous = "old-secret")
+        var copies = 0
+        showDialog(
+            PortableVaultRecoveryFormat.Bip39English24, false, previous = "old-secret",
+            onCopyPrevious = { copies++ },
+        )
         onNodeWithText("Use your previous recovery password to open the P12 file.", substring = true).assertIsDisplayed()
+        onNodeWithText("Copy previous recovery password").performScrollTo().performClick()
+        runOnIdle { assertEquals(1, copies) }
         onNodeWithText("P12: profile/recovery.p12").performScrollTo().assertIsDisplayed()
         onNodeWithText("Vault: profile/vault").performScrollTo().assertIsDisplayed()
     }
@@ -162,6 +185,24 @@ class PortableVaultDialogTest {
         showDialog(PortableVaultRecoveryFormat.Bip39English24, false, status = PortableVaultStatus.Unreadable)
         onNodeWithText("The vault on this device cannot be opened. This phrase opens backups made with it").assertIsDisplayed()
         onNodeWithText("Phrase and vault file are enough", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `a new phrase warns about leaving and ignores outside clicks but Cancel still closes it`() = runComposeUiTest {
+        showDialog(PortableVaultRecoveryFormat.LegacyBase64Url, false, proposed = "proposed phrase")
+        onNodeWithText(
+            "This phrase works only after you confirm it. If you leave, a new phrase is made and this one will never work.",
+        ).performScrollTo().assertIsDisplayed()
+        onNode(isDialog()).performMouseInput { click(Offset(5f, 5f)) }
+        onNodeWithText("Cancel").performClick()
+        onNode(isDialog()).assertDoesNotExist()
+    }
+
+    @Test
+    fun `finishing an upgrade does not call the saved phrase disposable`() = runComposeUiTest {
+        showDialog(PortableVaultRecoveryFormat.Bip39English24, false, proposed = "saved phrase", isNew = false)
+        onNodeWithText("This is the phrase you saved earlier. Confirm it to finish the upgrade.").assertIsDisplayed()
+        onNodeWithText("this one will never work", substring = true).assertDoesNotExist()
     }
 
     @Test
@@ -193,6 +234,9 @@ class PortableVaultDialogTest {
         status: PortableVaultStatus = PortableVaultStatus.NeedsP12,
         previous: String? = null,
         proposed: String? = null,
+        hasP12: Boolean = status == PortableVaultStatus.NeedsP12,
+        isNew: Boolean = true,
+        onCopyPrevious: () -> Unit = {},
         onUpgrade: () -> Unit = {},
         onCopy: () -> Unit = {},
         onConfirm: () -> Unit = {},
@@ -201,7 +245,7 @@ class PortableVaultDialogTest {
         val visible = mutableStateOf(true)
         val access = PortableVaultAccess(
             profileDirectory = profile,
-            pkcs12Path = if (status == PortableVaultStatus.NeedsP12) "$profile/recovery.p12" else null,
+            pkcs12Path = if (hasP12) "$profile/recovery.p12" else null,
             certificatePath = if (status == PortableVaultStatus.NeedsP12) "$profile/certificate.pem" else null,
             vaultPath = "$profile/vault",
             recoveryPassword = "test-secret",
@@ -257,6 +301,8 @@ class PortableVaultDialogTest {
                 onPortableVaultAccessClick = {},
                 onPortableVaultDialogDismissed = { visible.value = false },
                 onPortableVaultRecoveryCopyClicked = onCopy,
+                onPreviousRecoveryPasswordCopyClicked = onCopyPrevious,
+                isNewRecoveryPhrase = isNew,
                 onPortableVaultRecoveryUpgradeClicked = onUpgrade,
                 proposedRecoveryPhrase = proposed,
                 onPortableVaultRecoveryUpgradeConfirmed = onConfirm,
@@ -266,6 +312,7 @@ class PortableVaultDialogTest {
             )
         }
         onNodeWithText(proposed ?: access.recoveryPassword).assertIsDisplayed()
+        onNodeWithText("You no longer need a P12 file", substring = true).assertDoesNotExist()
     }
 }
 

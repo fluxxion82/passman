@@ -141,6 +141,7 @@ val platformModule = module {
             storage = get(),
             vaultCipher = get(),
             coroutinesContextFacade = get(),
+            entryIdentity = get(),
         )
     }
     single<PortableVaultRepository> {

@@ -1,5 +1,6 @@
 package ai.passman.design.settings
 
+import ai.passman.design.util.formatDate
 import ai.passman.domain.settings.model.OlderVaultCopy
 import ai.passman.domain.settings.model.OlderVaultCopyStatus
 import ai.passman.domain.settings.model.OlderVaultFormat
@@ -92,6 +93,8 @@ fun SettingsContent(
     onPortableVaultAccessClick: () -> Unit,
     onPortableVaultDialogDismissed: () -> Unit,
     onPortableVaultRecoveryCopyClicked: () -> Unit,
+    onPreviousRecoveryPasswordCopyClicked: () -> Unit,
+    isNewRecoveryPhrase: Boolean,
     onPortableVaultRecoveryUpgradeClicked: () -> Unit,
     proposedRecoveryPhrase: String?,
     onPortableVaultRecoveryUpgradeConfirmed: () -> Unit,
@@ -238,6 +241,8 @@ fun SettingsContent(
                 filesAreAppPrivate = filesAreAppPrivate,
                 onDismiss = onPortableVaultDialogDismissed,
                 onCopy = onPortableVaultRecoveryCopyClicked,
+                onCopyPrevious = onPreviousRecoveryPasswordCopyClicked,
+                isNewPhrase = isNewRecoveryPhrase,
                 onUpgrade = onPortableVaultRecoveryUpgradeClicked,
                 proposedPhrase = proposedRecoveryPhrase,
                 onConfirm = onPortableVaultRecoveryUpgradeConfirmed,
@@ -395,7 +400,9 @@ private fun OlderVaultCopiesDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val ready = files.any { it.status == OlderVaultCopyStatus.Ready }
+    val marked = files.filter { it.status == OlderVaultCopyStatus.Ready }
+    val ready = marked.isNotEmpty()
+    val extras = marked.sumOf { it.extraEntryCount?.toLong() ?: 0L }
     Dialog(onDismissRequest = { if (!busy) onDismiss() }) {
         Surface(shape = MaterialTheme.shapes.large) {
             Column(Modifier.padding(24.dp)) {
@@ -418,11 +425,31 @@ private fun OlderVaultCopiesDialog(
                             Spacer(Modifier.height(12.dp))
                             Text(file.name, style = MaterialTheme.typography.bodyMedium)
                             Text(file.format.label(), style = MaterialTheme.typography.bodySmall)
+                            val date = formatDate(file.modifiedAtMs ?: 0L, absent = "Date unavailable")
+                            val count = file.entryCount
+                            val entries = when (count) {
+                                null -> "Entry count unavailable"
+                                1 -> "1 entry"
+                                else -> "$count entries"
+                            }
+                            Text("$date · $entries", style = MaterialTheme.typography.bodySmall)
+                            val extra = file.extraEntryCount ?: 0
+                            if (extra > 0) {
+                                val label = if (extra == 1) "1 entry" else "$extra entries"
+                                Text("Has $label that your current vault does not have", fontWeight = FontWeight.Bold)
+                            }
                             Text(file.status.label(), fontWeight = FontWeight.Bold)
                         }
                         if (ready) {
                             Spacer(Modifier.height(16.dp))
-                            PassmanPrimaryButton(text = "Remove marked copies", onClick = onConfirm)
+                            val label = when (extras) {
+                                0L -> "Remove marked copies"
+                                1L -> "Remove copies and their 1 extra entry"
+                                else -> "Remove copies and their $extras extra entries"
+                            }
+                            PassmanPrimaryButton(onClick = onConfirm) {
+                                Text(label, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                            }
                         }
                     }
                     Spacer(Modifier.height(12.dp))
@@ -451,7 +478,7 @@ private fun OlderVaultCopyStatus.label() = when (this) {
     OlderVaultCopyStatus.Unsafe -> "Kept, could not safely read this file"
     OlderVaultCopyStatus.UnrecognizedName -> "Kept, could not verify the file name"
     OlderVaultCopyStatus.InvalidContents -> "Kept, could not read the password list"
-    OlderVaultCopyStatus.Changed -> "Kept, the file changed"
+    OlderVaultCopyStatus.Changed -> "Kept, the copy or your current password list changed"
     OlderVaultCopyStatus.VaultChanged -> "Kept, the vault or recovery details changed"
     OlderVaultCopyStatus.Failed -> "Could not safely remove this file"
     OlderVaultCopyStatus.Kept -> "Kept"
@@ -464,13 +491,18 @@ private fun PortableVaultAccessDialog(
     filesAreAppPrivate: Boolean,
     onDismiss: () -> Unit,
     onCopy: () -> Unit,
+    onCopyPrevious: () -> Unit,
     onUpgrade: () -> Unit,
     proposedPhrase: String?,
+    isNewPhrase: Boolean,
     onConfirm: () -> Unit,
     busy: Boolean,
     error: String?,
 ) {
-    Dialog(onDismissRequest = onDismiss) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(dismissOnClickOutside = proposedPhrase == null, dismissOnBackPress = true),
+    ) {
         Surface(shape = MaterialTheme.shapes.large) {
             Column(modifier = Modifier.padding(24.dp)) {
                 Text("Portable Vault Recovery", style = MaterialTheme.typography.titleLarge)
@@ -483,7 +515,17 @@ private fun PortableVaultAccessDialog(
                     }
                     proposedPhrase != null -> {
                         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                            Text("Save this 24-word phrase outside Passman.")
+                            if (isNewPhrase) {
+                                Text("Save this 24-word phrase outside Passman.")
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    "This phrase works only after you confirm it. " +
+                                        "If you leave, a new phrase is made and this one will never work.",
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            } else {
+                                Text("This is the phrase you saved earlier. Confirm it to finish the upgrade.")
+                            }
                             Spacer(Modifier.height(12.dp))
                             Text(proposedPhrase, style = MaterialTheme.typography.bodyMedium)
                             Spacer(Modifier.height(12.dp))
@@ -499,7 +541,7 @@ private fun PortableVaultAccessDialog(
                     }
                     access != null -> {
                         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                            RecoveryDetails(access, filesAreAppPrivate, error, onCopy, onUpgrade)
+                            RecoveryDetails(access, filesAreAppPrivate, error, onCopy, onCopyPrevious, onUpgrade)
                         }
                     }
                 }
@@ -520,6 +562,7 @@ private fun RecoveryDetails(
     filesAreAppPrivate: Boolean,
     error: String?,
     onCopy: () -> Unit,
+    onCopyPrevious: () -> Unit,
     onUpgrade: () -> Unit,
 ) {
     val legacy = access.recoveryFormat == PortableVaultRecoveryFormat.LegacyBase64Url
@@ -533,7 +576,8 @@ private fun RecoveryDetails(
         PortableVaultStatus.Ready -> {
             val label = if (legacy) "Recovery password" else "Phrase"
             "$label and vault file are enough. Anyone with both can open your vault. " +
-                "You no longer need a P12 file. Save your $secret separately, outside Passman."
+                "Make a new backup of the vault file. Backups made before this version still need their P12 file. " +
+                "Save your $secret separately, outside Passman."
         }
         PortableVaultStatus.UpgradePending ->
             "Not finished yet. The vault file still opens only with your previous recovery password"
@@ -559,9 +603,18 @@ private fun RecoveryDetails(
     PassmanPrimaryButton(text = "Copy recovery $secret", onClick = onCopy)
     access.previousRecoveryPassword?.let { previous ->
         Spacer(Modifier.height(12.dp))
-        Text("Previous recovery password, only for backups made before the upgrade", style = small, fontWeight = FontWeight.Bold)
+        Text(
+            "Previous recovery password for backups made before the upgrade. " +
+                "Backups made before this version also need their P12 file.",
+            style = small,
+            fontWeight = FontWeight.Bold,
+        )
         Spacer(Modifier.height(4.dp))
         Text(previous, style = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.height(8.dp))
+        PassmanPrimaryButton(onClick = onCopyPrevious) {
+            Text("Copy previous recovery password", fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+        }
     }
     if (error != null) {
         Spacer(Modifier.height(8.dp))
@@ -582,6 +635,8 @@ private fun RecoveryDetails(
     if (access.status == PortableVaultStatus.NeedsP12) {
         access.pkcs12Path?.let { Text("P12: $it", style = small) }
         access.certificatePath?.let { Text("Certificate: $it", style = small) }
+    } else if (access.status == PortableVaultStatus.Ready || access.status == PortableVaultStatus.UpgradePending) {
+        access.pkcs12Path?.let { Text("P12 for older backups only: $it", style = small) }
     }
     Text("Vault: ${access.vaultPath}", style = small)
 }

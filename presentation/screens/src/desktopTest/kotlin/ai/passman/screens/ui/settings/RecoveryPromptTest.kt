@@ -1,5 +1,6 @@
 package ai.passman.screens.ui.settings
 
+import ai.passman.design.util.formatDate
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.settings.ListOlderVaultCopies
 import ai.passman.domain.settings.RemoveOlderVaultCopies
@@ -106,6 +107,30 @@ class RecoveryPromptTest {
         onNodeWithText(kept.name).performScrollTo().assertIsDisplayed()
         onNodeWithText("Remove marked copies").assertDoesNotExist()
         coVerify(exactly = 1) { remove.invoke(review) }
+    }
+
+    @Test
+    fun `removal shows the date and counts and warns about extra entries in marked copies only`() = runComposeUiTest {
+        val list = mockk<ListOlderVaultCopies>()
+        val remove = mockk<RemoveOlderVaultCopies>()
+        val date = 1_700_000_000_000L
+        val first = OlderVaultCopy(
+            "vault.premigration.v2", OlderVaultFormat.SuiteFive, OlderVaultCopyStatus.Ready,
+            modifiedAtMs = date, entryCount = 7, extraEntryCount = 2,
+        )
+        val second = first.copy(name = "vault.unreadable.second", modifiedAtMs = date + 86_400_000L, entryCount = 1, extraEntryCount = 1)
+        val kept = first.copy(name = "vault.unreadable.other", status = OlderVaultCopyStatus.Changed, entryCount = 5, extraEntryCount = 4)
+        val review = object : OlderVaultCopies(listOf(first, second, kept)) {}
+        coEvery { list.invoke() } returns Outcome.Success(review)
+        openRecoveryPrompt(list = list, remove = remove)
+        onNode(hasSetTextAction()).performTextInput("master")
+        onNodeWithText("Continue").performClick()
+        onNodeWithText("${formatDate(date)} · 7 entries").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Has 2 entries that your current vault does not have").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Has 1 entry that your current vault does not have").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Remove copies and their 3 extra entries").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Remove marked copies").assertDoesNotExist()
+        coVerify(exactly = 0) { remove.invoke(any()) }
     }
 
     private fun ComposeUiTest.openRecoveryPrompt(

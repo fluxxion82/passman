@@ -1,5 +1,6 @@
 package ai.passman.platform.recovery
 
+import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.crypto.vault.PasswordVaultCipher
 import ai.passman.crypto.vault.VaultSession
 import ai.passman.domain.base.CoroutinesContextFacade
@@ -23,12 +24,17 @@ import ai.passman.platform.service.ExpiringClipboard
 import ai.passman.platform.service.SystemClipboard
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.platform.storage.PasswordDatabaseStorage
+import ai.passman.platform.vault.CmsKekVaultCodec
 import ai.passman.platform.vault.JvmPortableCmsVaultFormat
 import ai.passman.platform.vault.LegacyVaultWriter
 import ai.passman.platform.vault.VaultKind
+import ai.passman.platform.vault.openLegacyVault
 import ai.passman.repo.Platform
 import ai.passman.repo.di.VAULT_SESSION_HANDLE
 import java.nio.file.Files
+import java.security.KeyStore
+import java.security.PrivateKey
+import java.security.cert.X509Certificate
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -115,7 +121,7 @@ class JvmPortableVaultRepositoryTest {
     }
 
     @Test
-    fun missingRecordRequiresAKeystoreBackupOnlyForPortableVaults() = runTest {
+    fun missingRecordExplainsHowToOpenEachPortableFormatOffline() = runTest {
         preferences.user.complete(AppUser.LoggedIn("work", Password("h", "s")))
         val cipher = PasswordVaultCipher()
         val key = cipher.createSession("login").sessionKey
@@ -123,17 +129,38 @@ class JvmPortableVaultRepositoryTest {
             session.bind(key)
             val plain = "[]".encodeToByteArray()
             val writer = LegacyVaultWriter(root, "work")
-            writer.install(1, key)
+            val password = writer.install(1, key)
             val rsa = writer.seal(plain)
             val current = format.seal("work", plain, key)
             assertTrue(writer.record.delete())
             for (vault in listOf(rsa, current)) {
                 storage.write("work", vault)
                 val error = assertIs<Outcome.Error>(repository.getAccess())
-                assertEquals(
-                    "The recovery record of this vault is missing. Restore the keystore folder from a backup",
-                    error.message,
-                )
+                val advice = "The recovery record of this vault is missing. Your saved recovery phrase or password can still open a copy of the vault file."
+                val opened = if (vault === rsa) {
+                    assertEquals("$advice For this vault, you also need its P12 file.", error.message)
+                    val store = KeyStore.getInstance("PKCS12", BouncyCastleRegistry.provider)
+                    val chars = password.toCharArray()
+                    try {
+                        writer.p12.inputStream().use { store.load(it, chars) }
+                        val material = JvmPortableVaultRecovery.RecoveryKeyMaterial(
+                            password,
+                            store.getKey("passmanRecovery", chars) as PrivateKey,
+                            store.getCertificate("passmanRecovery") as X509Certificate,
+                        )
+                        openLegacyVault(vault, material)
+                    } finally {
+                        chars.fill(0.toChar())
+                    }
+                } else {
+                    assertEquals(advice, error.message)
+                    assertIs<CmsKekVaultCodec.Opened>(CmsKekVaultCodec.open(vault, listOf(password))).plaintext
+                }
+                try {
+                    assertContentEquals(plain, opened)
+                } finally {
+                    opened.fill(0)
+                }
                 assertFalse(writer.record.exists())
                 assertContentEquals(vault, storage.read("work"))
             }
@@ -191,6 +218,32 @@ class JvmPortableVaultRepositoryTest {
         assertIs<Outcome.Success<PortableVaultAccess>>(repository.getAccess()).value
 
     @Test
+    fun `truncated portable vaults are unreadable while a suite five import still needs conversion`() = runTest {
+        preferences.user.complete(AppUser.LoggedIn("work", Password("h", "s")))
+        val cipher = PasswordVaultCipher()
+        val key = cipher.createSession("login").sessionKey
+        try {
+            session.bind(key)
+            val writer = LegacyVaultWriter(root, "work")
+            writer.install(1, key)
+            val plain = "[]".encodeToByteArray()
+            val rsa = writer.seal(plain)
+            val current = format.seal("work", plain, key)
+            for (vault in listOf(current, rsa)) {
+                val truncated = vault.copyOf(vault.size / 2)
+                assertEquals(VaultKind.NotPortable, format.kind(truncated))
+                storage.write("work", truncated)
+                assertEquals(PortableVaultStatus.Unreadable, access().status)
+                assertContentEquals(truncated, storage.read("work"))
+            }
+            storage.write("work", cipher.encryptVault(plain, key))
+            assertEquals(PortableVaultStatus.NotConverted, access().status)
+        } finally {
+            session.destroy()
+        }
+    }
+
+    @Test
     fun `status follows the live file without withholding the secret or converting an import`() = runTest {
         preferences.user.complete(AppUser.LoggedIn("work", Password("h", "s")))
         val cipher = PasswordVaultCipher()
@@ -239,6 +292,7 @@ class JvmPortableVaultRepositoryTest {
             assertContentEquals(rsa, storage.read("work"))
 
             val abandoned = assertIs<Outcome.Success<PortableVaultUpgradeProposal>>(repository.proposeUpgrade()).value
+            assertTrue(abandoned.isNew)
             assertTrue(Bip39RecoveryPhrase.isValid(abandoned.phrase))
             assertFalse(abandoned.toString().contains(abandoned.phrase))
             assertEquals(VaultKind.Current, format.kind(storage.read("work")))
@@ -337,6 +391,7 @@ class JvmPortableVaultRepositoryTest {
             assertTrue(proposal.phrase == pending.recoveryPassword)
             assertEquals(password, pending.previousRecoveryPassword)
             val retry = assertIs<Outcome.Success<PortableVaultUpgradeProposal>>(repository.proposeUpgrade()).value
+            assertFalse(retry.isNew)
             assertTrue(proposal.phrase == retry.phrase)
             assertIs<Outcome.Success<Unit>>(repository.commitUpgrade(retry))
             assertEquals(pending.copy(status = PortableVaultStatus.Ready), access())

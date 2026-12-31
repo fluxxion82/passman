@@ -17,7 +17,9 @@ import ai.passman.domain.settings.model.OlderVaultFormat
 import ai.passman.domain.settings.repository.OlderVaultCopiesRepository
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.repository.UserPreferences
+import ai.passman.platform.repository.PasswordEntryIdentity
 import ai.passman.platform.repository.VaultJson
+import ai.passman.platform.repository.live
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.platform.storage.OlderVaultFiles
 import ai.passman.platform.vault.CmsKekVaultCodec
@@ -39,6 +41,7 @@ internal class JvmOlderVaultCopiesRepository(
     private val storage: JvmPasswordDatabaseStorage,
     private val vaultCipher: VaultCipher,
     private val coroutinesContextFacade: CoroutinesContextFacade,
+    private val entryIdentity: PasswordEntryIdentity,
 ) : OlderVaultCopiesRepository {
     private class Candidate(val item: OlderVaultCopy, val ciphertext: ByteArray? = null)
 
@@ -85,12 +88,13 @@ internal class JvmOlderVaultCopiesRepository(
                                 "Could not open the current vault with your recovery details. All copies were kept.",
                             )
                         }
-                        if (!validEntries(opened.plaintext)) {
+                        val currentIds = entryIds(opened.plaintext)?.toSet()
+                        if (currentIds == null) {
                             return@withOlderVaultFiles failure(
                                 "The current vault does not contain a valid password list. All copies were kept.",
                             )
                         }
-                        action(Vault(user.userName, sessionId, files, live, snapshot, key, scope) {
+                        action(Vault(user.userName, sessionId, files, live, currentIds, snapshot, key, scope) {
                             context.ensureActive()
                             check(session.current === key)
                         })
@@ -104,6 +108,7 @@ internal class JvmOlderVaultCopiesRepository(
         val sessionId: String,
         val files: OlderVaultFiles,
         private val live: ByteArray,
+        private val currentIds: Set<String>,
         private val snapshot: JvmPortableVaultRecovery.Snapshot,
         private val key: VaultSessionKey,
         private val scope: Scope,
@@ -130,6 +135,9 @@ internal class JvmOlderVaultCopiesRepository(
                 }
                 val checked = describe(item.name, bytes)
                 if (checked.status != OlderVaultCopyStatus.Ready) return@catchingCancellable checked
+                if (checkNotNull(checked.extraEntryCount) > checkNotNull(item.extraEntryCount)) {
+                    return@catchingCancellable checked.copy(status = OlderVaultCopyStatus.Changed)
+                }
                 // Recovery records have a different lock and can change while a copy is opening.
                 val unchanged = catchingCancellable {
                     files.readLive().contentEquals(live) &&
@@ -139,7 +147,7 @@ internal class JvmOlderVaultCopiesRepository(
                     return@catchingCancellable item.copy(status = OlderVaultCopyStatus.VaultChanged)
                 }
                 val removed = files.deleteIfUnchanged(item.name, expected, checkSession)
-                item.copy(status = if (removed) OlderVaultCopyStatus.Removed else OlderVaultCopyStatus.Changed)
+                checked.copy(status = if (removed) OlderVaultCopyStatus.Removed else OlderVaultCopyStatus.Changed)
             }.getOrElse { item.copy(status = OlderVaultCopyStatus.Failed) }
         }
 
@@ -150,8 +158,10 @@ internal class JvmOlderVaultCopiesRepository(
                 VaultKind.LegacyRsa -> OlderVaultFormat.PortableRsa
                 VaultKind.NotPortable -> importFormat(bytes)
             }
+            val modifiedAt = catchingCancellable { files.modifiedAtMs(name) }.getOrNull()
+                ?: return OlderVaultCopy(name, format, OlderVaultCopyStatus.Unsafe)
             if (!files.matchesName(name, bytes)) {
-                return OlderVaultCopy(name, format, OlderVaultCopyStatus.UnrecognizedName)
+                return OlderVaultCopy(name, format, OlderVaultCopyStatus.UnrecognizedName, modifiedAt)
             }
             val plaintext = catchingCancellable {
                 when (kind) {
@@ -173,12 +183,14 @@ internal class JvmOlderVaultCopiesRepository(
                     }
                 }
             }.getOrNull()
-            val status = when {
-                plaintext == null -> OlderVaultCopyStatus.Unreadable
-                plaintext.isEmpty() || validEntries(plaintext) -> OlderVaultCopyStatus.Ready
-                else -> OlderVaultCopyStatus.InvalidContents
-            }
-            return OlderVaultCopy(name, format, status)
+            if (plaintext == null) return OlderVaultCopy(name, format, OlderVaultCopyStatus.Unreadable, modifiedAt)
+            val ids = if (plaintext.isEmpty()) emptyList() else entryIds(plaintext)
+            if (ids == null) return OlderVaultCopy(name, format, OlderVaultCopyStatus.InvalidContents, modifiedAt)
+            return OlderVaultCopy(
+                name, format, OlderVaultCopyStatus.Ready, modifiedAt,
+                entryCount = ids.size,
+                extraEntryCount = ids.count { it !in currentIds },
+            )
         }
     }
 
@@ -193,10 +205,11 @@ internal class JvmOlderVaultCopiesRepository(
         }
     }
 
-    private fun validEntries(plaintext: ByteArray): Boolean = try {
+    private fun entryIds(plaintext: ByteArray): List<String>? = try {
         catchingCancellable {
-            VaultJson.decodeFromString<List<PasswordEntry>>(plaintext.decodeToString(throwOnInvalidSequence = true))
-        }.isSuccess
+            val rows = VaultJson.decodeFromString<List<PasswordEntry>>(plaintext.decodeToString(throwOnInvalidSequence = true))
+            entryIdentity.stabilize(rows.live()).map { it.uuid }
+        }.getOrNull()
     } finally {
         plaintext.fill(0)
     }

@@ -29,6 +29,9 @@ internal class OlderVaultFiles(private val live: File) {
         return suffix == base || (suffix.startsWith(base) && NUMBERED_COPY.matches(suffix.removePrefix(base)))
     }
 
+    fun modifiedAtMs(name: String): Long =
+        Files.getLastModifiedTime(File(directory, name).toPath(), NOFOLLOW_LINKS).toMillis()
+
     fun readCopy(name: String): ByteArray {
         val file = File(directory, name)
         check(file.parentFile == directory && file.name == name)

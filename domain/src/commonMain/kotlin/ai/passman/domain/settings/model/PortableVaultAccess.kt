@@ -32,7 +32,7 @@ data class PortableVaultAccess(
 enum class PortableVaultStatus { Ready, UpgradePending, NeedsP12, NotConverted, Unreadable }
 
 /** The caller returns the same proposal after the user saves the phrase. */
-abstract class PortableVaultUpgradeProposal(val phrase: String) {
+abstract class PortableVaultUpgradeProposal(val phrase: String, val isNew: Boolean = true) {
     final override fun toString() = "PortableVaultUpgradeProposal(phrase=$REDACTED)"
 }
 

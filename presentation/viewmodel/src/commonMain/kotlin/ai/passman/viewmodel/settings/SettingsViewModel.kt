@@ -32,10 +32,14 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+
+private const val UNFINISHED_UPGRADE =
+    "The recovery phrase upgrade did not finish. Open Portable Vault Recovery to check."
 
 open class SettingsViewModel(
     val changeUserPassword: ChangeUserPassword,
@@ -118,11 +122,13 @@ open class SettingsViewModel(
     val removingOlderVaultCopies = MutableStateFlow(false)
     val olderVaultCopiesError = MutableStateFlow<String?>(null)
 
+    /** True while the master-password prompt is up, which is until the recovery details or the copies are read. */
     val pendingRecoveryReveal = MutableStateFlow(false)
     val recoveryPasswordError = MutableStateFlow<String?>(null)
     private var revealGeneration = 0L
     private var revealJob: Job? = null
     private var upgradeJob: Job? = null
+    private var unreportedCommitFailure = false
 
     /**
      * Enrolment state for the signed-in account.
@@ -387,6 +393,10 @@ open class SettingsViewModel(
     private fun invalidateReveal() {
         // Key derivation can still return after cancellation.
         revealGeneration++
+        if (unreportedCommitFailure) {
+            unreportedCommitFailure = false
+            userMessages.trySend(UNFINISHED_UPGRADE)
+        }
         revealJob?.cancel()
         revealJob = null
         copyReview = null
@@ -480,6 +490,16 @@ open class SettingsViewModel(
     fun onPortableVaultRecoveryCopyClicked() {
         if (isUpgradingRecovery.value) return
         val recoveryPassword = proposal.value?.phrase ?: portableVaultAccess.value?.recoveryPassword ?: return
+        copyRecoverySecret(recoveryPassword)
+    }
+
+    fun onPreviousRecoveryPasswordCopyClicked() {
+        if (isUpgradingRecovery.value) return
+        val previous = portableVaultAccess.value?.previousRecoveryPassword ?: return
+        copyRecoverySecret(previous)
+    }
+
+    private fun copyRecoverySecret(recoveryPassword: String) {
         val copy = copyToClipboard ?: run {
             viewModelScope.launch { userMessages.send("Clipboard access is unavailable") }
             return
@@ -503,16 +523,13 @@ open class SettingsViewModel(
         revealJob = viewModelScope.launch {
             val outcome = upgrade.propose()
             if (!isActive || generation != revealGeneration) return@launch
-            isUpgradingRecovery.value = false
+            portableVaultAccess.value = null
             when (outcome) {
                 is Outcome.Success -> {
-                    portableVaultAccess.value = null
                     proposal.value = outcome.value
+                    isUpgradingRecovery.value = false
                 }
-                is Outcome.Error -> {
-                    recoveryUpgradeError.value = outcome.message
-                    userMessages.send(outcome.message)
-                }
+                is Outcome.Error -> refreshRecovery(generation, outcome.message)
             }
         }
     }
@@ -531,32 +548,33 @@ open class SettingsViewModel(
             if (generation != revealGeneration) {
                 val message = when (outcome) {
                     is Outcome.Success -> "Recovery phrase upgraded."
-                    is Outcome.Error -> "The recovery phrase upgrade did not finish. Open Portable Vault Recovery to check."
+                    is Outcome.Error -> UNFINISHED_UPGRADE
                 }
                 userMessages.send(message)
                 return@launch
             }
-            refreshRecovery(generation, (outcome as? Outcome.Error)?.message)
+            unreportedCommitFailure = outcome is Outcome.Error
+            revealJob = viewModelScope.launch {
+                refreshRecovery(generation, (outcome as? Outcome.Error)?.message)
+            }
         }
     }
 
-    private fun refreshRecovery(generation: Long, error: String?) {
-        val access = getPortableVaultAccess ?: return
-        // A failed upgrade can still have installed the new phrase.
-        revealJob = viewModelScope.launch {
-            val outcome = access()
-            if (!isActive || generation != revealGeneration) return@launch
-            isUpgradingRecovery.value = false
-            when (outcome) {
-                is Outcome.Success -> {
-                    portableVaultAccess.value = outcome.value
-                    recoveryUpgradeError.value = error
-                    if (error != null) userMessages.send(error)
-                }
-                is Outcome.Error -> {
-                    portableVaultDialogVisible.value = false
-                    userMessages.send(outcome.message)
-                }
+    // A failed proposal can still convert the vault, and a failed commit can install the phrase.
+    private suspend fun refreshRecovery(generation: Long, error: String?) {
+        val outcome = getPortableVaultAccess?.invoke() ?: return
+        if (!currentCoroutineContext().isActive || generation != revealGeneration) return
+        unreportedCommitFailure = false
+        isUpgradingRecovery.value = false
+        when (outcome) {
+            is Outcome.Success -> {
+                portableVaultAccess.value = outcome.value
+                recoveryUpgradeError.value = error
+                if (error != null) userMessages.send(error)
+            }
+            is Outcome.Error -> {
+                portableVaultDialogVisible.value = false
+                userMessages.send(if (error == null) outcome.message else "$error\n${outcome.message}")
             }
         }
     }

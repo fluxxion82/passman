@@ -4,9 +4,15 @@ import ai.passman.crypto.vault.VaultSessionKey
 
 enum class VaultKind { Current, LegacyRsa, NotPortable }
 
-internal class MissingRecoveryRecord(portable: Boolean) : IllegalStateException(
-    if (portable) "The recovery record of this vault is missing. Restore the keystore folder from a backup"
-    else "Open your password list first",
+private const val MISSING_RECORD = "The recovery record of this vault is missing. " +
+    "Your saved recovery phrase or password can still open a copy of the vault file."
+
+internal class MissingRecoveryRecord(kind: VaultKind) : IllegalStateException(
+    when (kind) {
+        VaultKind.Current -> MISSING_RECORD
+        VaultKind.LegacyRsa -> "$MISSING_RECORD For this vault, you also need its P12 file."
+        VaultKind.NotPortable -> "Open your password list first"
+    },
 )
 
 internal class NewerRecoveryRecordRequired : IllegalStateException("This vault needs a newer recovery record")

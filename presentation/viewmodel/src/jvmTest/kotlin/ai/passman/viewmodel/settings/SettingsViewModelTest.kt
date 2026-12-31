@@ -517,6 +517,28 @@ class SettingsViewModelTest {
     }
 
     @Test
+    fun `the previous password goes to the clipboard only while it is displayed`() = runTest {
+        val access = mockk<GetPortableVaultAccess>()
+        val copy = mockk<CopyToClipboard>(relaxed = true)
+        val vm = newVm(AcceptingUserRepository, getPortableVaultAccess = access, copyToClipboard = copy)
+        val previous = legacyAccess().recoveryPassword
+        for (status in listOf(PortableVaultStatus.UpgradePending, PortableVaultStatus.NeedsP12)) {
+            coEvery { access.invoke() } returns Outcome.Success(phraseAccess().copy(status = status))
+            vm.revealRecovery()
+            runCurrent()
+            vm.onPreviousRecoveryPasswordCopyClicked()
+            runCurrent()
+            assertEquals("Recovery secret copied", vm.userMessages.tryReceive().getOrNull())
+            vm.onPortableVaultDialogDismissed()
+            vm.onPreviousRecoveryPasswordCopyClicked()
+            runCurrent()
+            assertNull(vm.userMessages.tryReceive().getOrNull())
+        }
+        coVerify(exactly = 2) { copy.invoke(previous) }
+        coVerify(exactly = 2) { copy.invoke(any()) }
+    }
+
+    @Test
     fun `copying the proposed phrase does not commit it and dismissal disables copying`() = runTest {
         val copy = mockk<CopyToClipboard>(relaxed = true)
         val vm = newVm(
@@ -601,16 +623,27 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun `a failed proposal leaves the original access on screen`() = runTest {
+    fun `a failed proposal reads back a conversion that already finished and shows the error`() = runTest {
         val vm = recoveryVm()
+        val old = vault.gateNextRead()
         vm.revealRecovery()
+        old.complete(Outcome.Success(legacyAccess().copy(status = PortableVaultStatus.NeedsP12)))
         runCurrent()
+        assertEquals(PortableVaultStatus.NeedsP12, vm.portableVaultAccess.value?.status)
         vault.proposalGate = CompletableDeferred()
         vm.onPortableVaultRecoveryUpgradeClicked()
         runCurrent()
+        val read = vault.gateNextRead()
         vault.proposalGate!!.complete(Outcome.Error("Recovery upgrade failed", TestFailure))
         runCurrent()
-        assertEquals(legacyAccess(), vm.portableVaultAccess.value)
+        assertEquals(2, vault.reads)
+        assertNull(vm.portableVaultAccess.value)
+        assertTrue(vm.isUpgradingRecovery.value)
+        val converted = legacyAccess().copy(status = PortableVaultStatus.Ready)
+        read.complete(Outcome.Success(converted))
+        runCurrent()
+        assertEquals(converted, vm.portableVaultAccess.value)
+        assertEquals("Recovery upgrade failed", vm.recoveryUpgradeError.value)
         assertEquals("Recovery upgrade failed", vm.userMessages.receive())
         assertNull(vm.recoveryProposal.value)
         assertEquals(0, vault.upgrades)
@@ -676,6 +709,40 @@ class SettingsViewModelTest {
         assertNull(vm.portableVaultAccess.value)
         assertNull(vm.recoveryProposal.value)
         assertFalse(vm.portableVaultDialogVisible.value)
+    }
+
+    @Test
+    fun `dismissing while checking a failed commit still reports it once`() = runTest {
+        val vm = startUpgrade()
+        val read = vault.gateNextRead()
+        vault.upgrade.complete(Outcome.Error("Upgrade failed", TestFailure))
+        runCurrent()
+        assertEquals(2, vault.reads)
+        vm.onPortableVaultDialogDismissed()
+        runCurrent()
+        assertEquals(
+            "The recovery phrase upgrade did not finish. Open Portable Vault Recovery to check.",
+            vm.userMessages.tryReceive().getOrNull(),
+        )
+        read.complete(Outcome.Success(phraseAccess()))
+        runCurrent()
+        assertNull(vm.userMessages.tryReceive().getOrNull())
+        assertNull(vm.portableVaultAccess.value)
+        assertFalse(vm.portableVaultDialogVisible.value)
+    }
+
+    @Test
+    fun `a failed commit and failed read are reported together once`() = runTest {
+        val vm = startUpgrade()
+        val read = vault.gateNextRead()
+        vault.upgrade.complete(Outcome.Error("Upgrade failed", TestFailure))
+        runCurrent()
+        read.complete(Outcome.Error("Read failed", TestFailure))
+        runCurrent()
+        assertEquals("Upgrade failed\nRead failed", vm.userMessages.tryReceive().getOrNull())
+        assertNull(vm.userMessages.tryReceive().getOrNull())
+        assertFalse(vm.portableVaultDialogVisible.value)
+        assertNull(vm.portableVaultAccess.value)
     }
 
     @Test
@@ -1030,7 +1097,7 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun `an idle lock lets the upgrade finish and announce the change without revealing the phrase`() = runTest {
+    fun `a surviving view model queues success after a session lock without revealing the phrase`() = runTest {
         val vm = startUpgrade()
         sessionLock.update()
         runCurrent()
@@ -1038,7 +1105,7 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun `an upgrade failure after an idle lock warns without revealing the phrase`() = runTest {
+    fun `a surviving view model queues failure after a session lock without revealing the phrase`() = runTest {
         val vm = startUpgrade()
         sessionLock.update()
         runCurrent()

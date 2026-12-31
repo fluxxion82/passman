@@ -7,6 +7,9 @@ data class OlderVaultCopy(
     val name: String,
     val format: OlderVaultFormat,
     val status: OlderVaultCopyStatus,
+    val modifiedAtMs: Long? = null,
+    val entryCount: Int? = null,
+    val extraEntryCount: Int? = null,
 )
 
 enum class OlderVaultFormat { Current, PortableRsa, Rsa, SuiteFive, Unknown }

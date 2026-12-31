@@ -19,7 +19,8 @@ internal class RecoveryUpgrade(
     private val format: PortableVaultFormat,
     private val storage: PasswordDatabaseStorage,
 ) {
-    class Proposal(val username: String, val before: ByteArray, phrase: String) : PortableVaultUpgradeProposal(phrase)
+    class Proposal(val username: String, val before: ByteArray, phrase: String, isNew: Boolean) :
+        PortableVaultUpgradeProposal(phrase, isNew)
 
     fun propose(username: String, key: VaultSessionKey): Proposal {
         check(storage.exists(username)) { "no vault to upgrade" }
@@ -41,8 +42,9 @@ internal class RecoveryUpgrade(
         if (result == CmsKekVaultCodec.Refused.KeyUnwrapFailed) throw NewerRecoveryRecordRequired()
         check(result is CmsKekVaultCodec.Opened) { "cannot open vault for upgrade" }
         result.plaintext.fill(0)
-        val phrase = if (record.format == RecoveryRecord.BIP39) record.secret else recovery.newPhrase()
-        return Proposal(username, before.bytes, phrase)
+        val isNew = record.format != RecoveryRecord.BIP39
+        val phrase = if (isNew) recovery.newPhrase() else record.secret
+        return Proposal(username, before.bytes, phrase, isNew)
     }
 
     private fun convert(username: String, key: VaultSessionKey, live: ByteArray) {
