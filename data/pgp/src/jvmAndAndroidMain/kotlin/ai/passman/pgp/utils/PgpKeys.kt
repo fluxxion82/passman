@@ -167,11 +167,9 @@ object PgpKeys {
     fun readPublicKey(recipient: PgpKeyRef, account: PgpEncryptionKeys = PgpEncryptionKeys()): PGPPublicKey =
         readPublicKey(recipient.path, recipient.primaryFingerprint, account)
 
-    private class SelectedRings(val matching: List<PGPKeyRing>, val publicFile: Boolean)
-
     // Inspect the same bytes we parse. BC can silently omit an unknown subkey and leave
     // an older usable-looking key behind. Synced rings must stay intact on disk.
-    private fun messageRings(path: String, fingerprint: String?, signing: Boolean): SelectedRings {
+    private fun messageRings(path: String, fingerprint: String?, signing: Boolean): List<PGPKeyRing> {
         val packets = File(path).inputStream().use { raw -> PGPUtil.getDecoderStream(raw).firstBlock() }
         when (val support = inspectKeyRingSupport(packets)) {
             is PgpKeyRingSupport.UnsupportedAlgorithm -> {
@@ -190,10 +188,7 @@ object PgpKeys {
             if (ring.publicKey.hasFingerprint(primary.fingerprint)) continue
             if (fingerprint == null || ring.publicKey.keyID == primary.keyID) throw SelectedKeyUnavailableException()
         }
-        return SelectedRings(
-            matching = rings.filter { it.publicKey.hasFingerprint(primary.fingerprint) },
-            publicFile = rings.none { it is PGPSecretKeyRing },
-        )
+        return rings.filter { it.publicKey.hasFingerprint(primary.fingerprint) }
     }
 
     // All copies contribute certifications and revocations, including the public parts of secret rings.
@@ -205,11 +200,11 @@ object PgpKeys {
 
     private fun readPublicKey(path: String, fingerprint: String?, account: PgpEncryptionKeys): PGPPublicKey {
         val selected = messageRings(path, fingerprint, signing = false)
-        val copies = selected.matching.copiesIn(account.certificates)
+        val copies = selected.copiesIn(account.certificates)
         val now = System.currentTimeMillis()
         val flags = KeyFlags.ENCRYPT_COMMS or KeyFlags.ENCRYPT_STORAGE
         val primary = copies.first().publicKey
-        val published = if (selected.publicFile) selected.matching.filterIsInstance<PGPPublicKeyRing>() else emptyList()
+        val published = selected.filterIsInstance<PGPPublicKeyRing>()
         val candidates = (published + account.publicRings).asSequence()
             .filter { it.publicKey.version == PublicKeyPacket.VERSION_4 && it.publicKey.hasFingerprint(primary.fingerprint) }
             .flatMap { it.publicKeys.asSequence() }
@@ -223,7 +218,7 @@ object PgpKeys {
         }
 
         val flagless = copies.none { it.carriesKeyFlags() }
-        val keys = selected.matching.asSequence().flatMap { it.publicKeys.asSequence() }
+        val keys = selected.asSequence().flatMap { it.publicKeys.asSequence() }
             .filter { it.isEncryptionKey && it.algorithm != PublicKeyAlgorithmTags.MLKEM768_X25519 }
             .distinctBy { it.fingerprint.toHexString() }
         for (key in keys) {
@@ -244,7 +239,7 @@ object PgpKeys {
         signingKey(signer.path, signer.primaryFingerprint, account)
 
     private fun signingKey(path: String, fingerprint: String?, account: List<PGPPublicKeyRing>): PGPSecretKey {
-        val selected = messageRings(path, fingerprint, signing = true).matching
+        val selected = messageRings(path, fingerprint, signing = true)
         val copies = selected.copiesIn(account)
         val hasFlags = copies.any { it.carriesKeyFlags() }
         val now = System.currentTimeMillis()
@@ -333,32 +328,35 @@ object PgpKeys {
         findSignerById(path, keyID)?.key
 
     internal fun findSignerById(path: String, keyID: Long): PgpHelper.SignerCandidate? {
-        forEachCertificate(File(path)) { ring ->
+        forEachCertificate(File(path)) { ring, _ ->
             ring.publicKeys.asSequence().firstOrNull { it.keyID == keyID && !it.isRevocationOnly() }
                 ?.let { return PgpHelper.SignerCandidate(ring, it) }
         }
         return null
     }
 
-    fun readCertificates(file: File, onSecret: (PGPSecretKeyRing) -> Unit = {}): List<PGPPublicKeyRing> = buildList {
-        forEachCertificate(file, onSecret) { add(it) }
+    class CertificateSource(val certificate: PGPPublicKeyRing, val secret: PGPSecretKeyRing?)
+
+    fun readCertificates(file: File): List<PGPPublicKeyRing> =
+        readCertificateSources(file).map { it.certificate }
+
+    fun readCertificateSources(file: File): List<CertificateSource> = buildList {
+        forEachCertificate(file) { ring, secret -> add(CertificateSource(ring, secret)) }
         // Some invalid files decode to an empty stream without a parser exception.
         require(isNotEmpty()) { "No OpenPGP key ring in file" }
     }
 
     private inline fun forEachCertificate(
         file: File,
-        onSecret: (PGPSecretKeyRing) -> Unit = {},
-        visit: (PGPPublicKeyRing) -> Unit,
+        visit: (PGPPublicKeyRing, PGPSecretKeyRing?) -> Unit,
     ) {
         file.inputStream().use { raw ->
             // The account listing and import inspection stop at the first armor boundary.
             val factory = PGPObjectFactory(PGPUtil.getDecoderStream(raw), JcaKeyFingerprintCalculator())
             while (true) {
                 when (val packet = factory.nextObject() ?: break) {
-                    is PGPPublicKeyRing -> if (packet.publicKey.isMasterKey) visit(packet)
+                    is PGPPublicKeyRing -> if (packet.publicKey.isMasterKey) visit(packet, null)
                     is PGPSecretKeyRing -> {
-                        onSecret(packet)
                         // toCertificate also includes public-only extras that the secret-key listing omits.
                         // They never become keys of their own, but their revocations still count.
                         val certificate = if (packet.extraPublicKeys.hasNext()) {
@@ -367,7 +365,7 @@ object PgpKeys {
                         } else {
                             packet.toCertificate()
                         }
-                        if (certificate.publicKey.isMasterKey) visit(certificate)
+                        if (certificate.publicKey.isMasterKey) visit(certificate, packet)
                     }
                 }
             }

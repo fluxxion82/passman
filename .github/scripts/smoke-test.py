@@ -16,7 +16,7 @@ ACCOUNT = "smokeuser"
 MASTER = "Smoke-Passw0rd-2026"
 ENTRY = "SmokeEntry"
 LOGIN = "smokelogin"
-PGP_KEYS = Path(__file__).resolve().parents[2] / "data/pgp/src/jvmTest/resources/rfc9980"
+PGP_KEYS = Path("data/pgp/src/jvmTest/resources/rfc9980")
 PGP_FINGERPRINT = "342E5DB2DE345215CB2C944F7102FFED3B9CF12D"
 PGP_MESSAGE = "SmokePgpMessage"
 VAULT_TIMEOUT = 120
@@ -263,6 +263,19 @@ def execute_pgp(action):
     tap(f"execute {action}", scroll_to(button))
 
 
+def has_pgp_fixtures():
+    # The working tree built the APK. The script can come from a newer revision.
+    files = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "HEAD"], text=True).splitlines()
+    if not any("/rfc9980/" in name or name.endswith("/PgpMlKemSelectionTest.kt") for name in files):
+        print("Skipping PGP steps: the built revision predates the RFC 9980 fixtures.", flush=True)
+        return False
+    for name in ("v4-public.asc", "v4-secret.asc"):
+        key = PGP_KEYS / name
+        if key.as_posix() not in files or not key.is_file():
+            raise RuntimeError(f"Missing RFC 9980 fixture in the built checkout: {key}")
+    return True
+
+
 def pgp_smoke():
     with step("Import RFC 9980 test key through PGP Tools"):
         shell("input", "keyevent", "4")
@@ -345,7 +358,8 @@ def smoke():
         tap_text(ENTRY, VAULT_TIMEOUT)
         ui(f"entry username {LOGIN}", lambda nodes: text(nodes, LOGIN), VAULT_TIMEOUT)
 
-    pgp_smoke()
+    if has_pgp_fixtures():
+        pgp_smoke()
 
 
 def report_error(message):
@@ -381,7 +395,7 @@ def main():
         if verified:
             diagnostics()
         return 1
-    print(f"OK: verified {ENTRY} after restart and login and completed the ML-KEM round trip")
+    print(f"OK: verified {ENTRY} after restart and login")
     return 0
 
 

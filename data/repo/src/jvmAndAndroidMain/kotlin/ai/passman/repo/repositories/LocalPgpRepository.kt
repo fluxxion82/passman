@@ -19,6 +19,7 @@ import ai.passman.pgp.utils.PgpGenerationException
 import ai.passman.pgp.utils.PgpKeyRingSupport
 import ai.passman.pgp.utils.PgpKeys
 import ai.passman.pgp.utils.inspectKeyFileForDeletion
+import ai.passman.pgp.utils.inspectKeyFileForExport
 import ai.passman.pgp.utils.inspectKeyRingSupport
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.platform.transfer.PgpTransferService
@@ -60,7 +61,6 @@ import kotlin.io.path.deleteRecursively
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
-import org.bouncycastle.bcpg.ArmoredInputStream
 import org.bouncycastle.bcpg.ArmoredOutputStream
 import org.bouncycastle.bcpg.BCPGInputStream
 import org.bouncycastle.bcpg.BCPGOutputStream
@@ -341,69 +341,69 @@ internal class LocalPgpRepository(
             }
         }
 
-    private class SecretCopy(val file: File, val ring: PGPSecretKeyRing, val standalone: Boolean) {
+    private class SecretCopy(val file: File, val ring: PGPSecretKeyRing, val refusal: String?) {
         val fingerprints = ring.nonEmptyFingerprints()
     }
 
     private fun secretKeyForExport(userName: String, keyId: Long, passphrase: String): Outcome<String> {
         val primaries = mutableSetOf<String>()
         val copies = mutableListOf<SecretCopy>()
+        val unreadable = mutableListOf<String>()
         for (file in keyFiles(userName)) {
-            val rings = catchingCancellable { exportRings(file) }.getOrElse {
-                KLogger.e(it) { "skipping unparseable pgp key file: ${file.name}" }
-                emptyList()
+            val inventory = catchingCancellable { inspectKeyFileForExport(file.readBytes()) }.getOrNull()
+            if (inventory == null) {
+                KLogger.e { "skipping unparseable pgp key file: ${file.name}" }
+                continue
             }
-            for (ring in rings) {
-                if (ring.publicKey.keyID != keyId || !ring.publicKey.isMasterKey) continue
-                primaries.add(ring.publicKey.fingerprint.toHexString())
-                if (primaries.size > 1) {
-                    return Outcome.Error("Multiple keys share this ID", PgpFailure.ExportPrivateKeyFailure)
-                }
-                if (ring is PGPSecretKeyRing) {
-                    copies.add(SecretCopy(file, ring, standalone = rings.size == 1 && !hasContentAfterArmor(file)))
+            val matching = inventory.primaries.filter { it.keyId == keyId }
+            if (matching.isEmpty()) continue
+            matching.mapTo(primaries) { it.fingerprint }
+            if (primaries.size > 1) {
+                return Outcome.Error(
+                    "Multiple keys share this ID, including a key in ${file.name}.", PgpFailure.ExportPrivateKeyFailure,
+                )
+            }
+            // A public file, damaged or not, says nothing about the secrets this account holds.
+            if (matching.none { it.secret }) continue
+            val support = inventory.support
+            if (support is PgpKeyRingSupport.UnsupportedAlgorithm) {
+                return Outcome.Error(
+                    "${file.name} uses algorithm ${support.algorithmId}, which this version cannot read.",
+                    PgpFailure.UnsupportedKeyAlgorithm(support.algorithmId),
+                )
+            }
+            // A damaged file must not block a healthy copy: that may be the only backup left to make.
+            if (support == PgpKeyRingSupport.NotAKeyRing) unreadable += file.name
+            val fingerprint = primaries.single()
+            val refusal = when {
+                support == PgpKeyRingSupport.NotAKeyRing -> "an unreadable block"
+                inventory.primaries.any { it.fingerprint != fingerprint } -> "another key"
+                inventory.secrets.size > 1 -> "a second secret ring"
+                else -> null
+            }
+            for (ring in inventory.secrets) {
+                if (ring.publicKey.isMasterKey && ring.publicKey.fingerprint.toHexString() == fingerprint) {
+                    copies.add(SecretCopy(file, ring, refusal))
                 }
             }
         }
         if (copies.isEmpty()) {
-            return Outcome.Error("no secret key ring file for key", PgpFailure.ExportPrivateKeyFailure)
+            val message = if (unreadable.isEmpty()) "no secret key ring file for key"
+            else "The secret key cannot be read from ${unreadable.joinToString()}."
+            return Outcome.Error(message, PgpFailure.ExportPrivateKeyFailure)
         }
 
         // A shared file can hold the only copy of a subkey, even though it cannot leave the app.
         val required = copies.flatMapTo(mutableSetOf<String>()) { it.fingerprints }
-        val selected = copies.firstOrNull { it.standalone && it.fingerprints == required }
+        val selected = copies.firstOrNull { it.refusal == null && it.fingerprints == required }
         if (selected == null) {
-            val names = copies.map { it.file.name }.distinct().joinToString()
-            val message = if (copies.none { it.standalone }) {
-                "The secret ring shares a file with other keys or rings in $names."
-            } else {
-                "No standalone file contains all secret keys and subkeys. The copies differ in $names."
+            val names = copies.distinctBy { it.file }.joinToString { copy ->
+                if (copy.refusal == null) copy.file.name else "${copy.file.name} (contains ${copy.refusal})"
             }
+            val message = "No single file can be exported with all secret keys and subkeys. Check $names."
             return Outcome.Error(message, PgpFailure.ExportPrivateKeyFailure)
         }
-
-        return when (val support = supportOf(selected.file.absolutePath)) {
-            is PgpKeyRingSupport.UnsupportedAlgorithm -> Outcome.Error(
-                "this key uses algorithm ${support.algorithmId}, which this version cannot read",
-                PgpFailure.UnsupportedKeyAlgorithm(support.algorithmId),
-            )
-            PgpKeyRingSupport.NotAKeyRing ->
-                Outcome.Error("failed to read secret key ring", PgpFailure.ExportPrivateKeyFailure)
-            PgpKeyRingSupport.Supported -> verifyPassphraseUnlocks(selected, keyId, passphrase)
-        }
-    }
-
-    private fun exportRings(file: File): List<PGPKeyRing> = file.inputStream().use { source ->
-        val input = PGPUtil.getDecoderStream(source)
-        buildList {
-            // Each armor footer ends one object factory, but the export includes the whole file.
-            do {
-                val factory = PGPObjectFactory(input, JcaKeyFingerprintCalculator())
-                while (true) {
-                    val item = factory.nextObject() ?: break
-                    if (item is PGPKeyRing) add(item)
-                }
-            } while (input is ArmoredInputStream && !input.isEndOfStream)
-        }
+        return verifyPassphraseUnlocks(selected, keyId, passphrase)
     }
 
     private fun verifyPassphraseUnlocks(copy: SecretCopy, keyId: Long, passphrase: String): Outcome<String> {
@@ -762,17 +762,19 @@ internal class LocalPgpRepository(
         val secretCertificates = mutableListOf<PGPPublicKeyRing>()
         var secretFingerprints: Set<String>? = null
         for (file in keyFiles(user.userName)) {
-            val secrets = mutableListOf<PGPSecretKeyRing>()
-            val certificates = catchingCancellable {
-                PgpKeys.readCertificates(file) { secrets += it }
-            }.getOrNull() ?: continue
-            if (secrets.isEmpty()) {
-                publicRings += certificates
-                continue
-            }
-            secretCertificates += certificates
-            val matching = secrets.filter {
-                it.publicKey.fingerprint.toHexString().equals(recipient.primaryFingerprint, ignoreCase = true)
+            val sources = catchingCancellable { PgpKeys.readCertificateSources(file) }.getOrNull() ?: continue
+            val matching = mutableListOf<PGPSecretKeyRing>()
+            for (source in sources) {
+                val secret = source.secret
+                if (secret == null) {
+                    publicRings += source.certificate
+                } else {
+                    secretCertificates += source.certificate
+                    val fingerprint = secret.publicKey.fingerprint.toHexString()
+                    if (fingerprint.equals(recipient.primaryFingerprint, ignoreCase = true)) {
+                        matching += secret
+                    }
+                }
             }
             // getKeys keeps the last secret file in name order. Decryption requires a unique ring there.
             if (matching.isNotEmpty()) {

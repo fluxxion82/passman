@@ -6,6 +6,11 @@ import org.bouncycastle.bcpg.BCPGOutputStream
 import org.bouncycastle.bcpg.PacketTags
 import org.bouncycastle.bcpg.PublicKeyAlgorithmTags
 import org.bouncycastle.bcpg.PublicKeyPacket
+import org.bouncycastle.openpgp.PGPKeyRing
+import org.bouncycastle.openpgp.PGPMarker
+import org.bouncycastle.openpgp.PGPObjectFactory
+import org.bouncycastle.openpgp.PGPPadding
+import org.bouncycastle.openpgp.PGPSecretKeyRing
 import org.bouncycastle.openpgp.PGPUtil
 import org.bouncycastle.openpgp.operator.bc.BcKeyFingerprintCalculator
 import org.bouncycastle.util.encoders.Hex
@@ -13,6 +18,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.InputStream
+import java.nio.charset.CharacterCodingException
 
 /**
  * Whether this build can make sense of a key ring, decided by reading the raw packets rather than
@@ -149,7 +155,7 @@ private fun inspectKeyRingPackets(packets: ByteArray): PgpKeyRingSupport {
     return if (sawKeyPacket) PgpKeyRingSupport.Supported else PgpKeyRingSupport.NotAKeyRing
 }
 
-class DeletionKeyInventory internal constructor(
+class KeyFileInventory internal constructor(
     val primaries: List<Primary>,
     val complete: Boolean,
     val extraContent: Boolean,
@@ -157,12 +163,65 @@ class DeletionKeyInventory internal constructor(
     data class Primary(val keyId: Long, val fingerprint: String, val secret: Boolean)
 }
 
+fun inspectKeyFileForDeletion(bytes: ByteArray): KeyFileInventory = inspectKeyFile(bytes)
+
+class ExportKeyInventory internal constructor(
+    val primaries: List<KeyFileInventory.Primary>,
+    val secrets: List<PGPSecretKeyRing>,
+    val support: PgpKeyRingSupport,
+)
+
+fun inspectKeyFileForExport(bytes: ByteArray): ExportKeyInventory? {
+    val blocks = mutableListOf<ByteArray>()
+    val inventory = inspectKeyFile(bytes, blocks)
+    if (inventory.primaries.isEmpty()) return null
+
+    // Check the original packets before BC can drop an unsupported subkey.
+    val support = blocks.map { inspectKeyRingSupport(it) }
+    val unsupported = support.filterIsInstance<PgpKeyRingSupport.UnsupportedAlgorithm>().firstOrNull()
+    if (unsupported != null) return ExportKeyInventory(inventory.primaries, emptyList(), unsupported)
+
+    val secrets = mutableListOf<PGPSecretKeyRing>()
+    var ringCount = 0
+    var readable = inventory.complete && support.all { it == PgpKeyRingSupport.Supported }
+    for (packets in blocks) {
+        try {
+            val factory = PGPObjectFactory(packets, BcKeyFingerprintCalculator())
+            var secretCount = 0
+            while (true) {
+                when (val item = factory.nextObject() ?: break) {
+                    is PGPKeyRing -> {
+                        ringCount++
+                        if (item is PGPSecretKeyRing) {
+                            secrets += item
+                            secretCount += item.size()
+                        }
+                    }
+                    is PGPMarker, is PGPPadding -> Unit
+                    else -> readable = false
+                }
+            }
+            if (secretCount != secretKeyPacketRanges(packets).size) readable = false
+        } catch (_: Exception) {
+            readable = false
+        }
+    }
+    if (ringCount == 0) return null
+    val result = if (readable && ringCount == inventory.primaries.size) {
+        PgpKeyRingSupport.Supported
+    } else {
+        PgpKeyRingSupport.NotAKeyRing
+    }
+    return ExportKeyInventory(inventory.primaries, secrets, result)
+}
+
 /** Inspect every block independently so even a broken first block cannot hide a later secret ring. */
-fun inspectKeyFileForDeletion(bytes: ByteArray): DeletionKeyInventory {
-    val primaries = mutableListOf<DeletionKeyInventory.Primary>()
+private fun inspectKeyFile(bytes: ByteArray, exportBlocks: MutableList<ByteArray>? = null): KeyFileInventory {
+    val primaries = mutableListOf<KeyFileInventory.Primary>()
     if (bytes.firstOrNull()?.toInt()?.and(0x80) == 0x80) {
-        val complete = scanDeletionPackets(bytes, primaries)
-        return DeletionKeyInventory(primaries, complete, extraContent = false)
+        val complete = scanKeyPackets(bytes, primaries)
+        exportBlocks?.add(bytes)
+        return KeyFileInventory(primaries, complete, extraContent = false)
     }
 
     // ISO-8859-1 keeps the character offsets identical to the byte offsets used by the decoder.
@@ -173,9 +232,10 @@ fun inspectKeyFileForDeletion(bytes: ByteArray): DeletionKeyInventory {
     var extraContent = false
     val preamble = header?.range?.first ?: 0
     if (text.take(preamble).isNotBlank()) {
+        if (exportBlocks != null && !text.take(preamble).isPlainText()) complete = false
         // Usually a note, but Base64 without armor headers is a key ring to the decoder too.
         val (packets, _) = decodeArmor(bytes, 0, preamble, headerless = true)
-        scanDeletionPackets(packets, primaries)
+        scanKeyPackets(packets, primaries)
         if (primaries.isNotEmpty()) complete = false
     }
     do {
@@ -184,7 +244,8 @@ fun inspectKeyFileForDeletion(bytes: ByteArray): DeletionKeyInventory {
         val end = next?.range?.first ?: bytes.size
         val (packets, intact) = decodeArmor(bytes, start, end, headerless = header == null)
         if (!intact) complete = false
-        if (!scanDeletionPackets(packets, primaries)) complete = false
+        if (!scanKeyPackets(packets, primaries)) complete = false
+        exportBlocks?.add(packets)
         if (header != null) {
             val footer = when (header.value.trimEnd()) {
                 "-----BEGIN PGP PUBLIC KEY BLOCK-----" -> "-----END PGP PUBLIC KEY BLOCK-----"
@@ -195,11 +256,22 @@ fun inspectKeyFileForDeletion(bytes: ByteArray): DeletionKeyInventory {
             val lines = text.substring(header.range.last + 1, end).lineSequence().iterator()
             val boundary = lines.asSequence().firstOrNull { it.trimStart().startsWith('-') }
             if (footer == null || boundary?.trim() != footer) complete = false
-            if (next != null || lines.asSequence().any { it.isNotBlank() }) extraContent = true
+            if (next != null) extraContent = true
+            for (line in lines) {
+                if (line.isNotBlank()) extraContent = true
+                if (exportBlocks != null && !line.isPlainText()) complete = false
+            }
         }
         header = next
     } while (header != null)
-    return DeletionKeyInventory(primaries, complete, extraContent)
+    return KeyFileInventory(primaries, complete, extraContent)
+}
+
+private fun String.isPlainText(): Boolean = try {
+    val text = toByteArray(Charsets.ISO_8859_1).decodeToString(throwOnInvalidSequence = true)
+    "-----BEGIN" !in text && "-----END" !in text && text.none { it.isISOControl() && !it.isWhitespace() }
+} catch (_: CharacterCodingException) {
+    false
 }
 
 /** The bytes decoded from one stretch of text, and whether decoding reached its end. */
@@ -221,7 +293,7 @@ private fun decodeArmor(bytes: ByteArray, start: Int, end: Int, headerless: Bool
 }
 
 /** Retain each primary as soon as its packet is readable, even if the rest of the ring is damaged. */
-private fun scanDeletionPackets(packets: ByteArray, primaries: MutableList<DeletionKeyInventory.Primary>): Boolean {
+private fun scanKeyPackets(packets: ByteArray, primaries: MutableList<KeyFileInventory.Primary>): Boolean {
     val reader = PacketReader(packets)
     val calculator = BcKeyFingerprintCalculator()
     var complete = true
@@ -280,7 +352,7 @@ private fun scanDeletionPackets(packets: ByteArray, primaries: MutableList<Delet
                 input.readPacket() as PublicKeyPacket
             }
             val fingerprint = calculator.calculateFingerprint(public)
-            primaries += DeletionKeyInventory.Primary(
+            primaries += KeyFileInventory.Primary(
                 keyId = PublicKeyPacket.getKeyID(public, fingerprint),
                 fingerprint = Hex.toHexString(fingerprint),
                 secret = secret,
