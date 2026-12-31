@@ -67,7 +67,13 @@ jobs:
           test -f "$seeds" || { echo "::error::$seeds missing — R8 did not run"; exit 1; }
           for class in org.bouncycastle.jce.provider.BouncyCastleProvider \
                        org.bouncycastle.jcajce.provider.keystore.pkcs12.PKCS12KeyStoreSpi \
-                       org.bouncycastle.jcajce.provider.symmetric.AES; do
+                       org.bouncycastle.jcajce.provider.symmetric.AES \
+                       'org.bouncycastle.jcajce.provider.symmetric.AES$Wrap' \
+                       'org.bouncycastle.jcajce.provider.asymmetric.MLKEM$Mappings' \
+                       org.bouncycastle.jcajce.provider.asymmetric.mlkem.MLKEMKeyFactorySpi \
+                       org.bouncycastle.jcajce.provider.asymmetric.mlkem.MLKEMKeyGeneratorSpi \
+                       org.bouncycastle.bcpg.MLKEMCompositePublicBCPGKey \
+                       org.bouncycastle.bcpg.MLKEMCompositeSecretBCPGKey; do
             grep -qxF "$class" "$seeds" || {
               echo "::error::R8 stripped $class — restore its keep in apps/droid/proguard-rules.pro"
               exit 1
@@ -173,7 +179,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.workflow_sha }}
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            data/pgp/src/jvmTest/resources/rfc9980
           path: smoke-tools
 
       - name: Enable KVM

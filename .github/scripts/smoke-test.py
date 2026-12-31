@@ -16,6 +16,9 @@ ACCOUNT = "smokeuser"
 MASTER = "Smoke-Passw0rd-2026"
 ENTRY = "SmokeEntry"
 LOGIN = "smokelogin"
+PGP_KEYS = Path(__file__).resolve().parents[2] / "data/pgp/src/jvmTest/resources/rfc9980"
+PGP_FINGERPRINT = "342E5DB2DE345215CB2C944F7102FFED3B9CF12D"
+PGP_MESSAGE = "SmokePgpMessage"
 VAULT_TIMEOUT = 120
 SDK = os.environ.get("ANDROID_HOME")
 ADB = str(Path(SDK) / "platform-tools/adb") if SDK else "adb"
@@ -66,12 +69,14 @@ def wait(expected, probe, timeout=30, *, running=True):
     raise RuntimeError(f"Timed out waiting for {expected}{last_error}")
 
 
-def dump():
+def dump(*, picker=False):
     global last_ui
     path = "/sdcard/passman-smoke.xml"
     xml = shell(f"rm -f {path} && uiautomator dump {path} >&2 && cat {path}")
     root = ET.fromstring(xml)
     last_ui = xml
+    if picker:
+        return [n.attrib for n in root.iter("node") if n.get("package", "").endswith(".documentsui")]
     return [n.attrib for n in root.iter("node") if n.get("package") == PACKAGE]
 
 
@@ -104,9 +109,10 @@ def area(node):
 
 
 def field(nodes, label, *, focused=False):
-    caption = next((n for n in nodes if n["class"] == "android.widget.TextView"
-                    and n["text"] == label), None)
-    if caption:
+    # The PGP form repeats the field label in a heading outside the editor.
+    for caption in nodes:
+        if caption["class"] != "android.widget.TextView" or caption["text"] != label:
+            continue
         node = min((n for n in nodes if n["class"] == "android.widget.EditText"
                     and contains(n, caption)), key=area, default=None)
         if node and (not focused or node["focused"] == "true"):
@@ -120,14 +126,14 @@ def add_button(nodes):
                key=lambda n: bounds(n)[3], default=None)
 
 
-def tap(expected, find, timeout=30, *, top_quarter=False):
+def tap(expected, find, timeout=30, *, top_quarter=False, picker=False):
     # The form can still be scrolling after the keyboard disappears.
     previous = None
 
     def stable():
         nonlocal previous
         last, previous = previous, None
-        node = find(dump())
+        node = find(dump(picker=picker))
         if node:
             previous = node["bounds"]
             if previous == last:
@@ -190,6 +196,107 @@ def home():
         n["content-desc"] == "Sync passwords" for n in nodes), VAULT_TIMEOUT)
 
 
+def description(nodes, label):
+    return next((n for n in nodes if n["content-desc"] == label), None)
+
+
+def drawer_button(nodes):
+    title = text(nodes, "Passwords")
+    if title:
+        x, y = centre(title)
+        return next((n for n in nodes if n["clickable"] == "true" and bounds(n)[2] < x
+                     and bounds(n)[1] <= y <= bounds(n)[3]), None)
+
+
+def import_pgp_key(kind):
+    name = f"v4-{kind}.asc"
+    path = f"/sdcard/Download/{name}"
+    adb("push", str(PGP_KEYS / name), path)
+    shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", f"file://{path}")
+    tap("PGP add button", add_button, top_quarter=True)
+    tap_text("Import")
+
+    def document(nodes):
+        return text(nodes, name) or text(nodes, name.removesuffix(".asc"))
+
+    def roots(nodes):
+        return description(nodes, "Show roots") or description(nodes, "Show navigation drawer")
+
+    # DocumentsUI can reopen in Downloads or start in Recents.
+    nodes = wait("Android document picker", lambda: dump(picker=True))
+    if not document(nodes) and not text(nodes, "Downloads"):
+        tap("document locations", roots, picker=True)
+        tap("Downloads folder", lambda ns: text(ns, "Downloads"), picker=True)
+    tap(name, document, picker=True)
+    ui(f"imported {kind} key", lambda ns: text(ns, PGP_FINGERPRINT)
+       and (kind == "public" or text(ns, "Sec/Pub")))
+    shell("rm", "-f", path)
+
+
+def scroll_to(find, *, down=True):
+    def locate(nodes):
+        target = find(nodes)
+        if target:
+            return target
+        form = max((n for n in nodes if n["scrollable"] == "true"), key=area, default=None)
+        if form:
+            left, top, right, bottom = bounds(form)
+            # Swipe in the form padding, outside the scrollable armored output.
+            x = left + (right - left) // 32
+            margin = (bottom - top) // 5
+            start, end = bottom - margin, top + margin
+            if not down:
+                start, end = end, start
+            shell("input", "swipe", str(x), str(start), str(x), str(end), "300")
+
+    return locate
+
+
+def execute_pgp(action):
+    def button(nodes):
+        # The segmented action selector and the full-width submit button share a label.
+        width = max((bounds(n)[2] for n in nodes), default=0)
+        return next((n for n in nodes if n["clickable"] == "true" and n["enabled"] == "true"
+                     and bounds(n)[2] - bounds(n)[0] > width // 2
+                     and any(t["text"] == action and contains(n, t) for t in nodes)), None)
+
+    tap(f"execute {action}", scroll_to(button))
+
+
+def pgp_smoke():
+    with step("Import RFC 9980 test key through PGP Tools"):
+        shell("input", "keyevent", "4")
+        home()
+        tap("navigation drawer", drawer_button)
+        tap_text("PGP Tools")
+        ui("PGP key list", lambda nodes: description(nodes, "Sync PGP keys"))
+        import_pgp_key("public")
+        import_pgp_key("secret")
+        tap_text(PGP_FINGERPRINT)
+        tap_text("Sub Keys")
+        ui("ML-KEM encryption subkey", lambda nodes: text(nodes, "ML-KEM-768+X25519"))
+        tap_text("Primary Key")
+        tap("PGP tools button", lambda nodes: description(nodes, "Tools"))
+
+    with step("Encrypt with the ML-KEM subkey"):
+        fill("Message", PGP_MESSAGE)
+        execute_pgp("Encrypt")
+        ui("armored ciphertext", lambda nodes: any("-----BEGIN PGP MESSAGE-----" in n["text"] for n in nodes))
+        tap("copy ciphertext", lambda nodes: description(nodes, "Copy output"))
+
+    with step("Decrypt and verify the original message"):
+        tap("Decrypt selector", scroll_to(lambda nodes: text(nodes, "Decrypt"), down=False))
+        tap("ciphertext field", lambda nodes: field(nodes, "Ciphertext"))
+        ui("ciphertext focus", lambda nodes: field(nodes, "Ciphertext", focused=True))
+        shell("input", "keyevent", "KEYCODE_PASTE")
+        ui("pasted ciphertext", lambda nodes: any(n["class"] == "android.widget.EditText"
+           and "-----END PGP MESSAGE-----" in n["text"] for n in nodes))
+        hide_keyboard()
+        # The published RFC test key has no passphrase and no classical encryption subkey.
+        execute_pgp("Decrypt")
+        ui("decrypted PGP message", lambda nodes: text(nodes, "Output") and text(nodes, PGP_MESSAGE))
+
+
 def smoke():
     with step("Install and start"):
         if f"package:{PACKAGE}" in shell("pm", "list", "packages", PACKAGE).splitlines():
@@ -238,6 +345,8 @@ def smoke():
         tap_text(ENTRY, VAULT_TIMEOUT)
         ui(f"entry username {LOGIN}", lambda nodes: text(nodes, LOGIN), VAULT_TIMEOUT)
 
+    pgp_smoke()
+
 
 def report_error(message):
     message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
@@ -272,7 +381,7 @@ def main():
         if verified:
             diagnostics()
         return 1
-    print(f"OK: found {ENTRY} and verified its username after restart and login")
+    print(f"OK: verified {ENTRY} after restart and login and completed the ML-KEM round trip")
     return 0
 
 

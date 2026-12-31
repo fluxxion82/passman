@@ -28,6 +28,7 @@ import ai.passman.domain.pgp.model.PgpKeyType
 import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.domain.pgp.model.PgpVerifiedText
 import ai.passman.domain.pgp.model.SubKeyAction
+import ai.passman.domain.pgp.model.UserId
 import ai.passman.domain.pgp.model.UserIdAction
 import ai.passman.domain.pgp.repository.PgpPreferences
 import ai.passman.domain.user.models.AppUser
@@ -137,15 +138,20 @@ class LocalPgpRepositoryTest {
     }
 
     private class FakeTransferService : PgpTransferService {
+        private var bundle = ByteArray(0)
+
         override suspend fun transferPgpBundle(
             decryptedBundleBytes: ByteArray,
             fileName: String,
             device: TrustedDevice,
             port: Int,
-        ): Outcome<Unit> = Outcome.Success(Unit)
+        ): Outcome<Unit> {
+            bundle = decryptedBundleBytes
+            return Outcome.Success(Unit)
+        }
 
         override suspend fun pullPgpBundle(device: TrustedDevice, port: Int): Outcome<ByteArray> =
-            Outcome.Success(ByteArray(0))
+            Outcome.Success(bundle)
     }
 
     @BeforeTest
@@ -883,6 +889,184 @@ class LocalPgpRepositoryTest {
 
     private suspend fun encryptTo(recipient: PgpKeyRef): String =
         assertIs<Outcome.Success<String>>(repository.encryptPgpMessage("message", recipient)).value
+
+    private suspend fun assertMlKemRoundTrip(added: PGPPublicKey, password: String = "test-password") {
+        val pair = repository.getKeys().single()
+        val secret = assertNotNull(pair.secretKey)
+        assertEquals(35, added.algorithm)
+        val encrypted = encryptTo(PgpKeyRef(pair.publicKey.path, pair.publicKey.fingerprint))
+        assertRecipient(encrypted, added)
+        val opened = repository.decryptPgpMessage(encrypted, PgpKeyRef(secret.path, secret.fingerprint), password)
+        assertEquals("message", assertIs<Outcome.Success<PgpDecryption>>(opened).value.output)
+    }
+
+    @Test
+    fun changeKeyPassword_reprotectsTheMlKemSecretAndKeepsOldMessagesReadable() = runBlocking {
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        val before = publicRingFile.readBytes()
+        val encrypted = encryptTo(publicRingFile.ref(publicRing.publicKey))
+        assertRecipient(encrypted, added)
+        val secret = secretRingFile.ref(publicRing.publicKey)
+        val pair = repository.getKeys().single()
+
+        assertIs<Outcome.Success<Unit>>(repository.changeKeyPassword(pair, "test-password", "new-password"))
+        assertContentEquals(before, publicRingFile.readBytes())
+        val denied = repository.decryptPgpMessage(encrypted, secret, "test-password")
+        assertEquals(PgpFailure.WrongPassword, assertIs<Outcome.Error>(denied).cause)
+        val opened = repository.decryptPgpMessage(encrypted, secret, "new-password")
+        assertEquals("message", assertIs<Outcome.Success<PgpDecryption>>(opened).value.output)
+        assertMlKemRoundTrip(added, "new-password")
+    }
+
+    @Test
+    fun modifyUserId_keepsMlKemUsableThroughAddRevokeAndRemove() = runBlocking {
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        val id = UserId("Second", "second@example.com", isRevoked = false)
+        for (action in listOf(UserIdAction.ADD, UserIdAction.REVOKE, UserIdAction.REMOVE)) {
+            val pair = repository.getKeys().single()
+            assertIs<Outcome.Success<Unit>>(repository.modifyUserId(pair, "test-password", id, action))
+            val public = PgpKeys.loadPublicKeyRing(publicRingFile.path).publicKey
+            val secret = PgpKeys.loadSecretKeyRing(secretRingFile.path).publicKey
+            for (primary in listOf(public, secret)) {
+                val names = primary.userIDs.asSequence().toList()
+                assertEquals(if (action == UserIdAction.REMOVE) 0 else 1, names.count { it == id.wireForm() })
+                if (action != UserIdAction.REMOVE) {
+                    val signature = primary.getSignaturesForID(id.wireForm()).asSequence().single {
+                        if (action == UserIdAction.ADD) it.isCertification()
+                        else it.signatureType == PGPSignature.CERTIFICATION_REVOCATION
+                    }
+                    signature.init(BcPGPContentVerifierBuilderProvider(), primary)
+                    assertTrue(signature.verifyCertification(id.wireForm(), primary))
+                }
+            }
+            assertMlKemRoundTrip(added)
+        }
+    }
+
+    @Test
+    fun addSubKey_keepsMlKemPreferredThroughRsaAdditionRevocationAndRemoval() = runBlocking {
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        addRsaEncryptionSubkey()
+        val pair = repository.getKeys().single()
+        val rsa = pair.publicKey.subKeys.single { it.algorithm == "RSA" }
+        assertTrue(assertNotNull(pair.secretKey).subKeys.any { it.fingerprint == rsa.fingerprint })
+        assertMlKemRoundTrip(added)
+
+        assertIs<Outcome.Success<Unit>>(
+            repository.modifySubKey(pair, "test-password", rsa.keyId.toString(), SubKeyAction.REVOKE),
+        )
+        val revoked = repository.getKeys().single()
+        assertTrue(revoked.publicKey.subKeys.single { it.fingerprint == rsa.fingerprint }.isRevoked)
+        assertMlKemRoundTrip(added)
+        assertIs<Outcome.Success<Unit>>(
+            repository.modifySubKey(revoked, "test-password", rsa.keyId.toString(), SubKeyAction.REMOVE),
+        )
+        val updated = repository.getKeys().single()
+        assertTrue(updated.publicKey.subKeys.none { it.fingerprint == rsa.fingerprint })
+        assertTrue(assertNotNull(updated.secretKey).subKeys.none { it.fingerprint == rsa.fingerprint })
+        assertMlKemRoundTrip(added)
+    }
+
+    @Test
+    fun modifySubKey_revokesMlKemOnBothRingsButStillOpensEarlierMessages() = runBlocking {
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        val recipient = publicRingFile.ref(publicRing.publicKey)
+        val encrypted = encryptTo(recipient)
+        assertRecipient(encrypted, added)
+        val pair = repository.getKeys().single()
+        assertIs<Outcome.Success<Unit>>(
+            repository.modifySubKey(pair, "test-password", added.keyID.toString(), SubKeyAction.REVOKE),
+        )
+        val public = PgpKeys.loadPublicKeyRing(publicRingFile.path)
+        val secret = PgpKeys.loadSecretKeyRing(secretRingFile.path)
+        for (ring in listOf(public, secret.toCertificate())) {
+            val key = assertNotNull(ring.getPublicKey(added.fingerprint))
+            val revocation = key.getSignaturesOfType(PGPSignature.SUBKEY_REVOCATION).asSequence().single()
+            revocation.init(BcPGPContentVerifierBuilderProvider(), ring.publicKey)
+            assertTrue(revocation.verifyCertification(ring.publicKey, key))
+        }
+        assertRecipient(encryptTo(recipient), originalSubkey().publicKey)
+        val opened = repository.decryptPgpMessage(encrypted, secretRingFile.ref(publicRing.publicKey), "test-password")
+        assertEquals("message", assertIs<Outcome.Success<PgpDecryption>>(opened).value.output)
+    }
+
+    @Test
+    fun modifySubKey_removesMlKemEvenWhenAnotherPublicCopyStillAdvertisesIt() = runBlocking {
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        val stale = publicRingFile.copyTo(File(pgpUserDir, "zzz_public.asc"))
+        val recipient = publicRingFile.ref(publicRing.publicKey)
+        val encrypted = encryptTo(recipient)
+        assertRecipient(encrypted, added)
+        val pair = repository.getKeys().single()
+        assertIs<Outcome.Success<Unit>>(
+            repository.modifySubKey(pair, "test-password", added.keyID.toString(), SubKeyAction.REMOVE),
+        )
+        assertNull(PgpKeys.loadPublicKeyRing(publicRingFile.path).getPublicKey(added.fingerprint))
+        assertNull(PgpKeys.loadSecretKeyRing(secretRingFile.path).getSecretKey(added.fingerprint))
+        assertNotNull(PgpKeys.loadPublicKeyRing(stale.path).getPublicKey(added.fingerprint))
+        assertRecipient(encryptTo(recipient), originalSubkey().publicKey)
+        val denied = repository.decryptPgpMessage(encrypted, secretRingFile.ref(publicRing.publicKey), "test-password")
+        assertEquals(PgpFailure.NotEncryptedToKey, assertIs<Outcome.Error>(denied).cause)
+    }
+
+    @Test
+    fun getSecretKeyPath_restoresTheMlKemSubkeyWithItsExportedCertificate() = runBlocking {
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        val old = File(pgpUserDir, "aaa_old.gpg").apply { writeBytes(secretRing.encoded) }
+        val public = exportPublicRing()
+        assertNotNull(assertOnlyPublicRing(public.readBytes()).getPublicKey(added.fingerprint))
+        val secret = exportSecretRing().copyTo(File(localDir, "backup.asc"))
+        val encrypted = encryptTo(public.ref(publicRing.publicKey))
+        assertRecipient(encrypted, added)
+        val missing = repository.decryptPgpMessage(encrypted, old.ref(publicRing.publicKey), "test-password")
+        assertEquals(PgpFailure.NotEncryptedToKey, assertIs<Outcome.Error>(missing).cause)
+        check(old.delete())
+        removeFixtureFiles()
+
+        assertIs<Outcome.Success<Unit>>(repository.importPgpFile(public.path))
+        assertNull(repository.getKeys().single().secretKey)
+        assertIs<Outcome.Success<Unit>>(repository.importPgpFile(secret.path))
+        val restored = assertNotNull(repository.getKeys().single().secretKey)
+        val opened = repository.decryptPgpMessage(encrypted, PgpKeyRef(restored.path, restored.fingerprint), "test-password")
+        assertEquals("message", assertIs<Outcome.Success<PgpDecryption>>(opened).value.output)
+        assertMlKemRoundTrip(added)
+    }
+
+    @Test
+    fun getSecretKeyPath_refusesAnUnprotectedMlKemSecret() = runBlocking {
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        val ring = PgpKeys.loadSecretKeyRing(secretRingFile.path)
+        val decryptor = BcPBESecretKeyDecryptorBuilder(BcPGPDigestCalculatorProvider())
+            .build("test-password".toCharArray())
+        val unprotected = PGPSecretKey.copyWithNewPassword(ring.getSecretKey(added.fingerprint), decryptor, null)
+        PgpKeys.saveSecretKeyRingToFile(PGPSecretKeyRing.insertSecretKey(ring, unprotected), secretRingFile.path)
+        val stored = PgpKeys.loadSecretKeyRing(secretRingFile.path)
+        assertEquals(SecretKeyPacket.USAGE_NONE, stored.getSecretKey(added.fingerprint).s2KUsage)
+        val result = repository.getSecretKeyPath(publicRing.publicKey.keyID, "test-password")
+        assertEquals(PgpFailure.ExportPrivateKeyFailure, assertIs<Outcome.Error>(result).cause)
+    }
+
+    @Test
+    fun deletePgpKey_removesBothFilesOfAnMlKemKey() = runBlocking {
+        saveWithMlKemSubkey("key", publicRing, secretRing)
+        assertKeyFilesDeleted("deletion must recognize both rings with an ML-KEM subkey")
+        assertTrue(repository.getKeys().isEmpty())
+    }
+
+    @Test
+    fun pushAndPullPgpKeys_preserveMlKemPacketsAndUsability() = runBlocking {
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        val peer = TrustedDevice("peer", "AA:BB", "127.0.0.1")
+        val public = publicRingFile.readBytes()
+        val secret = secretRingFile.readBytes()
+        assertIs<Outcome.Success<Unit>>(repository.pushPgpKeys(peer))
+        userPreferences.userName = "bob"
+        assertIs<Outcome.Success<Unit>>(repository.pullPgpKeys(peer))
+        val destination = File(localDir, "pgp/bob")
+        assertContentEquals(public, File(destination, publicRingFile.name).readBytes())
+        assertContentEquals(secret, File(destination, secretRingFile.name).readBytes())
+        assertMlKemRoundTrip(added)
+    }
 
     @Test
     fun encryptPgpMessage_onlyTheAddedMlKemSubkeyCanDecryptOnEachPrimaryFamily() = runBlocking {
