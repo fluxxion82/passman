@@ -3,6 +3,7 @@ package ai.passman.domain.connectivity
 import ai.passman.domain.connectivity.model.DeviceIdentityBundle
 import ai.passman.domain.connectivity.model.InvalidDeviceIdentityKeyLength
 import ai.passman.domain.connectivity.model.PairingSecurity
+import ai.passman.domain.connectivity.model.SafetyNumber
 import ai.passman.domain.connectivity.model.SyncOps
 import ai.passman.domain.connectivity.model.TrustedDevice
 import kotlinx.serialization.encodeToString
@@ -76,31 +77,15 @@ class DeviceIdentityBundleTest {
     }
 
     @Test
-    fun `safety number sorts bundles by their own digest before domain separated hashing`() {
+    fun `both safety number overloads use the bundles' identity digests`() {
         val local = bundle(rsaSpki = byteArrayOf(0x01))
         val peer = bundle(rsaSpki = byteArrayOf(0x02))
-        val localDigest = ByteArray(32) { 0x7F }
-        val peerDigest = ByteArray(32) { 0x01 }
-        val combinedDigest = ByteArray(32) { it.toByte() }
-        val expectedSafetyPreimage =
-            "passman-device-safety-number-v1".encodeToByteArray() +
-                peer.canonicalEncoding() + local.canonicalEncoding()
-        val hash: (ByteArray) -> ByteArray = { bytes ->
-            when {
-                bytes.contentEquals(local.canonicalEncoding()) -> localDigest
-                bytes.contentEquals(peer.canonicalEncoding()) -> peerDigest
-                else -> {
-                    assertContentEquals(expectedSafetyPreimage, bytes)
-                    combinedDigest
-                }
-            }
-        }
+        val fingerprintService = FakePairingFingerprints(own = local, peer = peer)
+        val hash = fingerprintService::digest
+        val expected = SafetyNumber.between(local.digest(hash), peer.digest(hash), hash)
 
-        val localFirst = local.safetyNumber(peer, hash)
-        val peerFirst = peer.safetyNumber(local, hash)
-
-        assertEquals("17807 31860 62770 00449 60722", localFirst)
-        assertEquals(localFirst, peerFirst)
+        assertEquals(expected, local.safetyNumber(peer, hash))
+        assertEquals(expected, local.safetyNumber(peer, fingerprintService))
     }
 
     @Test

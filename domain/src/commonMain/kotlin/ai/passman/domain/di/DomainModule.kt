@@ -18,6 +18,7 @@ import ai.passman.domain.connectivity.FetchPeerFingerprint
 import ai.passman.domain.connectivity.GeneratePairingQrPayload
 import ai.passman.domain.connectivity.GetArmedQrPairing
 import ai.passman.domain.connectivity.GetOwnFingerprint
+import ai.passman.domain.connectivity.GetStoredSafetyNumber
 import ai.passman.domain.connectivity.GetSyncTargets
 import ai.passman.domain.connectivity.GetTrustedDevices
 import ai.passman.domain.connectivity.ObserveQrPairingEvents
@@ -307,6 +308,7 @@ val domainModule = module {
         )
     }
     single { CancelDevicePairing(pendingPairingState = get(), qrPairingSession = get()) }
+    single { GetStoredSafetyNumber(fingerprintService = get()) }
     single {
         GeneratePairingQrPayload(
             fingerprintService = get(),

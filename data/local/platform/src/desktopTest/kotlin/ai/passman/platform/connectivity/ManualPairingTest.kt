@@ -384,17 +384,7 @@ class ManualPairingTest {
             coroutinesContextFacade = UnconfinedFacade,
         )
 
-    private fun bundle(seed: Int): DeviceIdentityBundle = DeviceIdentityBundle(
-        rsaSpki = ByteArray(294) { seed.toByte() },
-        hybridPublicKey = ByteArray(32 + 2 + 1_184) { seed.toByte() }.also {
-            it[32] = (1_184 ushr 8).toByte()
-            it[33] = 1_184.toByte()
-        },
-        mldsaPublicKey = ByteArray(1_952) { seed.toByte() },
-        capabilityBits = DeviceIdentityBundle.CAPABILITY_PASSWORDS,
-    )
-
-    private class FakeFingerprintService(
+    internal class FakeFingerprintService(
         private val local: DeviceIdentityBundle,
         private val peer: DeviceIdentityBundle,
     ) : FingerprintService {
@@ -442,7 +432,7 @@ class ManualPairingTest {
         }
     }
 
-    private class FakeTrustedDevicesRepository(vararg initial: TrustedDevice) : TrustedDevicesRepository {
+    internal class FakeTrustedDevicesRepository(vararg initial: TrustedDevice) : TrustedDevicesRepository {
         val devices = initial.toMutableList()
 
         /**
@@ -510,7 +500,7 @@ class ManualPairingTest {
      * Who is signed in, with `LocalUserPreferences`' session behaviour: a logout drops the session
      * id and the next login mints a fresh one, while the stored user name survives it.
      */
-    private class SwitchableUser(userName: String) : UserPreferences {
+    internal class SwitchableUser(userName: String) : UserPreferences {
         private var name = userName
         private var minted = 1
 
@@ -554,9 +544,19 @@ class ManualPairingTest {
 
     private fun ByteArray.encodeBase64(): String = Base64.Default.encode(this)
 
-    private companion object {
-        const val STER_STORE = "trusted_devices_ster"
-        const val WORK_STORE = "trusted_devices_work"
-        const val DEVICES_KEY = "devices"
+    companion object {
+        private const val STER_STORE = "trusted_devices_ster"
+        private const val WORK_STORE = "trusted_devices_work"
+        private const val DEVICES_KEY = "devices"
+
+        internal fun bundle(seed: Int): DeviceIdentityBundle = DeviceIdentityBundle(
+            rsaSpki = ByteArray(294) { seed.toByte() },
+            hybridPublicKey = ByteArray(32 + 2 + 1_184) { seed.toByte() }.also {
+                it[32] = (1_184 ushr 8).toByte()
+                it[33] = 1_184.toByte()
+            },
+            mldsaPublicKey = ByteArray(1_952) { seed.toByte() },
+            capabilityBits = DeviceIdentityBundle.CAPABILITY_PASSWORDS,
+        )
     }
 }

@@ -15,7 +15,7 @@ data class DeviceIdentityBundle(
     /** `x25519(32) | mlKemLength(2, BE) | mlKem(1184)`, matching EnvelopeCodec's wire form. */
     val hybridPublicKey: ByteArray,
     val mldsaPublicKey: ByteArray,
-    /** Raw received bits are retained so future capabilities do not change the identity digest. */
+    /** Keep unknown bits so the receiver computes the same identity digest as the sender. */
     val capabilityBits: UInt,
 ) {
     init {
@@ -60,25 +60,9 @@ data class DeviceIdentityBundle(
     /** Compute this bundle's digest through the platform seam used by pairing callers. */
     fun digest(fingerprintService: FingerprintService): ByteArray = digest(fingerprintService::digest)
 
-    /**
-     * A symmetric human-comparison value. The two canonical bundles are ordered by their own digests
-     * before the final, domain-separated digest, so both devices display exactly the same number.
-     */
-    fun safetyNumber(peer: DeviceIdentityBundle, hash: (ByteArray) -> ByteArray): String {
-        val ours = canonicalEncoding()
-        val theirs = peer.canonicalEncoding()
-        val first: ByteArray
-        val second: ByteArray
-        if (compareUnsigned(hash(ours), hash(theirs)) <= 0) {
-            first = ours
-            second = theirs
-        } else {
-            first = theirs
-            second = ours
-        }
-        val combined = SAFETY_NUMBER_DOMAIN + first + second
-        return groupedDecimal(hash(combined))
-    }
+    /** Both devices display the same [SafetyNumber] regardless of which one started pairing. */
+    fun safetyNumber(peer: DeviceIdentityBundle, hash: (ByteArray) -> ByteArray): String =
+        SafetyNumber.between(digest(hash), peer.digest(hash), hash)
 
     /** Compute the symmetric safety number through the platform digest seam. */
     fun safetyNumber(peer: DeviceIdentityBundle, fingerprintService: FingerprintService): String =
@@ -123,7 +107,6 @@ data class DeviceIdentityBundle(
 
     companion object {
         private val IDENTITY_DOMAIN = "passman-device-identity-v1".encodeToByteArray()
-        private val SAFETY_NUMBER_DOMAIN = "passman-device-safety-number-v1".encodeToByteArray()
         private const val U16_BYTES = 2
         private const val U32_BYTES = 4
         private const val MAX_U16 = 0xFFFF
@@ -148,32 +131,6 @@ data class DeviceIdentityBundle(
             out[offset + 3] = value.toByte()
         }
 
-        private fun compareUnsigned(left: ByteArray, right: ByteArray): Int {
-            val count = minOf(left.size, right.size)
-            for (index in 0 until count) {
-                val difference = (left[index].toInt() and 0xFF) - (right[index].toInt() and 0xFF)
-                if (difference != 0) return difference
-            }
-            return left.size - right.size
-        }
-
-        private fun groupedDecimal(bytes: ByteArray): String {
-            val digits = mutableListOf(0)
-            for (byte in bytes) {
-                var carry = byte.toInt() and 0xFF
-                for (index in digits.lastIndex downTo 0) {
-                    val value = digits[index] * 256 + carry
-                    digits[index] = value % 10
-                    carry = value / 10
-                }
-                while (carry > 0) {
-                    digits.add(0, carry % 10)
-                    carry /= 10
-                }
-            }
-            val firstTwentyFive = digits.joinToString(separator = "").padStart(SAFETY_DIGITS, '0').take(SAFETY_DIGITS)
-            return firstTwentyFive.chunked(SAFETY_GROUP_SIZE).joinToString(" ")
-        }
         const val CAPABILITY_PASSWORDS: UInt = 0x1u
         const val CAPABILITY_PGP: UInt = 0x2u
         const val CAPABILITY_KEYSTORE: UInt = 0x4u
@@ -191,13 +148,12 @@ data class DeviceIdentityBundle(
             capabilityBits = capabilityBitsFor(supportedOps),
         )
 
+        // Adding a capability bit changes this device's identity digest and the safety number
+        // of every pairing already saved against it.
         fun capabilityBitsFor(operations: Set<String>): UInt =
             (if (SyncOps.PASSWORDS in operations) CAPABILITY_PASSWORDS else 0u) or
                 (if (SyncOps.PGP in operations) CAPABILITY_PGP else 0u) or
                 (if (SyncOps.KEYSTORE in operations) CAPABILITY_KEYSTORE else 0u)
-
-        private const val SAFETY_DIGITS = 25
-        private const val SAFETY_GROUP_SIZE = 5
     }
 }
 

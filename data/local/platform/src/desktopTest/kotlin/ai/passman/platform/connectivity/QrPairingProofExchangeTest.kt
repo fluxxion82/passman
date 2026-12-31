@@ -204,6 +204,11 @@ class QrPairingProofExchangeTest {
         assertTrue(pending.verifiedViaQr, "and it is marked verified so the screen drops the manual compare")
         assertEquals(verified.peerAddress, pending.peerAddress)
         assertEquals(verified.safetyNumber, pending.safetyNumber)
+        assertEquals(
+            pending.safetyNumber,
+            SCANNER_BUNDLE.safetyNumber(SHOWER_BUNDLE, scannerPush),
+            "the real fingerprint service must derive the number the other screen shows",
+        )
 
         // Replayed off the wire: the same bytes, the same header, and now the slot is gone.
         val replay = assertFailsWith<IllegalStateException> {

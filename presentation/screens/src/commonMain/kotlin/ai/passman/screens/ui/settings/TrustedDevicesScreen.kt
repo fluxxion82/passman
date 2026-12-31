@@ -15,6 +15,7 @@ import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.viewmodel.connectivity.TrustedDevicesViewModel
 import ai.passman.viewmodel.connectivity.TrustedDevicesViewModel.PairingEntryMode
 import ai.passman.viewmodel.connectivity.TrustedDevicesViewModel.PairingState
+import ai.passman.viewmodel.connectivity.TrustedDevicesViewModel.StoredSafetyNumber
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -31,6 +33,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -38,9 +41,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -48,7 +53,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,12 +63,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
+import kotlin.math.roundToInt
 import kotlin.time.Instant
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.number
@@ -70,12 +81,14 @@ import kotlinx.datetime.toLocalDateTime
 @Composable
 fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevicesViewModel) {
     val devices by presenter.devices.collectAsState()
+    val storedSafetyNumber by presenter.storedSafetyNumber.collectAsState()
     val ownFingerprint by presenter.ownFingerprint.collectAsState()
     val ownIp by presenter.ownIp.collectAsState()
     val localAddresses by presenter.localAddresses.collectAsState()
     val pairAddress by presenter.pairAddress.collectAsState()
     val pairName by presenter.pairName.collectAsState()
-    val safetyNumberCompared by presenter.safetyNumberCompared.collectAsState()
+    val rePairing by presenter.rePairing.collectAsState()
+    val comparedRows by presenter.comparedRows.collectAsState()
     val pairingState by presenter.pairingState.collectAsState()
     val entryMode by presenter.entryMode.collectAsState()
     val canConfirm by presenter.canConfirm.collectAsState()
@@ -95,6 +108,10 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
         )
     }
 
+    storedSafetyNumber?.let { number ->
+        StoredSafetyNumberDialog(number, onDismiss = presenter::onSafetyNumberCheckDismissed)
+    }
+
     var deviceToRemove by remember { mutableStateOf<String?>(null) }
     deviceToRemove?.let { name ->
         ConfirmDeleteDialog(
@@ -110,6 +127,12 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
     }
 
     val scroll = rememberScrollState()
+    // Upgrade and Re-verify sit in the device list, above the code they put up. Scroll the pairing
+    // section to the top, or the tap can look like it did nothing.
+    var pairingSectionTop by remember { mutableStateOf(0) }
+    LaunchedEffect(rePairing) {
+        if (rePairing != null) scroll.animateScrollTo(pairingSectionTop)
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -145,7 +168,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
             )
         } else {
             LazyColumn(
-                modifier = Modifier.height((devices.size * 190).dp.coerceAtMost(560.dp)),
+                modifier = Modifier.heightIn(max = (devices.size * 280).dp.coerceAtMost(560.dp)),
                 contentPadding = PaddingValues(vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -155,6 +178,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
                         onRemove = { deviceToRemove = device.name },
                         onToggleOp = { op, enabled -> presenter.onToggleDeviceOp(device, op, enabled) },
                         onUpgrade = { presenter.onUpgradePairingClick(device) },
+                        onCheckSafetyNumber = { presenter.onCheckSafetyNumberClick(device) },
                     )
                 }
             }
@@ -164,6 +188,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
 
         Text(
             text = "Pair a device",
+            modifier = Modifier.onPlaced { pairingSectionTop = it.positionInParent().y.roundToInt() },
             fontWeight = FontWeight.SemiBold,
             fontSize = 18.sp,
         )
@@ -181,12 +206,15 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
                 PairingEntryMode.QR -> PairingQrCard(
                     code = null,
                     status = "Preparing code…",
+                    rePairing = rePairing,
+                    onStopRePairing = presenter::onCancelPairingClick,
                     onScanClick = { showScanner = true },
                     onEnterManualMode = presenter::onEnterManualMode,
                 )
 
                 PairingEntryMode.MANUAL -> PairingEntry(
                     pairAddress = pairAddress,
+                    rePairing = rePairing,
                     busy = false,
                     error = null,
                     presenter = presenter,
@@ -201,6 +229,8 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
                 PairingEntryMode.QR -> PairingQrCard(
                     code = state.code,
                     status = null,
+                    rePairing = rePairing,
+                    onStopRePairing = presenter::onCancelPairingClick,
                     onScanClick = { showScanner = true },
                     onEnterManualMode = presenter::onEnterManualMode,
                     onCopy = presenter::onCopyCodeClick,
@@ -208,6 +238,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
 
                 PairingEntryMode.MANUAL -> PairingEntry(
                     pairAddress = pairAddress,
+                    rePairing = rePairing,
                     busy = false,
                     error = null,
                     presenter = presenter,
@@ -222,6 +253,8 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
                 PairingEntryMode.QR -> PairingQrCard(
                     code = null,
                     status = "Contacting peer…",
+                    rePairing = rePairing,
+                    onStopRePairing = presenter::onCancelPairingClick,
                     onScanClick = { showScanner = true },
                     onEnterManualMode = presenter::onEnterManualMode,
                     onCancel = presenter::onCancelPairingClick,
@@ -229,6 +262,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
 
                 PairingEntryMode.MANUAL -> PairingEntry(
                     pairAddress = pairAddress,
+                    rePairing = rePairing,
                     busy = true,
                     error = null,
                     presenter = presenter,
@@ -247,6 +281,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
 
                 PairingEntryMode.MANUAL -> PairingEntry(
                     pairAddress = pairAddress,
+                    rePairing = rePairing,
                     busy = false,
                     error = state.message,
                     presenter = presenter,
@@ -257,7 +292,8 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
             is PairingState.CompareSafetyNumber -> CompareSafetyNumberCard(
                 state = state,
                 pairName = pairName,
-                safetyNumberCompared = safetyNumberCompared,
+                rePairing = rePairing,
+                comparedRows = comparedRows,
                 canConfirm = canConfirm,
                 presenter = presenter,
             )
@@ -335,6 +371,18 @@ private fun OwnIdentityCard(
     }
 }
 
+@Composable
+private fun RePairingNotice(deviceName: String, instructions: String, onStop: (() -> Unit)?) {
+    Text(text = "Pairing again with \"$deviceName\". $instructions")
+    if (onStop != null) {
+        PassmanSecondaryButton(
+            text = "Stop re-pairing",
+            onClick = onStop,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
 /**
  * Manual address entry — the secondary way in, for a peer whose code cannot be scanned or pasted.
  * The QR card is what the screen rests on; this is reached by asking for it and left by "Show QR
@@ -343,16 +391,25 @@ private fun OwnIdentityCard(
 @Composable
 private fun PairingEntry(
     pairAddress: String,
+    rePairing: String?,
     busy: Boolean,
     error: String?,
     presenter: TrustedDevicesViewModel,
     onScanClick: () -> Unit,
 ) {
-    Text(
-        text = "Enter the peer's address and start pairing. Both devices must keep this screen " +
-            "open; each side starts pairing toward the other, then compares the same safety number.",
-        color = MaterialTheme.colorScheme.onSurface,
-    )
+    if (rePairing != null) {
+        RePairingNotice(
+            deviceName = rePairing,
+            instructions = "Paste that device's code, or enter its address and start pairing on both devices.",
+            onStop = presenter::onCancelPairingClick,
+        )
+    } else {
+        Text(
+            text = "Enter the peer's address and start pairing. Both devices must keep this screen " +
+                "open; each side starts pairing toward the other, then compares the same safety number.",
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+    }
 
     OutlinedTextField(
         value = pairAddress,
@@ -423,6 +480,8 @@ private fun PairingQrCard(
     status: String?,
     onScanClick: () -> Unit,
     onEnterManualMode: () -> Unit,
+    onStopRePairing: () -> Unit,
+    rePairing: String? = null,
     onCopy: () -> Unit = {},
     onCancel: (() -> Unit)? = null,
 ) {
@@ -435,6 +494,13 @@ private fun PairingQrCard(
             // Names the card, not its contents: it heads a spinner as often as a code, and a header
             // promising a code over an empty square is a header that lied.
             Text(text = "Pair with this device", fontWeight = FontWeight.SemiBold)
+            if (rePairing != null) {
+                RePairingNotice(
+                    deviceName = rePairing,
+                    instructions = "Scan this code on that device, or scan or paste its code here.",
+                    onStop = if (onCancel == null) onStopRePairing else null,
+                )
+            }
             // Padding sits outside the aspect ratio so the square is the drawn code, not the code
             // plus its inset. Capped and centred because a full-width QR on a desktop window is a
             // wall of black-and-white that no camera needs and no layout wants.
@@ -547,7 +613,8 @@ private fun PairingFailedCard(message: String, onShowQr: () -> Unit, onEnterManu
 private fun CompareSafetyNumberCard(
     state: PairingState.CompareSafetyNumber,
     pairName: String,
-    safetyNumberCompared: Boolean,
+    rePairing: String?,
+    comparedRows: Set<Int>,
     canConfirm: Boolean,
     presenter: TrustedDevicesViewModel,
 ) {
@@ -561,19 +628,21 @@ private fun CompareSafetyNumberCard(
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(text = "Safety number for ${state.peerAddress}", fontWeight = FontWeight.SemiBold)
-            SelectionContainer {
-                Text(
-                    text = state.safetyNumber,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
             // The number stays visible either way: an auto-verified pairing should still be
             // checkable by hand if the user wants to.
+            // The attestation is what the manual ceremony rests on; the possession proof already made it,
+            // so asking for it again would only teach the user to tick boxes without looking.
             if (state.verifiedViaQr) {
+                SelectionContainer {
+                    Text(
+                        text = state.rows.joinToString("\n"),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 // The success green is tuned for the surface palette and lands at about 1.05:1 on
                 // this card's primary container in dark mode — the strongest signal on the screen,
                 // rendered invisible. The card's own contentColor is the pair that is guaranteed to
@@ -597,9 +666,42 @@ private fun CompareSafetyNumberCard(
                 }
             } else {
                 Text(
-                    text = "The peer must start pairing toward this device to see its number. Both " +
-                        "screens must show exactly these digits — if they differ, cancel: someone " +
-                        "may be intercepting the connection.",
+                    text = "The peer must start pairing toward this device to see its number. " +
+                        "Compare every row with the other screen and tick each one that matches. " +
+                        "If any row differs, cancel: someone may be intercepting the connection.",
+                    fontSize = 12.sp,
+                )
+                val checkboxColors = CheckboxDefaults.colors(
+                    checkedColor = MaterialTheme.colorScheme.onPrimary,
+                    uncheckedColor = MaterialTheme.colorScheme.onPrimary,
+                    checkmarkColor = MaterialTheme.colorScheme.primary,
+                )
+                state.rows.forEachIndexed { index, row ->
+                    val checked = index in comparedRows
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .toggleable(
+                                value = checked,
+                                role = Role.Checkbox,
+                                onValueChange = { presenter.onSafetyNumberRowComparedChanged(index, it) },
+                            ),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = checked, onCheckedChange = null, colors = checkboxColors)
+                        Text(
+                            text = row,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+                Text(
+                    text = "If the other device shows only 25 digits, it is running an older version. " +
+                        "Cancel, then update it or pair with a code.",
                     fontSize = 12.sp,
                 )
             }
@@ -613,20 +715,12 @@ private fun CompareSafetyNumberCard(
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
-
-    // The attestation is what the manual ceremony rests on; the possession proof already made it,
-    // so asking for it again would only teach the user to tick boxes without looking.
-    if (!state.verifiedViaQr) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Checkbox(
-                checked = safetyNumberCompared,
-                onCheckedChange = presenter::onSafetyNumberComparedChanged,
-            )
-            Text(text = "I compared these values on both devices and they match")
-        }
+    if (rePairing != null) {
+        Text(
+            text = "This replaces the saved pairing \"$rePairing\". " +
+                "If this is a different device, change the name first.",
+            color = MaterialTheme.colorScheme.onSurface,
+        )
     }
 
     Row(
@@ -671,11 +765,49 @@ private fun ConfirmedCard(deviceName: String, onDone: () -> Unit) {
 }
 
 @Composable
+private fun StoredSafetyNumberDialog(number: StoredSafetyNumber, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Safety number for \"${number.deviceName}\"") },
+        text = {
+            if (number.rows.isEmpty()) {
+                Text("This pairing's safety number could not be worked out. Pair the device again with a code.")
+            } else {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = number.rows.joinToString("\n"),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Text(
+                        "Open this on the other device too and compare every row. If they differ, " +
+                            "remove the pairing on both devices and pair again with a code. " +
+                            "The other device needs a version that shows 60 digits.",
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
+}
+
+@Composable
 private fun TrustedDeviceRow(
     device: TrustedDevice,
     onRemove: () -> Unit,
     onToggleOp: (op: String, enabled: Boolean) -> Unit,
     onUpgrade: () -> Unit,
+    onCheckSafetyNumber: () -> Unit,
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -732,7 +864,13 @@ private fun TrustedDeviceRow(
                     )
                 }
 
-                PairingSecurity.SignedHybridRequired -> Unit
+                PairingSecurity.SignedHybridRequired -> {
+                    PassmanSecondaryButton(
+                        text = "Check safety number",
+                        onClick = onCheckSafetyNumber,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
     }

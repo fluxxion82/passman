@@ -86,6 +86,16 @@ class BeginDevicePairingTest {
     }
 
     @Test
+    fun `manual pairing refuses this device's own identity`() = runTest {
+        assertOwnIdentityRefused(BeginDevicePairing.Parameters(host = SHOWER_HOST))
+    }
+
+    @Test
+    fun `QR pairing refuses this device's own identity even when the commitment matches`() = runTest {
+        assertOwnIdentityRefused(BeginDevicePairing.Parameters(host = SHOWER_HOST, qr = codeFor(SCANNER_BUNDLE)))
+    }
+
+    @Test
     fun `a ceremony aimed somewhere other than the scanned code's own address is a programmer error`() = runTest {
         val code = codeFor(SHOWER_BUNDLE)
 
@@ -144,6 +154,27 @@ class BeginDevicePairingTest {
 
         assertTrue(armed, "the proof order is frozen: the scanner's own bundle first, the fetched one second")
         assertTrue(assertNotNull(showerState.active(OWNER)).verifiedViaQr)
+    }
+
+    private suspend fun assertOwnIdentityRefused(parameters: BeginDevicePairing.Parameters) {
+        // The fetched identity has its own arrays, as it would after decoding a peer response.
+        val fingerprints = FakeScannerFingerprintService(own = SCANNER_BUNDLE, peer = scannerTestBundle(0x11))
+        val begin = BeginDevicePairing(
+            fingerprintService = fingerprints,
+            pendingPairingState = pendingPairingState,
+            userPreferences = FakeScannerUserPreferences(OWNER),
+        )
+
+        val outcome = assertIs<Outcome.Error>(begin(parameters))
+
+        assertEquals(
+            "The device at this address has the same identity as this one. " +
+                "Check that you entered the other device's address.",
+            outcome.message,
+        )
+        assertEquals(TransferFailure.GeneralTransferFailure, outcome.cause)
+        assertEquals(0, fingerprints.pushes)
+        assertNull(pendingPairingState.active(OWNER))
     }
 
     /** A code as the peer would have shown it: its own identity digest, plus the nonce behind it. */

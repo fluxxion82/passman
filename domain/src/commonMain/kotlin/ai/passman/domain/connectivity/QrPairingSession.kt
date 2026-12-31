@@ -24,7 +24,7 @@ sealed interface QrPairingEvent {
     /**
      * A push arrived while the QR was on screen but its proof did not hold up — an old app that
      * never sends one, a stale QR, a re-scan of a code this device has already spent, or someone on
-     * the network trying their luck. Nothing is armed; the humans fall back to comparing numbers.
+     * the network trying their luck. Nothing is armed; the user shows a fresh code to scan.
      */
     data class ProofFailed(val safetyNumber: String, val peerAddress: String) : QrPairingEvent
 }
@@ -35,7 +35,7 @@ sealed interface QrPairingEvent {
  * The QR carries a random nonce that never leaves this device except on that screen. A peer that
  * scanned it can key an HMAC on it over both canonical identity bundles; nobody who only reached the
  * plaintext pairing port can. So a proof that verifies is a possession proof — evidence the peer
- * physically saw this screen — and it is what lets the ceremony skip the 25-digit compare that
+ * physically saw this screen — and it is what lets the ceremony skip the 60-digit compare that
  * otherwise carries the whole burden of proving there is no machine in the middle. Because the proof
  * covers both bundles, it also binds that possession to *these two identities*: an attacker who
  * relays a scanned code cannot swap in its own bundle without invalidating the proof.
@@ -98,9 +98,10 @@ class QrPairingSession(
      *
      * @return true only when the proof verified *and* this call is the one that spent the nonce, so
      *   a pending pairing is armed as a result of it. Every other path returns false: no QR on
-     *   screen, bytes that do not parse, no local identity to compare against, a proof that did not
-     *   hold up, and — the case a caller cannot see any other way — a concurrent push that consumed
-     *   the same nonce first. Callers with a single accept to spend must spend it only on true.
+     *   screen, bytes that do not parse, no local identity to compare against, this device's own
+     *   identity, a proof that did not hold up, and — the case a caller cannot see any other way — a
+     *   concurrent push that consumed the same nonce first. Callers with a single accept to spend
+     *   must spend it only on true.
      */
     suspend fun onInboundBundle(bundleBytes: ByteArray, proofBase64Url: String?, remoteHost: String): Boolean {
         val (activeNonce, activeOwner) = mutex.withLock {
@@ -113,12 +114,16 @@ class QrPairingSession(
             is Outcome.Success -> result.value
             is Outcome.Error -> return false
         }
+        val ownEncoding = own.canonicalEncoding()
+        val peerEncoding = peer.canonicalEncoding()
+        // BeginDevicePairing refuses this before it pushes; versions up to 1.0.7 do not.
+        if (ownEncoding.contentEquals(peerEncoding)) return false
         val safetyNumber = own.safetyNumber(peer, fingerprintService)
         // Both canonical encodings, peer first: the same bytes the scanner signed, in the order
         // BeginDevicePairing writes them (its own bundle, then the one it fetched from here).
         val expected = fingerprintService.hmacSha256(
             key = activeNonce,
-            data = peer.canonicalEncoding() + own.canonicalEncoding(),
+            data = peerEncoding + ownEncoding,
         )
         val presented = proofBase64Url?.let { runCatching { PROOF_BASE64.decode(it) }.getOrNull() }
         if (presented == null || !constantTimeEquals(expected, presented)) {
