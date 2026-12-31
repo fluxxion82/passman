@@ -1,19 +1,11 @@
 package ai.passman.keystore
 
-import ai.passman.crypto.jca.BouncyCastleRegistry
 import ai.passman.logging.KLogger
 import ai.passman.domain.keystore.model.KeyStoreInfo
 import ai.passman.domain.keystore.model.KeyStoreType
 import java.io.File
 import java.io.FileOutputStream
-import java.math.BigInteger
 import java.security.*
-import java.security.interfaces.DSAParams
-import java.security.interfaces.DSAPrivateKey
-import java.security.interfaces.DSAPublicKey
-import java.security.spec.DSAPrivateKeySpec
-import java.security.spec.DSAPublicKeySpec
-import java.security.spec.ECGenParameterSpec
 import javax.crypto.KeyGenerator
 
 private const val KEY_LENGTH = 2048 // 1024 //256 // 2048 //
@@ -123,38 +115,6 @@ object KeyService {
 //        )
     }
 
-    fun createDSAKeys(): KeyPair {
-        val keyGen = KeyPairGenerator.getInstance("DSA")
-        keyGen.initialize(KEY_LENGTH)
-        val keypair = keyGen.genKeyPair()
-        val publicKey = keypair.public as DSAPublicKey
-        val privateKey = keypair.private as DSAPrivateKey
-
-        val dsaParams: DSAParams = privateKey.params
-        val pPrime: BigInteger = dsaParams.p
-        val qSubPrime: BigInteger = dsaParams.q
-        val gBase: BigInteger = dsaParams.g
-        val xPrivateKey: BigInteger = privateKey.x
-        val yPublicKey: BigInteger = publicKey.y
-
-        val keyFactory = KeyFactory.getInstance("DSA")
-
-        return KeyPair(
-            keyFactory.generatePublic(
-                DSAPublicKeySpec(yPublicKey, pPrime, qSubPrime, gBase)
-            ),
-            keyFactory.generatePrivate(
-                DSAPrivateKeySpec(xPrivateKey, pPrime, qSubPrime, gBase)
-            )
-        )
-    }
-
-    fun createDHKeys(): KeyPair {
-        val keyGen = KeyPairGenerator.getInstance("DH")
-        keyGen.initialize(KEY_LENGTH, SecureRandom())
-        return keyGen.genKeyPair()
-    }
-
     // key length must be equal to 128, 192 or 256
     // API Level >=23: Android Keystore available with AES support. Generate a random AES key using into Android Keystore.
     // To encrypt to can use AES/CBC/PKCS7Padding algorithm. It requires also a random initialization vector (IV) to encrypt your data,
@@ -163,13 +123,5 @@ object KeyService {
         val keyGen = KeyGenerator.getInstance("AES")
         keyGen.init(KEY_LENGTH_AES, SecureRandom())
         return keyGen.generateKey()
-    }
-
-    fun createECKeyPair(): KeyPair {
-        // The provider instance, not the name: the keystore writers demote BouncyCastle out of the
-        // global list around SUN-flavoured operations, and an instance resolves nothing through it.
-        val keyPairGenerator = KeyPairGenerator.getInstance("ECDH", BouncyCastleRegistry.provider)
-        keyPairGenerator.initialize(ECGenParameterSpec("brainpoolp256r1")) // secp521r1 secp256r1 brainpoolP384r1
-        return keyPairGenerator.genKeyPair()
     }
 }
