@@ -10,7 +10,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertTrue
+import kotlin.test.assertFalse
 import org.bouncycastle.crypto.agreement.X25519Agreement
 import org.bouncycastle.crypto.digests.SHA256Digest
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
@@ -26,18 +26,23 @@ class EnvelopeCodecTest {
     private val hybrid = HybridKem.generateKeyPair()
 
     @Test
-    fun dispatchesClassicalV2ByteRoundTrip() {
+    fun refusesClassicalV2AndLegacyV1() {
         val plain = "classical".encodeToByteArray()
-        val env = EnvelopeCodec.encryptClassical(plain, rsa.public)
-        val out = EnvelopeCodec.decrypt(env, rsa.private, hybridPrivate = hybrid.privateKey)
-        assertContentEquals(plain, out)
+        val v2 = CryptoEnvelope.encrypt(plain, rsa.public)
+        val v1 = CryptoEnvelope.encryptLegacyV1ForTest(plain, rsa.public)
+
+        for (envelope in listOf(v2, v1)) {
+            assertContentEquals(plain, CryptoEnvelope.decrypt(envelope, rsa.private))
+            assertFalse(EnvelopeCodec.hasHybridHeader(envelope))
+            assertFailsWith<IllegalArgumentException> { EnvelopeCodec.decrypt(envelope, hybrid.privateKey) }
+        }
     }
 
     @Test
     fun dispatchesHybridV3ByteRoundTrip() {
         val plain = "post-quantum".encodeToByteArray()
         val env = EnvelopeCodec.encryptHybrid(plain, hybrid.publicKey)
-        val out = EnvelopeCodec.decrypt(env, rsa.private, hybridPrivate = hybrid.privateKey)
+        val out = EnvelopeCodec.decrypt(env, hybrid.privateKey)
         assertContentEquals(plain, out)
     }
 
@@ -49,7 +54,7 @@ class EnvelopeCodecTest {
         val env = EnvelopeCodec.encryptHybrid(plain, hybrid.publicKey, signer)
 
         assertEquals(4, env[5], "suite = signed hybrid")
-        assertContentEquals(plain, EnvelopeCodec.decrypt(env, rsa.private, hybridPrivate = hybrid.privateKey))
+        assertContentEquals(plain, EnvelopeCodec.decrypt(env, hybrid.privateKey))
     }
 
     @Test
@@ -62,7 +67,7 @@ class EnvelopeCodecTest {
 
         env[env.lastIndex] = (env.last().toInt() xor 0x01).toByte()
 
-        assertFailsWith<AEADBadTagException> { EnvelopeCodec.decrypt(env, rsa.private, hybridPrivate = hybrid.privateKey) }
+        assertFailsWith<AEADBadTagException> { EnvelopeCodec.decrypt(env, hybrid.privateKey) }
     }
 
     @Test
@@ -76,7 +81,7 @@ class EnvelopeCodecTest {
         val embeddedPublicKeyCipherOffset = headerLen + 12 + 2 + 3_309 + 2
         env[embeddedPublicKeyCipherOffset] = (env[embeddedPublicKeyCipherOffset].toInt() xor 0x01).toByte()
 
-        assertFailsWith<AEADBadTagException> { EnvelopeCodec.decrypt(env, rsa.private, hybridPrivate = hybrid.privateKey) }
+        assertFailsWith<AEADBadTagException> { EnvelopeCodec.decrypt(env, hybrid.privateKey) }
     }
 
     @Test
@@ -91,12 +96,6 @@ class EnvelopeCodecTest {
         assertFailsWith<IllegalArgumentException> {
             EnvelopeCodec.decrypt(env, hybrid.privateKey, MlDsa.generateKeyPair().publicKey)
         }
-    }
-
-    @Test
-    fun hybridEnvelopeWithoutHybridKeyThrows() {
-        val env = EnvelopeCodec.encryptHybrid("x".encodeToByteArray(), hybrid.publicKey)
-        assertFailsWith<IllegalStateException> { EnvelopeCodec.decrypt(env, rsa.private, hybridPrivate = null) }
     }
 
     @Test
@@ -124,14 +123,6 @@ class EnvelopeCodecTest {
         assertFailsWith<IllegalArgumentException> {
             EnvelopeCodec.decrypt(v3, hybrid.privateKey, expectedSender.publicKey)
         }
-    }
-
-    @Test
-    fun legacyClassicalStillDecryptsViaCodec() {
-        val plain = "legacy vault".encodeToByteArray()
-        val v1 = CryptoEnvelope.encryptLegacyV1ForTest(plain, rsa.public)
-        assertTrue(v1[0] != 0x50.toByte() || v1[1] != 0x4D.toByte())
-        assertContentEquals(plain, EnvelopeCodec.decrypt(v1, rsa.private, hybridPrivate = null))
     }
 
     // ------------------------------------------------------------ decryptSignedHybrid (strict v4)
@@ -175,7 +166,7 @@ class EnvelopeCodecTest {
 
     @Test
     fun decryptSignedHybrid_rejectsAClassicalV2Envelope() {
-        val v2 = EnvelopeCodec.encryptClassical("classical".encodeToByteArray(), rsa.public)
+        val v2 = CryptoEnvelope.encrypt("classical".encodeToByteArray(), rsa.public)
         assertFailsWith<IllegalArgumentException> {
             EnvelopeCodec.decryptSignedHybrid(v2, hybrid.privateKey, MlDsa.generateKeyPair().publicKey)
         }

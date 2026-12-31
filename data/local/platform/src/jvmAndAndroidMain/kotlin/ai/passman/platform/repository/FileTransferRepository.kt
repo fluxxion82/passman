@@ -88,10 +88,10 @@ import java.security.Key
  *
  * ## Wire format and at-rest format are separate decisions
  *
- * What arrives on the wire may be classical (v2), hybrid (v3) or signed hybrid (v4) — which of
- * those the *sender's pairing* permits is decided per authenticated caller in
- * [InboundSyncPolicy.decryptInbound], keyed on the SPKI pin the k2k server threads through to every
- * upload and sync-pull handler.
+ * What arrives on the wire may be hybrid (v3) or signed hybrid (v4) — which of those the *sender's
+ * pairing* permits is decided per authenticated caller in [InboundSyncPolicy.decryptInbound], keyed on
+ * the SPKI pin the k2k server threads through to every upload and sync-pull handler. RSA envelopes are
+ * refused for every pairing.
  * What is *stored* afterwards is always a suite-5 vault sealed under this device's own session key. Re-sealing an inbound payload under RSA, which is
  * what this used to do, silently dragged a migrated account back onto the wrapping the vault
  * migration exists to remove: one sync and the vault was RSA-wrapped again, with a

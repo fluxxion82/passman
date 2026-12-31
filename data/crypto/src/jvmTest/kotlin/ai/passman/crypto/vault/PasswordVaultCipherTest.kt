@@ -3,7 +3,6 @@ package ai.passman.crypto.vault
 import ai.passman.crypto.CryptoEnvelope
 import ai.passman.crypto.CryptoKey
 import ai.passman.crypto.CryptoService
-import ai.passman.crypto.EnvelopeCodec
 import ai.passman.crypto.JvmCryptoService
 import ai.passman.crypto.ProviderOrder
 import ai.passman.crypto.TestRsaKeys
@@ -155,7 +154,7 @@ class PasswordVaultCipherTest {
 
     @Test
     fun writesOnlySuiteFive() {
-        // Suites 2 (RSA-OAEP+GCM), 3 (hybrid) and 4 (signed hybrid) are already taken by EnvelopeCodec.
+        // Suites 2 (RSA-OAEP+GCM), 3 (hybrid) and 4 (signed hybrid) are already taken by CryptoEnvelope and EnvelopeCodec.
         // Writing any of them here would hand a vault to a decoder that expects a wrapped key it does
         // not have. Empty and large payloads both, since the suite byte is fixed either way.
         for (size in intArrayOf(0, 1, 4096)) {
@@ -165,12 +164,12 @@ class PasswordVaultCipherTest {
     }
 
     @Test
-    fun envelopeCodecRejectsASuiteFiveEnvelopeRatherThanMisreadingIt() {
+    fun cryptoEnvelopeRejectsASuiteFiveEnvelopeRatherThanMisreadingIt() {
         // The vault envelope shares "PMNV" with the v2/v3/v4 family, so the existing dispatch must
         // refuse suite 5 outright rather than parse its root-wrap nonce as an RSA wrapped-key length.
         val envelope = cipher.encryptVault("x".encodeToByteArray(), sessionKey())
         val error = assertFailsWith<IllegalArgumentException> {
-            EnvelopeCodec.decrypt(envelope, rsa.private, hybridPrivate = null)
+            CryptoEnvelope.decrypt(envelope, rsa.private)
         }
         assertTrue(error.message!!.contains("suite"), "message was: ${error.message}")
     }

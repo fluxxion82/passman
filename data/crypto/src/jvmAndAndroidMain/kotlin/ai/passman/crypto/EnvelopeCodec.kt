@@ -1,12 +1,9 @@
 package ai.passman.crypto
 
-import java.security.Key
-
 /**
- * Single entry point for the versioned envelope family. Encryption picks the suite; decryption
- * dispatches on the envelope's own suite byte, so a receiver transparently handles legacy v1, the
- * classical v2 (RSA-OAEP + AES-GCM), post-quantum v3 (hybrid X25519+ML-KEM), and signed v4
- * (hybrid X25519+ML-KEM + ML-DSA-65) formats.
+ * The hybrid envelopes that sync uses: v3 (X25519+ML-KEM) and signed v4 (the same plus ML-DSA-65).
+ * The older RSA formats, legacy v1 and v2, are refused here. Only [CryptoEnvelope] still reads them,
+ * for vaults already on this device.
  *
  * The hybrid public key is exchanged on the wire as `x25519(32) | mlkemLen(2,BE) | mlkem`.
  */
@@ -26,29 +23,12 @@ object EnvelopeCodec {
         signer: MlDsa.KeyPair? = null,
     ): ByteArray = HybridKem.encrypt(plain, recipient, signer)
 
-    /** Classical encryption to an RSA public key (suite v2). */
-    fun encryptClassical(plain: ByteArray, rsaPublicKey: Key): ByteArray =
-        CryptoEnvelope.encrypt(plain, rsaPublicKey)
-
     /** Checks the hybrid header before the caller obtains a recipient key. */
     fun hasHybridHeader(bytes: ByteArray, requireSignature: Boolean = false): Boolean =
         isHybrid(bytes) &&
             bytes[VERSION_OFFSET] == VERSION &&
             (!requireSignature || bytes[SUITE_OFFSET] == SUITE_SIGNED_HYBRID) &&
             hasCompleteHybridHeader(bytes)
-
-    /**
-     * Decrypt any supported envelope. [rsaPrivate] handles legacy v1 + classical v2; [hybridPrivate]
-     * (may be null when the device has no hybrid key yet) handles post-quantum v3. Throws if a v3
-     * envelope arrives without a hybrid private key. v4 verifies its embedded ML-DSA sender key.
-     */
-    fun decrypt(bytes: ByteArray, rsaPrivate: Key, hybridPrivate: HybridKem.HybridPrivateKey?): ByteArray =
-        if (isHybrid(bytes)) {
-            val priv = hybridPrivate ?: throw IllegalStateException("hybrid (v3) envelope but no hybrid private key")
-            HybridKem.decrypt(bytes, priv)
-        } else {
-            CryptoEnvelope.decrypt(bytes, rsaPrivate)
-        }
 
     /**
      * Decrypt a v3/v4 hybrid envelope, including v4 ML-DSA sender-signature verification. A non-null
