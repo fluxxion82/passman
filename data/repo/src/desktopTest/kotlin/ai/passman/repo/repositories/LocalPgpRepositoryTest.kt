@@ -1352,6 +1352,59 @@ class LocalPgpRepositoryTest {
     }
 
     @Test
+    fun encryption_refusesOnlyMlKemWhenTheSelectedFileIsReadableButTheKeyFolderCannotBeListed() = runBlocking {
+        val classical = publicRingFile.copyTo(File(pgpUserDir, "classical.asc"))
+        saveWithMlKemSubkey("key", publicRing, secretRing)
+        secretRingFile.writeBytes(secretRing.encoded)
+        val recipient = publicRingFile.ref(publicRing.publicKey)
+        val published = publicRingFile.readBytes()
+        try {
+            // Keep directory traversal so the selected files can still be opened by name.
+            if (!pgpUserDir.setReadable(false, false) || pgpUserDir.listFiles() != null) return@runBlocking
+            assertContentEquals(published, publicRingFile.readBytes())
+            val error = assertIs<Outcome.Error>(repository.encryptPgpMessage("message", recipient))
+            assertEquals(PgpFailure.EncryptFailure, error.cause)
+            assertEquals(
+                "Could not read the PGP key folder. It may hold the secret key of this recipient, so nothing was encrypted.",
+                error.message,
+            )
+            assertRecipient(encryptTo(classical.ref(publicRing.publicKey)), originalSubkey().publicKey)
+        } finally {
+            pgpUserDir.setReadable(true, true)
+        }
+    }
+
+    @Test
+    fun encryption_refusesAStaleMlKemSubkeyWhenTheSecretRingFileIsEmpty() = runBlocking {
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        publicRingFile.copyTo(File(pgpUserDir, "zzz_public.asc"))
+        val recipient = publicRingFile.ref(publicRing.publicKey)
+        val pair = repository.getKeys().single()
+        assertIs<Outcome.Success<Unit>>(
+            repository.modifySubKey(pair, "test-password", added.keyID.toString(), SubKeyAction.REMOVE),
+        )
+        assertRecipient(encryptTo(recipient), originalSubkey().publicKey)
+        secretRingFile.writeText("")
+
+        assertEncryptionRefused(repository.encryptPgpMessage("message", recipient), secretRingFile)
+    }
+
+    @Test
+    fun encryption_andPrivateExportIgnoreUnrelatedEmptyFiles() = runBlocking {
+        val empty = File(pgpUserDir, "empty.asc").apply { writeText("") }
+        File(pgpUserDir, "empty_public_ring.asc").writeText("")
+        assertTrue(privateExport().unreadableFiles.isEmpty())
+
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        check(secretRingFile.delete())
+        val recipient = publicRingFile.ref(publicRing.publicKey)
+        assertRecipient(encryptTo(recipient), added)
+
+        empty.copyTo(secretRingFile)
+        assertEncryptionRefused(repository.encryptPgpMessage("message", recipient), secretRingFile)
+    }
+
+    @Test
     fun encryption_neverPublishesASubkeyFromASecretFileOrReusesARemovedSecret() = runBlocking {
         val added = saveWithMlKemSubkey("key", publicRing, secretRing)
         val recipient = publicRingFile.ref(publicRing.publicKey)
@@ -2144,6 +2197,16 @@ class LocalPgpRepositoryTest {
         } finally {
             newer.setReadable(true, true)
         }
+    }
+
+    @Test
+    fun getSecretKeyPath_warnsAboutAnEmptySecretRingFileBesideAHealthyCopy() = runBlocking {
+        val healthy = secretRingFile.copyTo(File(pgpUserDir, "backup.asc"))
+        secretRingFile.writeText("")
+
+        val result = privateExport()
+        assertSecretExport(File(result.path), healthy)
+        assertEquals(listOf(secretRingFile.name), result.unreadableFiles)
     }
 
     @Test

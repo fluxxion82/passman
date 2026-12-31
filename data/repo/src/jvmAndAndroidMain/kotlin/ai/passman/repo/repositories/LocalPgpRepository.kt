@@ -369,6 +369,7 @@ internal class LocalPgpRepository(
     }
 
     private fun File.keyBytes() = catchingCancellable { readBytes() }.getOrNull()
+        ?.takeUnless { it.isEmpty() && name.endsWith(SECRET_RING_SUFFIX) }
 
     private fun keyInventory(bytes: ByteArray?, keyId: Long? = null) =
         bytes?.let { catchingCancellable { inspectKeyFileForExport(it, keyId) }.getOrNull() }
@@ -466,12 +467,14 @@ internal class LocalPgpRepository(
      * it would be worse than noise — the first-in-name-order dedup could hand out a path that
      * is about to vanish.
      */
-    private fun keyFiles(userName: String): List<File> =
+    private fun listKeyFiles(userName: String): List<File>? =
         File("$pgpDir$userName")
             .listFiles { file ->
                 file.isFile && !file.name.endsWith(DirectoryBundler.TEMP_FILE_SUFFIX)
             }
-            ?.sortedBy { it.name }.orEmpty()
+            ?.sortedBy { it.name }
+
+    private fun keyFiles(userName: String): List<File> = listKeyFiles(userName).orEmpty()
 
     /**
      * Top-level key entries in the user's key directory, in file-name order so callers that dedup by
@@ -795,8 +798,9 @@ internal class LocalPgpRepository(
         val publicRings = mutableListOf<PGPPublicKeyRing>()
         val secretCertificates = mutableListOf<PGPPublicKeyRing>()
         var secretFingerprints: Set<String>? = null
-        var unreadableSecretFile: String? = null
-        for (file in keyFiles(userName)) {
+        val files = catchingCancellable { listKeyFiles(userName) }.getOrNull()
+        var unreadableSecretFile = if (files == null) "the PGP key folder" else null
+        for (file in files.orEmpty()) {
             val bytes = file.keyBytes()
             val sources = bytes?.let { catchingCancellable { PgpKeys.readCertificateSources(it) }.getOrNull() }
             val matching = mutableListOf<PGPSecretKeyRing>()
