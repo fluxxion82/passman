@@ -84,7 +84,7 @@ class QrPairingSessionTest {
     }
 
     @Test
-    fun `a push with no proof at all falls back to the manual compare`() = runTest {
+    fun `a push with no proof at all arms nothing and reports the failure`() = runTest {
         val events = collectEvents()
         session.register(NONCE, OWNER)
 
@@ -93,6 +93,20 @@ class QrPairingSessionTest {
         val failure = assertIs<QrPairingEvent.ProofFailed>(events.single())
         assertEquals(ownBundle.safetyNumber(scannerBundle, fingerprintService), failure.safetyNumber)
         assertNull(pendingPairingState.active(OWNER))
+    }
+
+    @Test
+    fun `this device's own identity is dropped even when its proof is valid`() = runTest {
+        val events = collectEvents()
+        session.register(NONCE, OWNER)
+
+        assertFalse(session.onInboundBundle(encoded(ownBundle), proofFor(ownBundle, NONCE), REMOTE_HOST))
+
+        assertTrue(events.isEmpty())
+        assertNull(pendingPairingState.active(OWNER))
+
+        // The code is still on screen for the device it was meant for.
+        assertTrue(session.onInboundBundle(encoded(scannerBundle), proofFor(scannerBundle, NONCE), REMOTE_HOST))
     }
 
     @Test
