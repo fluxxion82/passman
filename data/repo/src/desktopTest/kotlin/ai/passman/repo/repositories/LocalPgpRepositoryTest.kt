@@ -1266,6 +1266,92 @@ class LocalPgpRepositoryTest {
     }
 
     @Test
+    fun encryption_refusesAStaleMlKemRecipientWhenItsSecretPrimaryIsDamaged() = runBlocking {
+        saveWithMlKemSubkey("key", publicRing, secretRing)
+        publicRingFile.copyTo(File(pgpUserDir, "stale.asc"))
+        publicRingFile.writeBytes(publicRing.encoded)
+        secretRingFile.writeBytes(damagedSecretPrimary(secretRing))
+        val recipient = publicRingFile.ref(publicRing.publicKey)
+        val sender = otherKeyForDeletion().generateSecretKeyRing()
+        val senderFile = File(pgpUserDir, "sender.gpg").apply { writeBytes(sender.encoded) }
+        val signer = senderFile.ref(sender.publicKey)
+        val plain = File(localDir, "message.txt").apply { writeText("message") }
+
+        assertEncryptionRefused(repository.encryptPgpMessage("message", recipient), secretRingFile)
+        assertEncryptionRefused(repository.encryptPgpFile(plain.path, recipient), secretRingFile)
+        assertEncryptionRefused(repository.signAndEncrypt("message", recipient, signer, "other-password"), secretRingFile)
+        assertEncryptionRefused(repository.signAndEncryptFile(plain.path, recipient, signer, "other-password"), secretRingFile)
+        assertTrue(File(localDir, Platform.CRYPT_OUTPUT_DIR).listFiles().isNullOrEmpty())
+        assertEquals("message", plain.readText())
+    }
+
+    private fun damagedSecretPrimary(ring: PGPSecretKeyRing): ByteArray {
+        val primary = BCPGInputStream.wrap(ring.encoded.inputStream()).readPacket() as SecretKeyPacket
+        val body = primary.encodedContents
+        // Break the S2K while leaving the public fingerprint readable.
+        body[primary.publicKeyPacket.encodedContents.size + 2] = 99
+        return keyPacket(PacketTags.SECRET_KEY, body)
+    }
+
+    private fun assertEncryptionRefused(result: Outcome<String>, file: File) {
+        val error = assertIs<Outcome.Error>(result)
+        assertEquals(PgpFailure.EncryptFailure, error.cause)
+        assertEquals(
+            "Could not read ${file.name}. It may hold the secret key of this recipient, so nothing was encrypted.",
+            error.message,
+        )
+    }
+
+    @Test
+    fun encryption_checksForAnUnidentifiedSecretAfterAPublicCertificateOnlyWhenMlKemIsUsable() = runBlocking {
+        val recipient = publicRingFile.ref(publicRing.publicKey)
+        val damaged = File(pgpUserDir, "zzz_backup.asc")
+        damaged.writeText(publicRingFile.readText() + "\n" + damagedPrivateArmor)
+        check(secretRingFile.delete())
+        assertRecipient(encryptTo(recipient), originalSubkey().publicKey)
+
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        assertRecipient(encryptTo(recipient), added)
+        val complete = secretRingFile.readBytes()
+        check(secretRingFile.delete())
+        assertEncryptionRefused(repository.encryptPgpMessage("message", recipient), damaged)
+
+        secretRingFile.writeBytes(complete)
+        val pair = repository.getKeys().single()
+        assertIs<Outcome.Success<Unit>>(
+            repository.modifySubKey(pair, "test-password", added.keyID.toString(), SubKeyAction.REVOKE),
+        )
+        check(secretRingFile.delete())
+        assertRecipient(encryptTo(recipient), originalSubkey().publicKey)
+    }
+
+    @Test
+    fun encryption_ignoresDamageToAnotherSecretButRefusesAnUnidentifiedSecret() = runBlocking {
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        val recipient = publicRingFile.ref(publicRing.publicKey)
+        secretRingFile.writeBytes(damagedSecretPrimary(otherKeyForDeletion().generateSecretKeyRing()))
+        assertRecipient(encryptTo(recipient), added)
+
+        secretRingFile.writeText(damagedPrivateArmor)
+        assertEncryptionRefused(repository.encryptPgpMessage("message", recipient), secretRingFile)
+        File(pgpUserDir, "readable.gpg").writeBytes(secretRing.encoded)
+        assertRecipient(encryptTo(recipient), originalSubkey().publicKey)
+    }
+
+    @Test
+    fun encryption_refusesMlKemWhenAnAccountFileCannotBeRead() = runBlocking {
+        saveWithMlKemSubkey("key", publicRing, secretRing)
+        val recipient = publicRingFile.ref(publicRing.publicKey)
+        secretRingFile.writeBytes(secretRing.encoded)
+        try {
+            if (!secretRingFile.setReadable(false, false) || secretRingFile.canRead()) return@runBlocking
+            assertEncryptionRefused(repository.encryptPgpMessage("message", recipient), secretRingFile)
+        } finally {
+            secretRingFile.setReadable(true, true)
+        }
+    }
+
+    @Test
     fun encryption_neverPublishesASubkeyFromASecretFileOrReusesARemovedSecret() = runBlocking {
         val added = saveWithMlKemSubkey("key", publicRing, secretRing)
         val recipient = publicRingFile.ref(publicRing.publicKey)
@@ -2098,9 +2184,34 @@ class LocalPgpRepositoryTest {
         )
     }
 
+    private val damagedPrivateArmor = "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n!!!!\n-----END PGP PRIVATE KEY BLOCK-----"
+
+    @Test
+    fun getSecretKeyPath_reportsADamagedPrivateBlockAfterAnIdentifiablePublicKey() = runBlocking {
+        val backup = File(pgpUserDir, "backup.asc")
+        val certificate = publicRingFile.readText() + "\n"
+        backup.writeText(certificate + damagedPrivateArmor)
+        val result = privateExport()
+        assertSecretExport(File(result.path), secretRingFile)
+        assertEquals(listOf(backup.name), result.unreadableFiles)
+
+        // Even the first tag may be damaged. This one decodes as a short public packet.
+        backup.writeText(certificate + damagedPrivateArmor.replace("!!!!", "xgEE"))
+        assertEquals(listOf(backup.name), privateExport().unreadableFiles)
+
+        val primary = BCPGInputStream.wrap(secretRing.encoded.inputStream()).readPacket() as SecretKeyPacket
+        val body = primary.encodedContents.apply { this[5] = UNKNOWN_ALGORITHM_ID.toByte() }
+        val armor = ByteArrayOutputStream()
+        ArmoredOutputStream(armor).use { it.write(keyPacket(PacketTags.SECRET_KEY, body)) }
+        backup.writeBytes(certificate.toByteArray() + armor.toByteArray())
+        assertTrue(privateExport().unreadableFiles.isEmpty())
+        backup.writeBytes((certificate + "Backup: ").toByteArray() + armor.toByteArray())
+        assertTrue(privateExport().unreadableFiles.isEmpty())
+    }
+
     @Test
     fun getSecretKeyPath_namesUnidentifiedSecretFilesButNotJunkOrPublicArmor() = runBlocking {
-        val damaged = "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n!!!!\n-----END PGP PRIVATE KEY BLOCK-----"
+        val damaged = damagedPrivateArmor
         File(pgpUserDir, "a.asc").writeText(damaged)
         File(pgpUserDir, "b.asc").writeText("Preamble\n   $damaged")
         File(pgpUserDir, "c.asc").writeText("Backup: $damaged")

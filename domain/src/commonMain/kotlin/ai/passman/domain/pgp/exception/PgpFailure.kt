@@ -22,7 +22,9 @@ sealed class PgpFailure : Failure.FeatureFailure() {
     data object SignatureMismatch : FeatureFailure()
     data object MessageNotSigned : FeatureFailure()
     data object NotEncryptedToKey : FeatureFailure()
-    data object WrongPassword : FeatureFailure()
+    data object WrongPassword : FeatureFailure() {
+        const val MESSAGE = "the passphrase did not unlock this key"
+    }
     data object SignFailure : FeatureFailure()
     data object SignAndEncryptFailure : FeatureFailure()
     data object DecryptAndVerifyFailure : FeatureFailure()

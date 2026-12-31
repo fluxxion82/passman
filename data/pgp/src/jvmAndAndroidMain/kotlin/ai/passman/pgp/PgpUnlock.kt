@@ -27,7 +27,7 @@ internal inline fun <T> unlocking(block: () -> T): T =
 internal fun Throwable.missingAlgorithmSupport(): Boolean =
     causes().any { it is NoSuchAlgorithmException || it is ProviderException }
 
-const val UNLOCK_FAILED_MESSAGE = "the passphrase did not unlock this key"
+const val UNLOCK_FAILED_MESSAGE = PgpFailure.WrongPassword.MESSAGE
 
 fun Throwable.toPgpOutcome(message: String, fallback: Failure): Outcome.Error {
     if (causes().any { it is WrongPassphraseException }) {
@@ -36,7 +36,7 @@ fun Throwable.toPgpOutcome(message: String, fallback: Failure): Outcome.Error {
     val problem = causes().filterIsInstance<PgpMessageException>().firstOrNull()
         ?: return Outcome.Error(message, fallback)
     val failure = when (problem) {
-        is EncryptionKeyUnavailableException -> PgpFailure.EncryptFailure
+        is EncryptionKeyUnavailableException, is UnreadableRecipientSecretException -> PgpFailure.EncryptFailure
         is SigningKeyUnavailableException -> PgpFailure.SignFailure
         is UnsupportedRecipientKeyException -> PgpFailure.UnsupportedKeyAlgorithm(problem.algorithmId)
         is UnsupportedSigningKeyException -> PgpFailure.UnsupportedKeyAlgorithm(problem.algorithmId)

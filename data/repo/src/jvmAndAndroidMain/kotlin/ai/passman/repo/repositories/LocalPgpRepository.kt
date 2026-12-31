@@ -22,7 +22,6 @@ import ai.passman.pgp.utils.SecretRingExport
 import ai.passman.pgp.utils.inspectKeyFileForDeletion
 import ai.passman.pgp.utils.inspectKeyFileForExport
 import ai.passman.pgp.utils.inspectKeyRingSupport
-import ai.passman.pgp.utils.looksLikeSecretKeyFile
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.platform.transfer.PgpTransferService
 import ai.passman.repo.Platform
@@ -369,16 +368,20 @@ internal class LocalPgpRepository(
             }
     }
 
+    private fun File.keyBytes() = catchingCancellable { readBytes() }.getOrNull()
+
+    private fun keyInventory(bytes: ByteArray?, keyId: Long? = null) =
+        bytes?.let { catchingCancellable { inspectKeyFileForExport(it, keyId) }.getOrNull() }
+
     private fun secretKeyForExport(userName: String, keyId: Long, passphrase: String): Outcome<PgpPrivateKeyExport> {
         val primaries = mutableSetOf<String>()
         val copies = mutableListOf<SecretCopy>()
         val unreadable = mutableListOf<String>()
         var refusal: Outcome.Error? = null
         for (file in keyFiles(userName)) {
-            val bytes = catchingCancellable { file.readBytes() }.getOrNull()
-            val inventory = bytes?.let { catchingCancellable { inspectKeyFileForExport(it, keyId) }.getOrNull() }
-            if (inventory == null || inventory.primaries.isEmpty()) {
-                if (bytes == null || looksLikeSecretKeyFile(bytes)) unreadable += file.name
+            val inventory = keyInventory(file.keyBytes(), keyId)
+            if (inventory == null) {
+                unreadable += file.name
                 continue
             }
             val matching = inventory.primaries.filter { it.keyId == keyId }
@@ -396,7 +399,8 @@ internal class LocalPgpRepository(
                 )
                 continue
             }
-            if (matching.count { it.secret } > inventory.secrets.count { it.packets != null }) unreadable += file.name
+            val missing = matching.count { it.secret } > inventory.secrets.count { it.packets != null }
+            if (inventory.unidentifiedSecret || missing) unreadable += file.name
             inventory.secrets.mapTo(copies) { SecretCopy(file, it) }
         }
         fun Outcome.Error.withWarnings(): Outcome.Error {
@@ -791,10 +795,12 @@ internal class LocalPgpRepository(
         val publicRings = mutableListOf<PGPPublicKeyRing>()
         val secretCertificates = mutableListOf<PGPPublicKeyRing>()
         var secretFingerprints: Set<String>? = null
+        var unreadableSecretFile: String? = null
         for (file in keyFiles(userName)) {
-            val sources = catchingCancellable { PgpKeys.readCertificateSources(file) }.getOrNull() ?: continue
+            val bytes = file.keyBytes()
+            val sources = bytes?.let { catchingCancellable { PgpKeys.readCertificateSources(it) }.getOrNull() }
             val matching = mutableListOf<PGPSecretKeyRing>()
-            for (source in sources) {
+            for (source in sources.orEmpty()) {
                 val secret = source.secret
                 if (secret == null) {
                     publicRings += source.certificate
@@ -809,10 +815,18 @@ internal class LocalPgpRepository(
             // getKeys keeps the last secret file in name order. Decryption requires a unique ring there.
             if (matching.isNotEmpty()) {
                 secretFingerprints = matching.singleOrNull()?.nonEmptyFingerprints().orEmpty()
+            } else if (secretFingerprints == null && unreadableSecretFile == null) {
+                // The certificate reader stops at the first armor boundary, even on success.
+                val inventory = keyInventory(bytes)
+                val couldHoldSecret = inventory == null || inventory.unidentifiedSecret || inventory.primaries.any {
+                    it.secret && it.fingerprint.equals(recipient.primaryFingerprint, ignoreCase = true)
+                }
+                if (couldHoldSecret) unreadableSecretFile = file.name
             }
         }
         return PgpEncryptionKeys(
             publicRings, secretCertificates, secretFingerprints, selectedPaths = listOfNotNull(recipient.path, signer?.path),
+            unreadableSecretFile = unreadableSecretFile,
         )
     }
 

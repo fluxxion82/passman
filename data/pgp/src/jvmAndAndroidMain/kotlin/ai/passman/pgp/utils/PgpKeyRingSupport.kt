@@ -307,53 +307,58 @@ class ExportKeyInventory internal constructor(
     val primaries: List<DeletionKeyInventory.Primary>,
     val secrets: List<SecretRingExport>,
     val unsupportedAlgorithm: Int?,
+    val unidentifiedSecret: Boolean,
+)
+
+private data class ExportBlock(
+    val packets: ByteArray,
+    val intact: Boolean,
+    val privateArmor: Boolean = false,
+    val embedded: Boolean = false,
 )
 
 /** A damaged primary may leave only an armor header or the first packet tag. */
-fun looksLikeSecretKeyFile(bytes: ByteArray): Boolean {
+private fun startsWithSecretPacket(bytes: ByteArray): Boolean {
     val header = bytes.firstOrNull()?.toInt() ?: return false
-    if (header and 0x80 != 0) {
-        val tag = packetTag(header)
-        if (tag == TAG_SECRET_KEY || tag == TAG_SECRET_SUBKEY) return !hasUnsupportedSecretPrimary(bytes)
-    }
-    val text = bytes.toString(Charsets.ISO_8859_1)
-    val first = Regex("-----BEGIN [^\\r\\n-]*PRIVATE KEY BLOCK-----").find(text) ?: return false
-    return armoredBlocks(bytes, text, first).any { (packets, intact) ->
-        !intact || !hasUnsupportedSecretPrimary(packets)
-    }
+    if (header and 0x80 == 0) return false
+    val tag = packetTag(header)
+    return tag == TAG_SECRET_KEY || tag == TAG_SECRET_SUBKEY
 }
 
 // A complete primary of another version or algorithm cannot be a copy of the selected key.
-private fun hasUnsupportedSecretPrimary(packets: ByteArray): Boolean {
-    val reader = PacketReader(packets)
-    try {
-        while (true) {
-            val packet = reader.next() as? PacketRead.Packet ?: return false
-            if (packet.tag == PacketTags.MARKER || packet.tag == PacketTags.PADDING) continue
-            if (packet.tag != TAG_SECRET_KEY || packet.body.size <= ALGORITHM_OFFSET_V4) return false
-            val version = packet.version ?: return false
-            if (version !in 2..6) return true
-            val algorithm = packet.algorithmId() ?: return false
-            return !packet.supports(algorithm, version)
-        }
-    } catch (_: EOFException) {
-        return false
-    }
+private fun PacketRead.Packet.isUnsupportedSecretPrimary(): Boolean {
+    if (tag != TAG_SECRET_KEY || truncated || body.size <= ALGORITHM_OFFSET_V4) return false
+    val keyVersion = version ?: return false
+    if (keyVersion !in 2..6) return true
+    val algorithm = algorithmId() ?: return false
+    return !supports(algorithm, keyVersion)
 }
 
-fun inspectKeyFileForExport(bytes: ByteArray, keyId: Long): ExportKeyInventory {
+/** Omit [keyId] to inspect identities and damage without preparing an export. */
+fun inspectKeyFileForExport(bytes: ByteArray, keyId: Long? = null): ExportKeyInventory {
     val primaries = mutableListOf<DeletionKeyInventory.Primary>()
     val secrets = mutableListOf<SecretRingExport>()
     var unsupported: Int? = null
-    for ((block, intact) in exportBlocks(bytes)) {
+    var unidentifiedSecret = false
+    for ((block, intact, privateArmor, embedded) in exportBlocks(bytes)) {
+        var identifiedBlock = false
         for (range in keyRingRanges(block, forExport = true)) {
             val packets = block.copyOfRange(range.first, range.last + 1)
             // Recover the identity even when the secret material or a later packet is damaged.
             val reader = PacketReader(packets)
-            reader.next(recoverTruncatedPrimary = true)
+            val first = reader.next(recoverTruncatedPrimary = true) as PacketRead.Packet
             val owners = mutableListOf<DeletionKeyInventory.Primary>()
             scanDeletionPackets(packets.copyOfRange(0, reader.position), owners)
-            val primary = owners.singleOrNull() ?: continue
+            val primary = owners.singleOrNull()
+            if (primary == null) {
+                if (intact && first.isUnsupportedSecretPrimary()) {
+                    identifiedBlock = true
+                } else if (first.tag == TAG_SECRET_KEY) {
+                    unidentifiedSecret = true
+                }
+                continue
+            }
+            identifiedBlock = true
             primaries += primary
             if (primary.keyId != keyId || !primary.secret) continue
 
@@ -363,7 +368,7 @@ fun inspectKeyFileForExport(bytes: ByteArray, keyId: Long): ExportKeyInventory {
                 continue
             }
             val export = try {
-                if (intact && support == PgpKeyRingSupport.Supported) secretRingForExport(packets) else null
+                if (intact && !embedded && support == PgpKeyRingSupport.Supported) secretRingForExport(packets) else null
             } catch (_: Exception) {
                 null
             }
@@ -376,23 +381,23 @@ fun inspectKeyFileForExport(bytes: ByteArray, keyId: Long): ExportKeyInventory {
             }
             if (candidate.ring.publicKey.fingerprint.toHexString() == primary.fingerprint) secrets += candidate
         }
+        if (!identifiedBlock && (privateArmor || startsWithSecretPacket(block))) unidentifiedSecret = true
     }
-    return ExportKeyInventory(primaries, secrets, unsupported)
+    return ExportKeyInventory(primaries, secrets, unsupported, unidentifiedSecret)
 }
 
 // When armor is present, nothing outside its blocks is a source of export packets.
-private fun exportBlocks(bytes: ByteArray): Sequence<Pair<ByteArray, Boolean>> {
+private fun exportBlocks(bytes: ByteArray): Sequence<ExportBlock> = sequence {
     if (bytes.firstOrNull()?.toInt()?.and(0x80) == 0x80) {
-        return sequenceOf(bytes to true)
+        yield(ExportBlock(bytes, intact = true))
+        return@sequence
     }
     val text = bytes.toString(Charsets.ISO_8859_1)
-    val first = Regex("(?m)^-----BEGIN [^\\r\\n]*").find(text)
-        ?: return sequenceOf(decodeArmor(bytes, 0, bytes.size, headerless = true))
-    return armoredBlocks(bytes, text, first)
-}
-
-private fun armoredBlocks(bytes: ByteArray, text: String, first: MatchResult): Sequence<Pair<ByteArray, Boolean>> = sequence {
-    var header: MatchResult? = first
+    var header = Regex("(?m)^-----BEGIN [^\\r\\n]*|-----BEGIN [^\\r\\n-]*PRIVATE KEY BLOCK-----").find(text)
+    if (header == null) {
+        val (packets, intact) = decodeArmor(bytes, 0, bytes.size, headerless = true)
+        yield(ExportBlock(packets, intact))
+    }
     while (header != null) {
         val next = header.next()
         val end = next?.range?.first ?: bytes.size
@@ -400,7 +405,11 @@ private fun armoredBlocks(bytes: ByteArray, text: String, first: MatchResult): S
         val footer = header.value.trimEnd().replaceFirst("-----BEGIN ", "-----END ")
         val boundary = text.substring(header.range.last + 1, end).lineSequence()
             .firstOrNull { it.trimStart().startsWith('-') }
-        yield(packets to (intact && boundary?.trim() == footer))
+        // A header in loose text can warn about damage but cannot make a ring exportable.
+        val start = header.range.first
+        val lineStart = start == 0 || text[start - 1] == '\n' || text[start - 1] == '\r'
+        val privateArmor = "PRIVATE KEY BLOCK-----" in header.value
+        yield(ExportBlock(packets, intact && boundary?.trim() == footer, privateArmor, embedded = !lineStart))
         header = next
     }
 }

@@ -33,7 +33,12 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -91,9 +96,9 @@ class DesktopSecretExportsTest {
         val request = ShareFileRequest(copy.path, "Alice", ShareFileKind.PrivateKey)
         val saved = File(root, "saved.asc")
         stage(copy)
-        assertTrue(service.saveFile(request) { name, _ ->
+        assertTrue(service.saveFile(request) { suggested, _ ->
             assertTrue(copy.exists())
-            assertEquals(copy.name, name)
+            assertEquals(File(copy.name), suggested)
             saved
         })
         assertFalse(copy.exists())
@@ -103,7 +108,7 @@ class DesktopSecretExportsTest {
         }
         stage(copy)
         saved.writeText("previous backup")
-        assertTrue(service.saveFile(request) { _, _ -> saved })
+        assertTrue(service.saveFile(request, confirmReplace = { true }) { _, _ -> saved })
         assertEquals("protected copy", saved.readText())
         assertFalse(copy.exists())
 
@@ -111,9 +116,182 @@ class DesktopSecretExportsTest {
         assertTrue(service.saveFile(request) { _, _ -> null })
         assertFalse(copy.exists())
         stage(copy)
-        assertFalse(service.saveFile(request) { _, _ -> copy })
+        assertLocationRefused(service, request, copy)
         assertFalse(copy.exists())
         assertTrue(saved.exists())
+    }
+
+    private suspend fun assertLocationRefused(service: DesktopSettingsService, request: ShareFileRequest, target: File) {
+        val suggestions = mutableListOf<File>()
+        val messages = mutableListOf<String>()
+        assertTrue(service.saveFile(request, reportInvalid = { messages += it }) { suggested, _ ->
+            suggestions += suggested
+            if (suggestions.size == 1) target else null
+        })
+        assertEquals(listOf(File(File(request.filePath).name), target), suggestions)
+        assertEquals(
+            listOf("Choose a location outside Passman's data folder to avoid overwriting app files."),
+            messages,
+        )
+    }
+
+    @Test
+    fun saveFile_decliningReplacementKeepsThePrivateCopyForAnotherName() = runTest {
+        stage(copy)
+        val request = ShareFileRequest(copy.path, "Alice", ShareFileKind.PrivateKey)
+        val folder = File(root, "backup").apply { mkdirs() }
+        val existing = File(folder, "previous.asc").apply { writeText("original") }
+        val saved = File(folder, "new.asc")
+        val suggestions = mutableListOf<File>()
+        val asked = mutableListOf<File>()
+
+        assertTrue(settings().saveFile(request, confirmReplace = {
+            asked += it
+            false
+        }) { suggested, _ ->
+            assertTrue(copy.exists())
+            suggestions += suggested
+            if (suggestions.size == 1) existing else saved
+        })
+
+        assertEquals(listOf(File(copy.name), existing), suggestions)
+        assertEquals(listOf(existing), asked)
+        assertEquals("original", existing.readText())
+        assertEquals("protected copy", saved.readText())
+        assertFalse(copy.exists())
+    }
+
+    @Test
+    fun saveFile_retriesAnInvalidLocationWithTheLastFolderAndName() = runTest {
+        stage(copy)
+        val request = ShareFileRequest(copy.path, "Alice", ShareFileKind.PrivateKey)
+        val invalid = File(data, "collection.asc").apply { writeText("original") }
+        val saved = File(root, "saved.asc")
+        val suggestions = mutableListOf<File>()
+        val messages = mutableListOf<String>()
+
+        assertTrue(settings().saveFile(request, reportInvalid = { messages += it }) { suggested, _ ->
+            assertTrue(copy.exists())
+            suggestions += suggested
+            if (suggestions.size == 1) invalid else saved
+        })
+
+        assertEquals(listOf(File(copy.name), invalid), suggestions)
+        assertTrue(messages.single().contains("outside Passman's data folder"))
+        assertEquals("original", invalid.readText())
+        assertEquals("protected copy", saved.readText())
+        assertFalse(copy.exists())
+    }
+
+    @Test
+    fun saveFile_cancellingDuringReplacementIgnoresALateYesAndDiscardsThePrivateCopy() = runTest {
+        stage(copy)
+        val request = ShareFileRequest(copy.path, "Alice", ShareFileKind.PrivateKey)
+        val existing = File(root, "backup.asc").apply { writeText("original") }
+        val asking = CompletableDeferred<Unit>()
+        val service = settings()
+        var choices = 0
+        val job = launch {
+            service.saveFile(request, confirmReplace = {
+                asking.complete(Unit)
+                try {
+                    awaitCancellation()
+                } catch (_: CancellationException) {
+                    true
+                }
+            }) { _, _ ->
+                choices++
+                existing
+            }
+        }
+        asking.await()
+        assertTrue(copy.exists())
+        job.cancelAndJoin()
+
+        assertEquals(1, choices)
+        assertEquals("original", existing.readText())
+        assertFalse(copy.exists())
+    }
+
+    @Test
+    fun saveFile_asksBeforeReplacingAnExistingFileBehindAMissingParentAndDotDot() = runTest {
+        stage(copy)
+        val request = ShareFileRequest(copy.path, "Alice", ShareFileKind.PrivateKey)
+        val existing = File(root, "key.asc").apply { writeText("previous backup") }
+        val typed = File(root, "missing/../key.asc")
+        assertFalse(typed.exists())
+        val asked = mutableListOf<File>()
+        val suggestions = mutableListOf<File>()
+
+        assertTrue(settings().saveFile(request, confirmReplace = {
+            asked += it
+            false
+        }) { suggested, _ ->
+            assertTrue(copy.exists())
+            suggestions += suggested
+            if (suggestions.size == 1) typed else null
+        })
+
+        assertEquals(listOf(File(copy.name), typed), suggestions)
+        assertEquals(listOf(existing), asked)
+        assertEquals("previous backup", existing.readText())
+        assertFalse(File(root, "missing").exists())
+        assertFalse(copy.exists())
+    }
+
+    @Test
+    fun saveFile_writesToTheConfirmedLinkTargetEvenIfTheLinkChanges() = runTest {
+        if (!Files.getFileStore(root.toPath()).supportsFileAttributeView("posix")) return@runTest
+        stage(public)
+        val request = ShareFileRequest(public.path, "Alice", ShareFileKind.PublicKeyOnly)
+        val existing = File(root, "key.asc").apply { writeText("original") }
+        val other = File(root, "other.asc").apply { writeText("unrelated") }
+        val link = Files.createSymbolicLink(File(root, "alias.asc").toPath(), existing.toPath())
+        val asked = mutableListOf<File>()
+
+        assertTrue(settings().saveFile(request, confirmReplace = { target ->
+            asked += target
+            Files.delete(link)
+            Files.createSymbolicLink(link, other.toPath())
+            true
+        }) { _, _ -> link.toFile() })
+
+        assertEquals(listOf(existing), asked)
+        assertEquals(public.readText(), existing.readText())
+        assertEquals("unrelated", other.readText())
+        assertTrue(Files.isSymbolicLink(link))
+    }
+
+    @Test
+    fun saveFile_writesANewNameWithoutAReplaceQuestion() = runTest {
+        stage(public)
+        val request = ShareFileRequest(public.path, "Alice", ShareFileKind.PublicKeyOnly)
+        val saved = File(root, "new.asc")
+        assertTrue(settings().saveFile(request, confirmReplace = { error("unexpected replacement") }) { _, _ -> saved })
+        assertEquals(public.readText(), saved.readText())
+    }
+
+    @Test
+    fun saveFile_checksTheResolvedDirectoryAndNeverReplacesItWithAFile() = runTest {
+        stage(public)
+        val request = ShareFileRequest(public.path, "Alice", ShareFileKind.PublicKeyOnly)
+        val directory = File(root, "backup").apply { mkdirs() }
+        val asked = mutableListOf<File>()
+        val messages = mutableListOf<String>()
+        var choices = 0
+        val result = settings().saveFile(request, confirmReplace = {
+            asked += it
+            true
+        }, reportInvalid = { messages += it }) { _, _ ->
+            if (++choices == 1) File(root, "missing/../backup") else null
+        }
+
+        assertTrue(result)
+        assertEquals(2, choices)
+        assertEquals(listOf("Choose a file name instead of a folder."), messages)
+        assertTrue(asked.isEmpty())
+        assertTrue(directory.isDirectory)
+        assertTrue(directory.listFiles()!!.isEmpty())
     }
 
     @Test
@@ -143,10 +321,8 @@ class DesktopSecretExportsTest {
             val path = assertIs<Outcome.Success<PgpPrivateKeyExport>>(result).value.path
             assertContentEquals(selected.encoded, PgpKeys.loadSecretKeyRing(path).encoded)
             val request = ShareFileRequest(path, "Alice", ShareFileKind.PrivateKey)
-            assertFalse(settings().saveFile(request) { name, _ ->
-                assertEquals("private-key-%016X.asc".format(keyId), name)
-                collection
-            })
+            assertEquals("private-key-%016X.asc".format(keyId), File(path).name)
+            assertLocationRefused(settings(), request, collection)
             assertContentEquals(original, collection.readBytes())
             assertFalse(File(path).exists())
         } finally {
@@ -168,7 +344,7 @@ class DesktopSecretExportsTest {
             for (target in targets) {
                 stage(copy)
                 val request = ShareFileRequest(copy.path, "Alice", kind)
-                assertFalse(service.saveFile(request) { _, _ -> target }, "$kind to $target")
+                assertLocationRefused(service, request, target)
                 assertEquals("original", live.readText())
             }
         }
@@ -183,10 +359,10 @@ class DesktopSecretExportsTest {
         stage(public)
         val request = ShareFileRequest(public.path, "Alice", ShareFileKind.PublicKeyOnly)
 
-        assertFalse(settings().saveFile(request) { _, _ -> File(alias, "new/backup.asc") })
+        assertLocationRefused(settings(), request, File(alias, "new/backup.asc"))
         assertFalse(File(data, "new").exists())
         val link = Files.createSymbolicLink(File(root, "nested").toPath(), File(alias, "crypt").toPath())
-        assertFalse(settings().saveFile(request) { _, _ -> link.resolve("backup.asc").toFile() })
+        assertLocationRefused(settings(), request, link.resolve("backup.asc").toFile())
         assertFalse(File(data, "crypt/backup.asc").exists())
     }
 
@@ -203,7 +379,7 @@ class DesktopSecretExportsTest {
             stage(source)
             val request = ShareFileRequest(source.path, "Alice", kind)
             val saved = File(root, "saved.asc")
-            assertTrue(service.saveFile(request) { _, _ -> saved })
+            assertTrue(service.saveFile(request, confirmReplace = { true }) { _, _ -> saved })
             assertEquals(if (isPublic) normal else ownerOnly, Files.getPosixFilePermissions(saved.toPath()), kind.name)
         }
     }
@@ -217,7 +393,7 @@ class DesktopSecretExportsTest {
         var staged: String? = null
         var permissions: String? = null
         val posix = Files.getFileStore(folder.toPath()).supportsFileAttributeView("posix")
-        val result = settings().saveFile(request, copy = { _, output ->
+        val result = settings().saveFile(request, confirmReplace = { true }, copy = { _, output ->
             output.write("partial".toByteArray())
             output.flush()
             val temp = folder.listFiles()!!.single { it != saved }

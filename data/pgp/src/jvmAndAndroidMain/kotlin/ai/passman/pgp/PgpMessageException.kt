@@ -13,6 +13,10 @@ class EncryptionKeyUnavailableException : PgpMessageException(
     "No valid encryption key is available. Check the selected key’s expiration and revocation status.",
 )
 
+class UnreadableRecipientSecretException(fileName: String) : PgpMessageException(
+    "Could not read $fileName. It may hold the secret key of this recipient, so nothing was encrypted.",
+)
+
 class SigningKeyUnavailableException : PgpMessageException("This key cannot sign.")
 
 class UnsupportedRecipientKeyException(val algorithmId: Int) : PgpMessageException(

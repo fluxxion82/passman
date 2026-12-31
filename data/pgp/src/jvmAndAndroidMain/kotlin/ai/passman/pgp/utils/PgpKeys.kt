@@ -5,6 +5,7 @@ import ai.passman.domain.pgp.model.PgpKeyRef
 import ai.passman.pgp.SelectedKeyUnavailableException
 import ai.passman.pgp.EncryptionKeyUnavailableException
 import ai.passman.pgp.SigningKeyUnavailableException
+import ai.passman.pgp.UnreadableRecipientSecretException
 import ai.passman.pgp.UnsupportedRecipientKeyException
 import ai.passman.pgp.UnsupportedSigningKeyException
 import ai.passman.pgp.unlocking
@@ -53,9 +54,10 @@ class PgpGenerationException internal constructor(override val message: String) 
 class PgpEncryptionKeys(
     val publicRings: List<PGPPublicKeyRing> = emptyList(),
     secretCertificates: List<PGPPublicKeyRing> = emptyList(),
-    // Null means we have no secret copy. An empty set means the selected copy has no usable secrets.
+    // Null means no secret copy was read. An empty set means the selected copy has no usable secrets.
     val secretFingerprints: Set<String>? = null,
     selectedPaths: List<String> = emptyList(),
+    internal val unreadableSecretFile: String? = null,
 ) {
     internal val certificates = publicRings + secretCertificates
 
@@ -225,7 +227,11 @@ object PgpKeys {
             .sortedWith(compareByDescending<PGPPublicKey> { it.creationTime }.thenBy { it.fingerprint.toHexString() })
         for (key in candidates) {
             val usage = PgpHelper.verifiedUsageNow(copies, key, signing = false, now) ?: continue
-            if (usage.agreed() and flags != 0) return key
+            if (usage.agreed() and flags == 0) continue
+            if (account.secretFingerprints == null && account.unreadableSecretFile != null) {
+                throw UnreadableRecipientSecretException(account.unreadableSecretFile)
+            }
+            return key
         }
 
         val flagless = copies.none { it.carriesKeyFlags() }
@@ -342,7 +348,7 @@ object PgpKeys {
         findSignerById(path, keyID)?.key
 
     internal fun findSignerById(path: String, keyID: Long): PgpHelper.SignerCandidate? {
-        forEachCertificate(File(path)) { ring, _ ->
+        forEachCertificate(File(path).inputStream()) { ring, _ ->
             ring.publicKeys.asSequence().firstOrNull { it.keyID == keyID && !it.isRevocationOnly() }
                 ?.let { return PgpHelper.SignerCandidate(ring, it) }
         }
@@ -354,17 +360,21 @@ object PgpKeys {
     fun readCertificates(file: File): List<PGPPublicKeyRing> =
         readCertificateSources(file).map { it.certificate }
 
-    fun readCertificateSources(file: File): List<CertificateSource> = buildList {
-        forEachCertificate(file) { ring, secret -> add(CertificateSource(ring, secret)) }
+    fun readCertificateSources(file: File): List<CertificateSource> = readCertificateSources(file.inputStream())
+
+    fun readCertificateSources(bytes: ByteArray): List<CertificateSource> = readCertificateSources(bytes.inputStream())
+
+    private fun readCertificateSources(input: InputStream): List<CertificateSource> = buildList {
+        forEachCertificate(input) { ring, secret -> add(CertificateSource(ring, secret)) }
         // Some invalid files decode to an empty stream without a parser exception.
         require(isNotEmpty()) { "No OpenPGP key ring in file" }
     }
 
     private inline fun forEachCertificate(
-        file: File,
+        input: InputStream,
         visit: (PGPPublicKeyRing, PGPSecretKeyRing?) -> Unit,
     ) {
-        file.inputStream().use { raw ->
+        input.use { raw ->
             // The account listing and import inspection stop at the first armor boundary.
             val factory = PGPObjectFactory(PGPUtil.getDecoderStream(raw), JcaKeyFingerprintCalculator())
             while (true) {

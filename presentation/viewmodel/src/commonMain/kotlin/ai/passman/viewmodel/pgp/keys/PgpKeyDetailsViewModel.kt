@@ -187,7 +187,8 @@ open class PgpKeyDetailsViewModel(
                     KLogger.e { "private key export refused" }
                     userMessages.send(
                         if (outcome.cause == PgpFailure.WrongPassword) {
-                            "That passphrase did not unlock this key — private key not exported"
+                            val warning = outcome.message.substringAfter(PgpFailure.WrongPassword.MESSAGE, "")
+                            "That passphrase did not unlock this key — private key not exported$warning"
                         } else {
                             "Can't export private key: ${outcome.message}"
                         }

@@ -587,6 +587,35 @@ class PgpCryptViewModelTest {
     }
 
     @Test
+    fun `an unreadable recipient secret is reported for text and files with or without signing`() = runTest {
+        val message = "Could not read alice.asc. It may hold the secret key of this recipient, so nothing was encrypted."
+        val refusal = Outcome.Error(message, PgpFailure.EncryptFailure)
+        stubKeys(keyPair(withSecretKey = false), keyPair(withSecretKey = true, keyId = 7L))
+        coEvery { encryptPgp.invoke(any()) } returns refusal
+        coEvery { encryptAndSignPgp.invoke(any()) } returns refusal
+        for (action in listOf(CryptAction.ENCRYPT, CryptAction.ENCRYPT_AND_SIGN)) {
+            for (file in listOf(false, true)) {
+                val vm = newVm(action)
+                if (file) {
+                    vm.onTargetToggle(true)
+                    vm.onFileSelectedChanged("/input.txt")
+                } else {
+                    vm.onInputTextChanged("message")
+                }
+                if (action == CryptAction.ENCRYPT_AND_SIGN) vm.onPasswordChanged("sender-password")
+                vm.onActionClick()
+
+                assertTrue(vm.isError.value)
+                assertEquals(message, vm.errorMessage.value)
+                assertEquals("", vm.outputText.value)
+                assertNull(vm.outputFilePath.value)
+                assertNull(vm.pendingShare.value)
+            }
+        }
+        coVerify(exactly = 0) { rememberSigningKey.invoke(any()) }
+    }
+
+    @Test
     fun `failed encrypt and sign never remembers a signer`() = runTest {
         val opened = keyPair(withSecretKey = true)
         stubKeys(opened, keyPair(withSecretKey = true, keyId = 7L), openedLast = true)

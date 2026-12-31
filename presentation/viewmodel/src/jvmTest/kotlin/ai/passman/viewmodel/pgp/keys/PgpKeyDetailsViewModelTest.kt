@@ -469,6 +469,23 @@ class PgpKeyDetailsViewModelTest {
     }
 
     @Test
+    fun `a wrong export passphrase keeps the names of unchecked files`() = runTest {
+        val warning = "Could not fully check alice.asc, newer.gpg."
+        coEvery { exportPgpPrivateKey.invoke(any()) } returns
+            Outcome.Error("the passphrase did not unlock this key. $warning", PgpFailure.WrongPassword)
+        val vm = newVm()
+        vm.onExportPrivateKeyClick()
+        vm.onExportPassphraseEntered("wrong")
+
+        assertEquals(
+            "That passphrase did not unlock this key — private key not exported. $warning",
+            vm.userMessages.tryReceive().getOrNull(),
+        )
+        assertNull(vm.pendingShare.value)
+        coVerify(exactly = 0) { shareFile.invoke(any()) }
+    }
+
+    @Test
     fun `a wrong export passphrase surfaces a message and stages nothing`() = runTest {
         coEvery { exportPgpPrivateKey.invoke(any()) } returns
             Outcome.Error("the passphrase did not unlock this key", PgpFailure.WrongPassword)

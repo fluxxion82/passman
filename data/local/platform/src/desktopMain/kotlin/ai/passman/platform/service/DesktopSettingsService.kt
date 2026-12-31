@@ -21,6 +21,8 @@ import javax.swing.filechooser.FileSystemView
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
@@ -38,12 +40,28 @@ class DesktopSettingsService(
     }
 
     /** Desktop "share" is save-as: pick a destination, copy the file there. */
-    override suspend fun shareFile(request: ShareFileRequest): Boolean = saveFile(request, choose = ::chooseDestination)
+    override suspend fun shareFile(request: ShareFileRequest): Boolean = saveFile(
+        request,
+        confirmReplace = { file ->
+            showPrompt(
+                "${file.absolutePath} already exists. Replace it?",
+                "Replace file?",
+                JOptionPane.QUESTION_MESSAGE,
+                JOptionPane.YES_NO_OPTION,
+            )
+        },
+        reportInvalid = { message ->
+            showPrompt(message, "Cannot save here", JOptionPane.ERROR_MESSAGE)
+        },
+        choose = ::chooseDestination,
+    )
 
     internal suspend fun saveFile(
         request: ShareFileRequest,
         copy: (File, OutputStream) -> Unit = { source, output -> Files.copy(source.toPath(), output) },
-        choose: suspend (String, String) -> File?,
+        confirmReplace: suspend (File) -> Boolean = { false },
+        reportInvalid: suspend (String) -> Unit = {},
+        choose: suspend (File, String) -> File?,
     ): Boolean {
         val source = File(request.filePath)
         try {
@@ -51,27 +69,61 @@ class DesktopSettingsService(
                 KLogger.e { "shareFile: not a file: ${source.name}" }
                 return false
             }
-            // A cancelled chooser is the user's decision, not a failure.
-            val destination = choose(source.name, request.shareTitle) ?: return true
-            return copyFile(source, destination, request.kind, copy)
+            var suggested = File(source.name)
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                // A cancelled chooser is the user's decision, not a failure.
+                suggested = choose(suggested, request.shareTitle) ?: return true
+                val target = checkDestination(source, suggested, confirmReplace, reportInvalid) ?: continue
+                currentCoroutineContext().ensureActive()
+                return copyFile(source, target, request.kind, copy)
+            }
         } finally {
             if (request.kind == ShareFileKind.PrivateKey) SecretKeyExports(platform).discard(request.filePath)
         }
     }
 
-    private suspend fun copyFile(
+    private suspend fun checkDestination(
         source: File,
         destination: File,
+        confirmReplace: suspend (File) -> Boolean,
+        reportInvalid: suspend (String) -> Unit,
+    ): File? = withContext(Dispatchers.IO) {
+        val target: File?
+        val original: File
+        try {
+            target = outsideDataDirectory(destination)
+            original = source.canonicalFile
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            reportInvalid("Could not verify this location. Choose a different folder.")
+            return@withContext null
+        }
+        if (target == null) {
+            reportInvalid("Choose a location outside Passman's data folder to avoid overwriting app files.")
+            return@withContext null
+        }
+        if (target.isDirectory) {
+            reportInvalid("Choose a file name instead of a folder.")
+            return@withContext null
+        }
+        if (target == original) {
+            reportInvalid("Choose a different name or folder to avoid overwriting the source file.")
+            return@withContext null
+        }
+        // Save mode approves an existing file without asking.
+        if (target.exists() && !confirmReplace(target)) return@withContext null
+        target
+    }
+
+    private suspend fun copyFile(
+        source: File,
+        target: File,
         kind: ShareFileKind,
         copy: (File, OutputStream) -> Unit,
     ): Boolean {
         return runCatching {
             withContext(Dispatchers.IO) {
-                val target = outsideDataDirectory(destination) ?: return@withContext false
-                if (target == source.canonicalFile) {
-                    KLogger.e { "shareFile: destination is the source file, nothing to copy" }
-                    return@withContext false
-                }
                 if (kind == ShareFileKind.PublicKeyOnly) {
                     DurableFiles.writePublicFile(target) { output -> copy(source, output) }
                 } else {
@@ -83,7 +135,7 @@ class DesktopSettingsService(
             }
         }.getOrElse {
             if (it is CancellationException) throw it
-            KLogger.e(it) { "shareFile: failed to copy ${source.name} to ${destination.absolutePath}" }
+            KLogger.e(it) { "shareFile: failed to copy ${source.name} to ${target.absolutePath}" }
             false
         }
     }
@@ -122,12 +174,35 @@ class DesktopSettingsService(
         }
     }
 
+    private suspend fun showPrompt(
+        message: String,
+        title: String,
+        type: Int,
+        options: Int = JOptionPane.DEFAULT_OPTION,
+    ): Boolean = suspendCancellableCoroutine { continuation ->
+        EventQueue.invokeLater {
+            if (!continuation.isActive) return@invokeLater
+            val answer = runCatching {
+                val pane = JOptionPane(message, type, options)
+                val dialog = pane.createDialog(null, title)
+                continuation.invokeOnCancellation { EventQueue.invokeLater { dialog.dispose() } }
+                try {
+                    if (continuation.isActive) dialog.isVisible = true
+                    pane.value == JOptionPane.YES_OPTION
+                } finally {
+                    dialog.dispose()
+                }
+            }
+            if (continuation.isActive) continuation.resumeWith(answer)
+        }
+    }
+
     /**
      * Swing may only be touched on the AWT event thread, and the caller's dispatcher is not
      * guaranteed to be it. invokeLater + suspension works from any thread — unlike invokeAndWait,
      * which throws when the caller already IS the event thread (Compose desktop's Main).
      */
-    private suspend fun chooseDestination(fileName: String, dialogTitle: String): File? =
+    private suspend fun chooseDestination(suggested: File, dialogTitle: String): File? =
         suspendCancellableCoroutine { continuation ->
             // Written and read only on the event thread, so the handoff is race-free.
             var openChooser: JFileChooser? = null
@@ -137,38 +212,19 @@ class DesktopSettingsService(
                 EventQueue.invokeLater { openChooser?.cancelSelection() }
             }
             EventQueue.invokeLater {
+                if (!continuation.isActive) return@invokeLater
                 val chosen = runCatching {
-                    val chooser = object : JFileChooser(FileSystemView.getFileSystemView().homeDirectory) {
-                        // Save mode approves an existing file without asking.
-                        override fun approveSelection() {
-                            val file = selectedFile ?: return
-                            val target = runCatching { outsideDataDirectory(file) }
-                            if (target.getOrNull() == null) {
-                                JOptionPane.showMessageDialog(
-                                    this,
-                                    if (target.isFailure) "Could not verify this location. Choose a different folder."
-                                    else "Choose a location outside Passman's data folder to avoid overwriting app files.",
-                                    "Cannot save here",
-                                    JOptionPane.ERROR_MESSAGE,
-                                )
-                                return
-                            }
-                            if (file.exists()) {
-                                val replace = JOptionPane.showConfirmDialog(
-                                    this,
-                                    "${file.name} already exists. Replace it?",
-                                    "Replace file?",
-                                    JOptionPane.YES_NO_OPTION,
-                                )
-                                if (replace != JOptionPane.YES_OPTION) return
-                            }
-                            super.approveSelection()
-                        }
+                    val parent = suggested.parentFile
+                    val folder = when {
+                        parent == null -> FileSystemView.getFileSystemView().homeDirectory
+                        parent.isDirectory -> parent
+                        else -> parent.toPath().normalize().toFile()
                     }
+                    val chooser = JFileChooser(folder)
                     chooser.dialogTitle = dialogTitle
-                    chooser.selectedFile = File(chooser.currentDirectory, fileName)
+                    chooser.selectedFile = File(chooser.currentDirectory, suggested.name)
                     openChooser = chooser
-                    if (chooser.showSaveDialog(null) == JFileChooser.APPROVE_OPTION) {
+                    if (continuation.isActive && chooser.showSaveDialog(null) == JFileChooser.APPROVE_OPTION) {
                         chooser.selectedFile
                     } else {
                         null
