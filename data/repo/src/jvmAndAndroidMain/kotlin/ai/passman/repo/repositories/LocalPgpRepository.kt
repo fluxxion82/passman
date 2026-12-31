@@ -59,6 +59,7 @@ import kotlin.io.path.deleteRecursively
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import org.bouncycastle.bcpg.ArmoredInputStream
 import org.bouncycastle.bcpg.ArmoredOutputStream
 import org.bouncycastle.bcpg.BCPGInputStream
 import org.bouncycastle.bcpg.BCPGOutputStream
@@ -66,6 +67,7 @@ import org.bouncycastle.bcpg.ContainedPacket
 import org.bouncycastle.bcpg.PacketFormat
 import org.bouncycastle.bcpg.PacketTags
 import org.bouncycastle.bcpg.SecretKeyPacket
+import org.bouncycastle.bcpg.SymmetricKeyAlgorithmTags
 import org.bouncycastle.bcpg.sig.KeyFlags
 import org.bouncycastle.openpgp.*
 import org.bouncycastle.openpgp.operator.bc.BcPBESecretKeyDecryptorBuilder
@@ -324,40 +326,8 @@ internal class LocalPgpRepository(
         withContext(coroutinesContextFacade.io) {
             catchingCancellable {
                 val user = userPreferences.getUser() as AppUser.LoggedIn
-                if (readKeyEntries(user.userName).ambiguousId(keyId)) {
-                    return@withContext Outcome.Error("Multiple keys share this ID", PgpFailure.ExportPrivateKeyFailure)
-                }
-                val files = keyFiles(user.userName)
-                var refusedSharedFile = false
-                for (file in files) {
-                    val entries = catchingCancellable { processKeyRing(file.absolutePath, file.name) }
-                        .getOrElse { emptyList() }
-                    if (entries.none { it.key.type == PgpKeyType.Secret && it.key.keyId == keyId }) continue
-                    // The whole FILE is what leaves the app. A file that also carries other
-                    // keys (imported collection) or a genuine public ring (combined GnuPG
-                    // layout) is not this key's standalone secret ring — mirror deletePgpKey
-                    // and refuse it rather than leak whatever else it holds.
-                    if (entries.any { it.key.keyId != keyId } || entries.any { it.fromPublicRing }) {
-                        KLogger.e { "getSecretKeyPath: ${file.name} is not a standalone secret ring for the key; skipping" }
-                        refusedSharedFile = true
-                        continue
-                    }
-                    val support = supportOf(file.absolutePath)
-                    if (support is PgpKeyRingSupport.UnsupportedAlgorithm) {
-                        return@withContext Outcome.Error(
-                            "this key uses algorithm ${support.algorithmId}, which this version cannot read",
-                            PgpFailure.UnsupportedKeyAlgorithm(support.algorithmId),
-                        )
-                    }
-                    return@withContext verifyPassphraseUnlocks(file, keyId, passphrase)
-                }
-                if (refusedSharedFile) {
-                    Outcome.Error(
-                        "the secret ring shares a file with other keys or rings; refusing to export it",
-                        PgpFailure.ExportPrivateKeyFailure,
-                    )
-                } else {
-                    Outcome.Error("no secret key ring file for key", PgpFailure.ExportPrivateKeyFailure)
+                inKeyDirectory(user.userName) {
+                    secretKeyForExport(user.userName, keyId, passphrase)
                 }
             }.getOrElse {
                 KLogger.e(it) { "failed to resolve secret key path" }
@@ -365,27 +335,88 @@ internal class LocalPgpRepository(
             }
         }
 
-    /**
-     * The passphrase gate for private-key export. "No exception" is NOT proof of an unlock:
-     * BC's extractPrivateKey returns null for GNU-dummy stubs (gpg --export-secret-subkeys
-     * primaries) instead of throwing, and passes the data through untouched for keys stored
-     * without passphrase protection — under any passphrase. So the extracted key itself is
-     * required, its keyID must match, and an unprotected key is refused outright (the export
-     * contract promises passphrase-encrypted armor).
-     */
-    private fun verifyPassphraseUnlocks(file: File, keyId: Long, passphrase: String): Outcome<String> {
-        val ring = FileInputStream(file).use { stream ->
-            val factory = PGPObjectFactory(PGPUtil.getDecoderStream(stream), JcaKeyFingerprintCalculator())
-            generateSequence { factory.nextObject() }.filterIsInstance<PGPSecretKeyRing>().firstOrNull()
-        } ?: return Outcome.Error("no secret key ring in file", PgpFailure.ExportPrivateKeyFailure)
+    private class SecretCopy(val file: File, val ring: PGPSecretKeyRing, val standalone: Boolean) {
+        val fingerprints = ring.secretKeys.asSequence()
+            .filterNot { it.isPrivateKeyEmpty }
+            .map { it.fingerprint.toHexString() }
+            .toSet()
+    }
 
-        val secretKey = ring.getSecretKey(keyId)
-            ?: return Outcome.Error("secret key not present in ring", PgpFailure.ExportPrivateKeyFailure)
-        if (secretKey.s2KUsage == SecretKeyPacket.USAGE_NONE) {
-            KLogger.e { "getSecretKeyPath: ${file.name} holds an unprotected secret key; refusing to export" }
-            return Outcome.Error("secret key is not passphrase-protected", PgpFailure.ExportPrivateKeyFailure)
+    private fun secretKeyForExport(userName: String, keyId: Long, passphrase: String): Outcome<String> {
+        val primaries = mutableSetOf<String>()
+        val copies = mutableListOf<SecretCopy>()
+        for (file in keyFiles(userName)) {
+            val rings = catchingCancellable { exportRings(file) }.getOrElse {
+                KLogger.e(it) { "skipping unparseable pgp key file: ${file.name}" }
+                emptyList()
+            }
+            for (ring in rings) {
+                if (ring.publicKey.keyID != keyId || !ring.publicKey.isMasterKey) continue
+                primaries.add(ring.publicKey.fingerprint.toHexString())
+                if (primaries.size > 1) {
+                    return Outcome.Error("Multiple keys share this ID", PgpFailure.ExportPrivateKeyFailure)
+                }
+                if (ring is PGPSecretKeyRing) {
+                    copies.add(SecretCopy(file, ring, standalone = rings.size == 1 && !hasContentAfterArmor(file)))
+                }
+            }
+        }
+        if (copies.isEmpty()) {
+            return Outcome.Error("no secret key ring file for key", PgpFailure.ExportPrivateKeyFailure)
         }
 
+        // A shared file can hold the only copy of a subkey, even though it cannot leave the app.
+        val required = copies.flatMapTo(mutableSetOf<String>()) { it.fingerprints }
+        val selected = copies.firstOrNull { it.standalone && it.fingerprints == required }
+        if (selected == null) {
+            val names = copies.map { it.file.name }.distinct().joinToString()
+            val message = if (copies.none { it.standalone }) {
+                "The secret ring shares a file with other keys or rings in $names."
+            } else {
+                "No standalone file contains all secret keys and subkeys. The copies differ in $names."
+            }
+            return Outcome.Error(message, PgpFailure.ExportPrivateKeyFailure)
+        }
+
+        return when (val support = supportOf(selected.file.absolutePath)) {
+            is PgpKeyRingSupport.UnsupportedAlgorithm -> Outcome.Error(
+                "this key uses algorithm ${support.algorithmId}, which this version cannot read",
+                PgpFailure.UnsupportedKeyAlgorithm(support.algorithmId),
+            )
+            PgpKeyRingSupport.NotAKeyRing ->
+                Outcome.Error("failed to read secret key ring", PgpFailure.ExportPrivateKeyFailure)
+            PgpKeyRingSupport.Supported -> verifyPassphraseUnlocks(selected, keyId, passphrase)
+        }
+    }
+
+    private fun exportRings(file: File): List<PGPKeyRing> = file.inputStream().use { source ->
+        val input = PGPUtil.getDecoderStream(source)
+        buildList {
+            // Each armor footer ends one object factory, but the export includes the whole file.
+            do {
+                val factory = PGPObjectFactory(input, JcaKeyFingerprintCalculator())
+                while (true) {
+                    val item = factory.nextObject() ?: break
+                    if (item is PGPKeyRing) add(item)
+                }
+            } while (input is ArmoredInputStream && !input.isEndOfStream)
+        }
+    }
+
+    private fun verifyPassphraseUnlocks(copy: SecretCopy, keyId: Long, passphrase: String): Outcome<String> {
+        val file = copy.file
+        val secretKey = copy.ring.secretKey
+        for (key in copy.ring.secretKeys) {
+            if (key.isPrivateKeyEmpty) continue
+            if (key.s2KUsage == SecretKeyPacket.USAGE_NONE ||
+                key.keyEncryptionAlgorithm == SymmetricKeyAlgorithmTags.NULL
+            ) {
+                KLogger.e { "getSecretKeyPath: ${file.name} holds an unprotected secret key; refusing to export" }
+                return Outcome.Error("secret key is not passphrase-protected", PgpFailure.ExportPrivateKeyFailure)
+            }
+        }
+
+        // Bouncy Castle returns null for a GNU dummy primary even with the right passphrase.
         val privateKey = try {
             secretKey.extractPrivateKey(
                 BcPBESecretKeyDecryptorBuilder(BcPGPDigestCalculatorProvider()).build(passphrase.toCharArray())
