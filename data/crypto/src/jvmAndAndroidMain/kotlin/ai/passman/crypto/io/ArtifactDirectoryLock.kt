@@ -121,6 +121,11 @@ object ArtifactDirectoryLock {
      */
     private val states = ConcurrentHashMap<String, State>()
 
+    /** A reentrant caller must take its snapshot before switching dispatchers. */
+    fun isHeldByCurrentThread(artifactDirectory: File): Boolean =
+        states.values.any { it.monitor.isHeldByCurrentThread } &&
+            states[canonicalKey(artifactDirectory)]?.monitor?.isHeldByCurrentThread == true
+
     /**
      * Run [block] holding the lock for [artifactDirectory].
      *

@@ -453,7 +453,7 @@ class PgpKeyDetailsViewModelTest {
     @Test
     fun `export asks for the passphrase and stages a private-key share once the unlock succeeds`() = runTest {
         coEvery { exportPgpPrivateKey.invoke(ExportPgpPrivateKey.Request(42L, "hunter2")) } returns
-            Outcome.Success(PgpPrivateKeyExport("/keys/ada_secret_ring.asc"))
+            Outcome.Success(PgpPrivateKeyExport("/secret-keys/private-key-000000000000002A.asc"))
         val vm = newVm()
 
         vm.onExportPrivateKeyClick()
@@ -463,7 +463,7 @@ class PgpKeyDetailsViewModelTest {
 
         assertEquals(false, vm.exportPassphraseRequested.value)
         val staged = assertNotNull(vm.pendingShare.value).request
-        assertEquals("/keys/ada_secret_ring.asc", staged.filePath)
+        assertEquals("/secret-keys/private-key-000000000000002A.asc", staged.filePath)
         assertEquals(ShareFileKind.PrivateKey, staged.kind)
         coVerify(exactly = 0) { shareFile.invoke(any()) }
     }

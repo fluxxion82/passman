@@ -1,13 +1,19 @@
 package ai.passman.platform.service
 
+import ai.passman.crypto.io.DurableFiles
 import ai.passman.logging.KLogger
 import ai.passman.domain.settings.model.ShareFileKind
 import ai.passman.domain.settings.model.ShareFileRequest
 import ai.passman.domain.settings.service.SettingsService
 import ai.passman.repo.Platform
 import ai.passman.repo.SecretKeyExports
+import ai.passman.repo.io.SecureFiles
 import java.awt.EventQueue
 import java.io.File
+import java.io.IOException
+import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import javax.swing.JFileChooser
 import javax.swing.JOptionPane
 import javax.swing.filechooser.FileSystemView
@@ -31,10 +37,11 @@ class DesktopSettingsService(
     }
 
     /** Desktop "share" is save-as: pick a destination, copy the file there. */
-    override suspend fun shareFile(request: ShareFileRequest): Boolean = saveFile(request, ::chooseDestination)
+    override suspend fun shareFile(request: ShareFileRequest): Boolean = saveFile(request, choose = ::chooseDestination)
 
     internal suspend fun saveFile(
         request: ShareFileRequest,
+        copy: (File, OutputStream) -> Unit = { source, output -> Files.copy(source.toPath(), output) },
         choose: suspend (String, String) -> File?,
     ): Boolean {
         val source = File(request.filePath)
@@ -45,29 +52,56 @@ class DesktopSettingsService(
             }
             // A cancelled chooser is the user's decision, not a failure.
             val destination = choose(source.name, request.shareTitle) ?: return true
-            return copyFile(source, destination)
+            return copyFile(source, destination, request.kind, copy)
         } finally {
             if (request.kind == ShareFileKind.PrivateKey) SecretKeyExports(platform).discard(request.filePath)
         }
     }
 
-    private suspend fun copyFile(source: File, destination: File): Boolean {
+    private suspend fun copyFile(
+        source: File,
+        destination: File,
+        kind: ShareFileKind,
+        copy: (File, OutputStream) -> Unit,
+    ): Boolean {
         return runCatching {
             withContext(Dispatchers.IO) {
-                // copyTo(overwrite) truncates the destination first: pointed back at the source
-                // itself it would destroy the file before failing the copy.
-                if (destination.canonicalFile == source.canonicalFile) {
+                val target = outsideDataDirectory(destination) ?: return@withContext false
+                if (target == source.canonicalFile) {
                     KLogger.e { "shareFile: destination is the source file, nothing to copy" }
-                    false
-                } else {
-                    source.copyTo(destination, overwrite = true)
-                    true
+                    return@withContext false
                 }
+                DurableFiles.write(target, onTempCreated = { temp ->
+                    if (kind == ShareFileKind.PrivateKey) restrictToOwner(temp)
+                }) { output -> copy(source, output) }
+                true
             }
         }.getOrElse {
             if (it is CancellationException) throw it
             KLogger.e(it) { "shareFile: failed to copy ${source.name} to ${destination.absolutePath}" }
             false
+        }
+    }
+
+    private fun outsideDataDirectory(destination: File): File? {
+        val data = File(platform.getLocalPath()).toPath().toRealPath()
+        val path = destination.toPath().toAbsolutePath()
+        var resolved = checkNotNull(path.root)
+        // Resolve each existing link before applying ".." or appending a missing parent.
+        for (part in path) {
+            val next = resolved.resolve(part).normalize()
+            resolved = if (Files.notExists(next, NOFOLLOW_LINKS)) next else next.toRealPath()
+            if (resolved.startsWith(data)) return null
+        }
+        return resolved.toFile()
+    }
+
+    private fun restrictToOwner(file: File) {
+        try {
+            SecureFiles.ownerOnly(file)
+        } catch (failure: IOException) {
+            // A USB stick may have no permissions to set. The user chose the place, so save there anyway.
+            KLogger.w(failure) { "shareFile: could not restrict the exported key to its owner" }
         }
     }
 
@@ -90,10 +124,22 @@ class DesktopSettingsService(
                     val chooser = object : JFileChooser(FileSystemView.getFileSystemView().homeDirectory) {
                         // Save mode approves an existing file without asking.
                         override fun approveSelection() {
-                            if (selectedFile?.exists() == true) {
+                            val file = selectedFile ?: return
+                            val target = runCatching { outsideDataDirectory(file) }
+                            if (target.getOrNull() == null) {
+                                JOptionPane.showMessageDialog(
+                                    this,
+                                    if (target.isFailure) "Could not verify this location. Choose a different folder."
+                                    else "Choose a location outside Passman's data folder to avoid overwriting app files.",
+                                    "Cannot save here",
+                                    JOptionPane.ERROR_MESSAGE,
+                                )
+                                return
+                            }
+                            if (file.exists()) {
                                 val replace = JOptionPane.showConfirmDialog(
                                     this,
-                                    "${selectedFile.name} already exists. Replace it?",
+                                    "${file.name} already exists. Replace it?",
                                     "Replace file?",
                                     JOptionPane.YES_NO_OPTION,
                                 )

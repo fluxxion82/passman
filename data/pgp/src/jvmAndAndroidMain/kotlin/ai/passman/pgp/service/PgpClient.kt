@@ -332,7 +332,7 @@ class PgpClient(
         account: PgpEncryptionKeys = PgpEncryptionKeys(),
     ): Outcome<String> {
         return catchingCancellable {
-            val privateKeyIn = PgpKeys.readSecretKey(signer, account.certificates)
+            val privateKeyIn = PgpKeys.readSecretKey(signer, account)
             val publicKeyIn = PgpKeys.readPublicKey(recipient, account)
 
             Outcome.Success(
@@ -353,7 +353,7 @@ class PgpClient(
         account: PgpEncryptionKeys = PgpEncryptionKeys(),
     ): Outcome<String> {
         return catchingCancellable {
-            val privateKeyIn = PgpKeys.readSecretKey(signer, account.certificates)
+            val privateKeyIn = PgpKeys.readSecretKey(signer, account)
             val publicKeyIn = PgpKeys.readPublicKey(recipient, account)
 
             val plainFile = File(plainFilePath)

@@ -309,6 +309,16 @@ class ExportKeyInventory internal constructor(
     val unsupportedAlgorithm: Int?,
 )
 
+/** A damaged primary may leave only an armor header or the first packet tag. */
+fun looksLikeSecretKeyFile(bytes: ByteArray): Boolean {
+    val header = bytes.firstOrNull()?.toInt() ?: return false
+    if (header and 0x80 != 0) {
+        val tag = packetTag(header)
+        if (tag == TAG_SECRET_KEY || tag == TAG_SECRET_SUBKEY) return true
+    }
+    return Regex("-----BEGIN [^\\r\\n-]*PRIVATE KEY BLOCK-----").containsMatchIn(bytes.toString(Charsets.ISO_8859_1))
+}
+
 fun inspectKeyFileForExport(bytes: ByteArray, keyId: Long): ExportKeyInventory {
     val primaries = mutableListOf<DeletionKeyInventory.Primary>()
     val secrets = mutableListOf<SecretRingExport>()
@@ -433,6 +443,9 @@ private sealed interface PacketRead {
     }
 }
 
+private fun packetTag(header: Int): Int =
+    if (header and 0x40 != 0) header and 0x3F else (header shr 2) and 0x0F
+
 /**
  * A minimal OpenPGP packet-header walker: enough to find key packets and their algorithm byte,
  * and deliberately no more. It reads only headers and skips bodies wholesale, so a packet body it
@@ -453,7 +466,7 @@ private class PacketReader(private val bytes: ByteArray) {
         if (header and 0x80 == 0) throw EOFException("not a packet header")
 
         val newFormat = header and 0x40 != 0
-        val tag = if (newFormat) header and 0x3F else (header shr 2) and 0x0F
+        val tag = packetTag(header)
         val length = if (newFormat) newFormatLength() else oldFormatLength(header and 0x03)
 
         // An indeterminate or partial length runs to the end of the input, or continues in chunks

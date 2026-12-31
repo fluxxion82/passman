@@ -22,6 +22,7 @@ import ai.passman.pgp.utils.SecretRingExport
 import ai.passman.pgp.utils.inspectKeyFileForDeletion
 import ai.passman.pgp.utils.inspectKeyFileForExport
 import ai.passman.pgp.utils.inspectKeyRingSupport
+import ai.passman.pgp.utils.looksLikeSecretKeyFile
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.platform.transfer.PgpTransferService
 import ai.passman.repo.Platform
@@ -372,29 +373,36 @@ internal class LocalPgpRepository(
         val primaries = mutableSetOf<String>()
         val copies = mutableListOf<SecretCopy>()
         val unreadable = mutableListOf<String>()
+        var refusal: Outcome.Error? = null
         for (file in keyFiles(userName)) {
-            val inventory = catchingCancellable { inspectKeyFileForExport(file.readBytes(), keyId) }.getOrNull()
+            val bytes = catchingCancellable { file.readBytes() }.getOrNull()
+            val inventory = bytes?.let { catchingCancellable { inspectKeyFileForExport(it, keyId) }.getOrNull() }
             if (inventory == null || inventory.primaries.isEmpty()) {
-                KLogger.w { "Skipping unreadable key file ${file.name}" }
+                if (bytes == null || looksLikeSecretKeyFile(bytes)) unreadable += file.name
                 continue
             }
             val matching = inventory.primaries.filter { it.keyId == keyId }
             matching.mapTo(primaries) { it.fingerprint }
-            if (primaries.size > 1) {
-                return Outcome.Error(
+            if (primaries.size > 1 && refusal == null) {
+                refusal = Outcome.Error(
                     "Multiple keys share this ID, including a key in ${file.name}.", PgpFailure.ExportPrivateKeyFailure,
                 )
             }
             val algorithm = inventory.unsupportedAlgorithm
             if (algorithm != null) {
-                return Outcome.Error(
+                refusal = refusal ?: Outcome.Error(
                     "${file.name} uses algorithm $algorithm, which this version cannot read.",
                     PgpFailure.UnsupportedKeyAlgorithm(algorithm),
                 )
+                continue
             }
             if (matching.count { it.secret } > inventory.secrets.count { it.packets != null }) unreadable += file.name
             inventory.secrets.mapTo(copies) { SecretCopy(file, it) }
         }
+        fun Outcome.Error.withWarnings(): Outcome.Error =
+            if (unreadable.isEmpty()) this else copy(message = "$message Could not fully check ${unreadable.joinToString()}.")
+
+        if (refusal != null) return refusal.withWarnings()
         if (copies.isEmpty()) {
             val message = if (unreadable.isEmpty()) "no secret key ring file for key"
             else "Could not read the secret key packets in ${unreadable.joinToString()}."
@@ -404,7 +412,7 @@ internal class LocalPgpRepository(
         val required = copies.flatMapTo(mutableSetOf<String>()) { it.fingerprints }
         val complete = copies.filter { it.candidate.packets != null && it.fingerprints == required }
         if (complete.isEmpty()) {
-            val names = copies.map { it.file.name }.distinct().joinToString()
+            val names = (copies.map { it.file.name } + unreadable).distinct().joinToString()
             val message = "No complete secret ring can be exported. Check $names."
             return Outcome.Error(message, PgpFailure.ExportPrivateKeyFailure)
         }
@@ -413,12 +421,13 @@ internal class LocalPgpRepository(
             val names = complete.map { it.file.name }.distinct().joinToString()
             return Outcome.Error(
                 "A secret key in $names is not passphrase-protected.", PgpFailure.ExportPrivateKeyFailure,
-            )
+            ).withWarnings()
         }
         val failure = verifyPassphraseUnlocks(selected, keyId, passphrase)
-        if (failure != null) return failure
-        val exported = secretExports.write(selected.file.name, checkNotNull(selected.candidate.packets), durable)
-        for (name in unreadable) KLogger.w { "Skipped an unreadable secret ring in $name" }
+        if (failure != null) return failure.withWarnings()
+        val exportName = "private-key-%016X.asc".format(keyId)
+        val exported = secretExports.write(exportName, checkNotNull(selected.candidate.packets), durable)
+        for (name in unreadable) KLogger.w { "Could not fully check $name" }
         return Outcome.Success(PgpPrivateKeyExport(exported.absolutePath, unreadable))
     }
 
@@ -615,24 +624,23 @@ internal class LocalPgpRepository(
     }
 
     override suspend fun encryptPgpMessage(plainText: String, recipient: PgpKeyRef): Outcome<String> =
-        withContext(coroutinesContextFacade.io) {
-            catchingCancellable {
-                pgpClient.encryptPgpMessage(plainText, recipient, encryptionKeys(recipient))
-            }.onFailure {
-                KLogger.e(it) { "failed to encrypt message" }
-            }.getOrNull() ?: Outcome.Error("failed to encrypt message", PgpFailure.EncryptFailure)
+        catchingCancellable {
+            withEncryptionKeys(recipient) { keys -> pgpClient.encryptPgpMessage(plainText, recipient, keys) }
+        }.getOrElse {
+            KLogger.e(it) { "failed to encrypt message" }
+            Outcome.Error("failed to encrypt message", PgpFailure.EncryptFailure)
         }
 
     override suspend fun encryptPgpFile(filePath: String, recipient: PgpKeyRef): Outcome<String> =
-        withContext(coroutinesContextFacade.io) {
-            catchingCancellable {
-                val keys = encryptionKeys(recipient)
+        catchingCancellable {
+            withEncryptionKeys(recipient) { keys ->
                 outputFor(filePath, "encrypted", publishedPath) { newFile ->
                     pgpClient.encryptPgpFile(filePath, newFile.absolutePath, recipient, keys)
                 }
-            }.onFailure {
-                KLogger.e(it) { "failed to encrypt file" }
-            }.getOrNull() ?: Outcome.Error("failed to encrypt file", PgpFailure.EncryptFailure)
+            }
+        }.getOrElse {
+            KLogger.e(it) { "failed to encrypt file" }
+            Outcome.Error("failed to encrypt file", PgpFailure.EncryptFailure)
         }
 
     override suspend fun decryptPgpMessage(encryptedText: String, recipient: PgpKeyRef, keyPassword: String): Outcome<PgpDecryption> =
@@ -730,13 +738,13 @@ internal class LocalPgpRepository(
         recipient: PgpKeyRef,
         signer: PgpKeyRef,
         keyPassword: String
-    ): Outcome<String> = withContext(coroutinesContextFacade.io) {
-        catchingCancellable {
-            pgpClient.signAndEncrypt(plainText, recipient, signer, keyPassword, encryptionKeys(recipient))
-        }.getOrElse {
-            KLogger.e(it) { "failed to sign and encrypt" }
-            Outcome.Error("failed to sign and encrypt", PgpFailure.SignAndEncryptFailure)
+    ): Outcome<String> = catchingCancellable {
+        withEncryptionKeys(recipient, signer) { keys ->
+            pgpClient.signAndEncrypt(plainText, recipient, signer, keyPassword, keys)
         }
+    }.getOrElse {
+        KLogger.e(it) { "failed to sign and encrypt" }
+        Outcome.Error("failed to sign and encrypt", PgpFailure.SignAndEncryptFailure)
     }
 
     override suspend fun signAndEncryptFile(
@@ -744,9 +752,8 @@ internal class LocalPgpRepository(
         recipient: PgpKeyRef,
         signer: PgpKeyRef,
         keyPassword: String
-    ): Outcome<String> = withContext(coroutinesContextFacade.io) {
-        catchingCancellable {
-            val keys = encryptionKeys(recipient)
+    ): Outcome<String> = catchingCancellable {
+        withEncryptionKeys(recipient, signer) { keys ->
             outputFor(plainFilePath, "encrypted_signed", publishedPath) { newFile ->
                 pgpClient.signAndEncryptFile(
                     plainFilePath = plainFilePath,
@@ -757,18 +764,32 @@ internal class LocalPgpRepository(
                     account = keys,
                 )
             }
-        }.getOrElse {
-            KLogger.e(it) { "failed to sign and encrypt file" }
-            Outcome.Error("failed to sign and encrypt", PgpFailure.SignAndEncryptFailure)
         }
+    }.getOrElse {
+        KLogger.e(it) { "failed to sign and encrypt file" }
+        Outcome.Error("failed to sign and encrypt", PgpFailure.SignAndEncryptFailure)
     }
 
-    private suspend fun encryptionKeys(recipient: PgpKeyRef): PgpEncryptionKeys {
+    private suspend fun withEncryptionKeys(
+        recipient: PgpKeyRef,
+        signer: PgpKeyRef? = null,
+        encrypt: suspend (PgpEncryptionKeys) -> Outcome<String>,
+    ): Outcome<String> {
         val user = userPreferences.getUser() as AppUser.LoggedIn
+        val directory = File("$pgpDir${user.userName}")
+        fun snapshot() = ArtifactDirectoryLock.withLock(directory) {
+            encryptionKeys(user.userName, recipient, signer)
+        }
+        // A thread that already holds the directory cannot wait for an IO worker to take it.
+        val reentrantSnapshot = if (ArtifactDirectoryLock.isHeldByCurrentThread(directory)) snapshot() else null
+        return withContext(coroutinesContextFacade.io) { encrypt(reentrantSnapshot ?: snapshot()) }
+    }
+
+    private fun encryptionKeys(userName: String, recipient: PgpKeyRef, signer: PgpKeyRef?): PgpEncryptionKeys {
         val publicRings = mutableListOf<PGPPublicKeyRing>()
         val secretCertificates = mutableListOf<PGPPublicKeyRing>()
         var secretFingerprints: Set<String>? = null
-        for (file in keyFiles(user.userName)) {
+        for (file in keyFiles(userName)) {
             val sources = catchingCancellable { PgpKeys.readCertificateSources(file) }.getOrNull() ?: continue
             val matching = mutableListOf<PGPSecretKeyRing>()
             for (source in sources) {
@@ -788,7 +809,9 @@ internal class LocalPgpRepository(
                 secretFingerprints = matching.singleOrNull()?.nonEmptyFingerprints().orEmpty()
             }
         }
-        return PgpEncryptionKeys(publicRings, secretCertificates, secretFingerprints)
+        return PgpEncryptionKeys(
+            publicRings, secretCertificates, secretFingerprints, selectedPaths = listOfNotNull(recipient.path, signer?.path),
+        )
     }
 
     private fun accountCertificates(userName: String): List<PGPPublicKeyRing> =

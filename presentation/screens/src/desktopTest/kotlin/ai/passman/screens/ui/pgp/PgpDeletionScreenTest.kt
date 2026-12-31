@@ -1,5 +1,6 @@
 package ai.passman.screens.ui.pgp
 
+import ai.passman.design.dialog.ExportPassphraseDialog
 import ai.passman.design.pgp.DeleteKeyContent
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.CreatePublicKeyFile
@@ -219,13 +220,24 @@ class PgpDeletionScreenTest {
     }
 
     @Test
+    fun privateExportPrompt_explainsThatSubkeysKeepTheirOwnPassphrases() = runComposeUiTest {
+        setContent { ExportPassphraseDialog("Alice", {}, {}) }
+        onNodeWithText(
+            "Enter the passphrase for \"Alice\" to export its secret key ring. " +
+                "The exported file keeps the protection it has now. " +
+                "If a subkey has a passphrase of its own, keep that one too.",
+        ).assertIsDisplayed()
+    }
+
+    @Test
     fun privateExportConfirmation_warnsAboutUnreadableFilesWithoutBlockingExport() = runComposeUiTest {
         val export = mockk<ExportPgpPrivateKey>(relaxed = true)
         coEvery { export(any()) } returns Outcome.Success(
-            PgpPrivateKeyExport("/secret-keys/copy.asc", listOf("damaged.asc", "partial.gpg")),
+            PgpPrivateKeyExport("/secret-keys/private-key-000000000000002A.asc", listOf("damaged.asc", "partial.gpg")),
         )
         openDetails(key(42L), null, export = export)
 
+        onNodeWithText("private-key-000000000000002A.asc", substring = true).assertIsDisplayed()
         onNodeWithText(
             "Fingerprint: FP42\n" +
                 "damaged.asc could not be fully checked. This export may lack newer subkeys.\n" +

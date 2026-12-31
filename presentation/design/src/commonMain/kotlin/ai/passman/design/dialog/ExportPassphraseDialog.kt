@@ -58,7 +58,8 @@ fun ExportPassphraseDialog(
             ) {
                 Text(
                     text = "Enter the passphrase for \"$keyName\" to export its secret key ring. " +
-                        "The exported file stays encrypted with this passphrase.",
+                        "The exported file keeps the protection it has now. " +
+                        "If a subkey has a passphrase of its own, keep that one too.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 OutlinedTextField(

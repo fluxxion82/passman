@@ -1,5 +1,6 @@
 package ai.passman.pgp.utils
 
+import ai.passman.domain.base.catchingCancellable
 import ai.passman.domain.pgp.model.PgpKeyRef
 import ai.passman.pgp.SelectedKeyUnavailableException
 import ai.passman.pgp.EncryptionKeyUnavailableException
@@ -54,8 +55,16 @@ class PgpEncryptionKeys(
     secretCertificates: List<PGPPublicKeyRing> = emptyList(),
     // Null means we have no secret copy. An empty set means the selected copy has no usable secrets.
     val secretFingerprints: Set<String>? = null,
+    selectedPaths: List<String> = emptyList(),
 ) {
     internal val certificates = publicRings + secretCertificates
+
+    // Keep read failures too, so the client reports them without reopening a replaced file.
+    private val selected = selectedPaths.distinct().associateWith { path ->
+        catchingCancellable { PgpKeys.messagePackets(path) }
+    }
+
+    internal fun packets(path: String): ByteArray = selected[path]?.getOrThrow() ?: PgpKeys.messagePackets(path)
 }
 
 object PgpKeys {
@@ -167,10 +176,12 @@ object PgpKeys {
     fun readPublicKey(recipient: PgpKeyRef, account: PgpEncryptionKeys = PgpEncryptionKeys()): PGPPublicKey =
         readPublicKey(recipient.path, recipient.primaryFingerprint, account)
 
+    internal fun messagePackets(path: String): ByteArray =
+        File(path).inputStream().use { raw -> PGPUtil.getDecoderStream(raw).firstBlock() }
+
     // Inspect the same bytes we parse. BC can silently omit an unknown subkey and leave
     // an older usable-looking key behind. Synced rings must stay intact on disk.
-    private fun messageRings(path: String, fingerprint: String?, signing: Boolean): List<PGPKeyRing> {
-        val packets = File(path).inputStream().use { raw -> PGPUtil.getDecoderStream(raw).firstBlock() }
+    private fun messageRings(packets: ByteArray, fingerprint: String?, signing: Boolean): List<PGPKeyRing> {
         when (val support = inspectKeyRingSupport(packets)) {
             is PgpKeyRingSupport.UnsupportedAlgorithm -> {
                 if (signing) throw UnsupportedSigningKeyException(support.algorithmId)
@@ -199,7 +210,7 @@ object PgpKeys {
     }
 
     private fun readPublicKey(path: String, fingerprint: String?, account: PgpEncryptionKeys): PGPPublicKey {
-        val selected = messageRings(path, fingerprint, signing = false)
+        val selected = messageRings(account.packets(path), fingerprint, signing = false)
         val copies = selected.copiesIn(account.certificates)
         val now = System.currentTimeMillis()
         val flags = KeyFlags.ENCRYPT_COMMS or KeyFlags.ENCRYPT_STORAGE
@@ -233,13 +244,16 @@ object PgpKeys {
         throw EncryptionKeyUnavailableException()
     }
 
-    fun readSecretKey(path: String): PGPSecretKey = signingKey(path, null, emptyList())
+    fun readSecretKey(path: String): PGPSecretKey = signingKey(messagePackets(path), null, emptyList())
 
     fun readSecretKey(signer: PgpKeyRef, account: List<PGPPublicKeyRing> = emptyList()): PGPSecretKey =
-        signingKey(signer.path, signer.primaryFingerprint, account)
+        signingKey(messagePackets(signer.path), signer.primaryFingerprint, account)
 
-    private fun signingKey(path: String, fingerprint: String?, account: List<PGPPublicKeyRing>): PGPSecretKey {
-        val selected = messageRings(path, fingerprint, signing = true)
+    internal fun readSecretKey(signer: PgpKeyRef, account: PgpEncryptionKeys): PGPSecretKey =
+        signingKey(account.packets(signer.path), signer.primaryFingerprint, account.certificates)
+
+    private fun signingKey(packets: ByteArray, fingerprint: String?, account: List<PGPPublicKeyRing>): PGPSecretKey {
+        val selected = messageRings(packets, fingerprint, signing = true)
         val copies = selected.copiesIn(account)
         val hasFlags = copies.any { it.carriesKeyFlags() }
         val now = System.currentTimeMillis()
