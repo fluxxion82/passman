@@ -12,7 +12,6 @@ import ai.passman.platform.storage.PasswordDatabaseStorage
 import ai.passman.platform.vault.PortableVaultFormat
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.repo.Platform
-import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY
 import ai.passman.repo.di.PRIVATE_DECRYPTION_KEY_HANDLE
 import ai.passman.repo.di.PUBLIC_ENCRYPTION_KEY
 import ai.passman.repo.di.VAULT_SESSION_HANDLE
@@ -157,7 +156,6 @@ class FileTransferRepository internal constructor(
         syncTlsProvider = syncTlsProvider,
         hybridKeyManager = hybridKeyManager,
         mlDsaKeyManager = mlDsaKeyManager,
-        legacyPrivateKey = { sessionScope().get<Key>(named(PRIVATE_DECRYPTION_KEY)) },
     )
 
     private val vaultReconciler = VaultReconciler(
@@ -457,10 +455,8 @@ class FileTransferRepository internal constructor(
         withContext(coroutinesContextFacade.io) {
             kotlin.runCatching {
                 KLogger.d { "processUploadedFile, $fileName, size: ${fileBytes.size}" }
-                // Resolve WHO sent this before any decrypt or staging, then decrypt under that device's
-                // pairing policy. What is accepted on the wire (legacy v2/v3 vs. strict signed v4) is a
-                // property of the sender's pairing, not of the payload's own claims. The decrypted
-                // payload is then sealed to the *local* at-rest format — suite 5, under this device's
+                // The sender's pairing decides which hybrid suites are allowed. The decrypted
+                // payload is then sealed to the local at-rest format — suite 5, under this device's
                 // session key. The staged copy under the logical name is what executeReconcileAction
                 // consumes on conflict, and on the no-conflict path below it is copied straight in as
                 // the vault, so it has to be in exactly the format a vault read expects.

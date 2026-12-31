@@ -7,7 +7,6 @@ import ai.passman.repo.crypto.MlDsaKeyManager
 import ai.passman.repo.tls.SyncTlsProvider
 import ai.passman.domain.connectivity.model.PairingSecurity
 import ai.passman.domain.connectivity.model.TrustedDevice
-import java.security.Key
 
 /**
  * The per-pairing-policy crypto of the receive server: which paired device an authenticated inbound
@@ -15,14 +14,11 @@ import java.security.Key
  * sealed back to it.
  *
  * Split out of [FileTransferRepository], which keeps the server lifecycle and the handler wiring.
- * The session-scope lookup of the legacy RSA private key stays with the repository and arrives here
- * as [legacyPrivateKey].
  */
 internal class InboundSyncPolicy(
     private val syncTlsProvider: SyncTlsProvider,
     private val hybridKeyManager: HybridKeyManager,
     private val mlDsaKeyManager: MlDsaKeyManager,
-    private val legacyPrivateKey: suspend () -> Key,
 ) {
 
     /**
@@ -52,8 +48,7 @@ internal class InboundSyncPolicy(
      * Decrypt an inbound payload under [sender]'s pairing policy — exhaustive, so a new
      * [PairingSecurity] value fails compilation rather than inheriting either branch:
      *
-     * - `LegacyRsa`: today's behaviour — classical v2, unsigned v3, or v4 (verified only against
-     *   its own embedded key) are all accepted.
+     * - `LegacyRsa`: unsigned suite 3 or suite 4 verified against its embedded key.
      * - `AwaitingConfirmation`: refused. The stored PQ keys exist but are not currently verified,
      *   and processing the payload as legacy instead would be a silent downgrade.
      * - `SignedHybridRequired`: only a suite-4 envelope signed by the ML-DSA key persisted at
@@ -63,8 +58,10 @@ internal class InboundSyncPolicy(
     suspend fun decryptInbound(sender: TrustedDevice, fileBytes: ByteArray): ByteArray =
         when (sender.pairingSecurity) {
             PairingSecurity.LegacyRsa -> {
-                val privateKey: Key = legacyPrivateKey()
-                EnvelopeCodec.decrypt(fileBytes, privateKey, hybridKeyManager.getKeyPair()?.privateKey)
+                require(EnvelopeCodec.hasHybridHeader(fileBytes)) { "not a hybrid envelope" }
+                val hybridPrivate = hybridKeyManager.getKeyPair()?.privateKey
+                    ?: error("hybrid (v3) envelope but no hybrid private key")
+                EnvelopeCodec.decrypt(fileBytes, hybridPrivate)
             }
 
             PairingSecurity.AwaitingConfirmation ->
@@ -73,6 +70,9 @@ internal class InboundSyncPolicy(
             PairingSecurity.SignedHybridRequired -> {
                 val expectedSenderKey = StoredPeerKeys.mldsaVerifyKey(sender)
                     ?: error("no stored ML-DSA key for '${sender.name}'; refusing signed hybrid payload")
+                require(EnvelopeCodec.hasHybridHeader(fileBytes, requireSignature = true)) {
+                    "signed hybrid (v4) envelope required"
+                }
                 val hybridPrivate = hybridKeyManager.getKeyPair()?.privateKey
                     ?: error("hybrid private key unavailable; cannot accept signed hybrid payload")
                 EnvelopeCodec.decryptSignedHybrid(fileBytes, hybridPrivate, expectedSenderKey)

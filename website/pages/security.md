@@ -97,7 +97,7 @@ Pairing requires your confirmation on each device. The sync listener refuses unp
 
 The exchange runs in plaintext. Scanning or pasting the code or comparing the number lets you verify the keys before pinning them. Confirming a pairing replaces any record with the same name or the same TLS key. If both match different records, the replacement keeps only the permissions common to both. A same-name replacement with a different key keeps the name's permissions, and a same-key pairing under a different name keeps that device's permissions. Only records with the same TLS key carry over successful-address history and the last sync time. To remove a pairing, confirm **Remove** in **Remove device?**.
 
-The card shows **Legacy transport pin** for older pairings that fetch the peer's hybrid key over pinned TLS and still accept older, classically encrypted payloads. **Upgrade pairing security** lets you pin the peer's post-quantum keys and require ML-DSA signatures. **Re-verification needed — sync is paused until the safety number is re-confirmed** means sync is paused both ways until you complete **Re-verify pairing**. **Post-quantum signed sync** means sync requires hybrid encryption and signatures under the pinned keys. Only a newly confirmed pairing ceremony establishes that requirement.
+The card shows **Legacy transport pin** for older pairings that fetch the peer's hybrid key over pinned TLS and accept unsigned or signed hybrid payloads. **Upgrade pairing security** lets you pin the peer's post-quantum keys and require ML-DSA signatures. **Re-verification needed — sync is paused until the safety number is re-confirmed** means sync is paused both ways until you complete **Re-verify pairing**. **Post-quantum signed sync** means sync requires hybrid encryption and signatures under the pinned keys. Only a newly confirmed pairing ceremony establishes that requirement.
 
 ## What sync does on the wire
 
@@ -108,7 +108,7 @@ The card shows **Legacy transport pin** for older pairings that fetch the peer's
 **Payload sealing inside TLS.** Passman also encrypts each transferred artifact as an application-layer envelope.
 
 - **Upgraded pairings** seal the payload with AES-256-GCM using a key derived by HKDF-SHA256 from a fresh ephemeral X25519 agreement and a fresh ML-KEM-768 encapsulation. Passman encrypts to the pinned hybrid recipient key and requires an ML-DSA-65 signature over the envelope transcript that verifies against the pinned signing key. It rejects unsigned envelopes or signatures under another key before staging or installing the artifact.
-- **Legacy pairings** use hybrid encryption on sends. A push fetches the peer's hybrid key over pinned mutual TLS and signs when both devices support signing. A pull includes the caller's hybrid public key over the same protected channel. Legacy pairings can still receive older RSA-OAEP and AES-GCM payloads. They do not require a signature from a pairing-pinned ML-DSA key.
+- **Legacy pairings** use hybrid encryption on sends. A push fetches the peer's hybrid key over pinned mutual TLS and signs when both devices support signing. A pull includes the caller's hybrid public key over the same protected channel. Legacy pairings accept unsigned or signed hybrid payloads. They do not require a signature from a pairing-pinned ML-DSA key.
 
 **Per-device authorisation.** A new pairing allows all three artifact types. After pairing, change the **Allowed sync** checkboxes (**Passwords**, **PGP**, **Keystore**) on the other device's card. The receiving device checks these permissions on each artifact request, on top of the TLS pin. Set them on each device where you want to restrict what the other can sync.
 
@@ -145,7 +145,7 @@ In rough order of how much they matter. The full list with workarounds is on the
 
 - **The CMS vault profile** uses PKCS#1 v1.5 key transport with AES-CBC and checks the inner signature after decryption. A CMS profile with RSA-OAEP and AES-GCM would address this limitation.
 - **Transport identity is RSA-2048.** Upgraded pairings separately require hybrid encryption and signatures using the post-quantum keys pinned at pairing.
-- **Legacy pairings can accept older classical payloads** and do not enforce pairing-pinned ML-DSA signatures until upgraded.
+- **Legacy pairings accept unsigned or signed hybrid payloads.** Upgrading makes pairing-pinned ML-DSA signatures mandatory.
 - **A compromised paired device is a standing read capability** for whatever it is allowed to sync, while your vault is unlocked. Removing it stops future syncs; it cannot revoke what it already copied.
 - **Merge takes credential fields from a single copy.** If you edit different credential fields on two devices, the winning copy supplies all of those fields. Activity history and creation time merge separately as described above.
 - **Cross-version sync is unsupported.** Run the same app version on both devices. Passman doesn't check versions before syncing, so an older build that predates entry history can drop the deletion record and sync the deleted entry back as live.

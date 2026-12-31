@@ -12,6 +12,8 @@ import java.security.Key
  */
 object EnvelopeCodec {
     private val MAGIC = byteArrayOf(0x50, 0x4D, 0x4E, 0x56) // "PMNV"
+    private const val VERSION_OFFSET = 4
+    private const val VERSION: Byte = 1
     private const val SUITE_OFFSET = 5
     private const val SUITE_HYBRID: Byte = 3
     private const val SUITE_SIGNED_HYBRID: Byte = 4
@@ -27,6 +29,13 @@ object EnvelopeCodec {
     /** Classical encryption to an RSA public key (suite v2). */
     fun encryptClassical(plain: ByteArray, rsaPublicKey: Key): ByteArray =
         CryptoEnvelope.encrypt(plain, rsaPublicKey)
+
+    /** Checks the hybrid header before the caller obtains a recipient key. */
+    fun hasHybridHeader(bytes: ByteArray, requireSignature: Boolean = false): Boolean =
+        isHybrid(bytes) &&
+            bytes[VERSION_OFFSET] == VERSION &&
+            (!requireSignature || bytes[SUITE_OFFSET] == SUITE_SIGNED_HYBRID) &&
+            hasCompleteHybridHeader(bytes)
 
     /**
      * Decrypt any supported envelope. [rsaPrivate] handles legacy v1 + classical v2; [hybridPrivate]

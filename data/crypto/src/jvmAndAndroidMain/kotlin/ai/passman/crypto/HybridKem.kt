@@ -19,6 +19,17 @@ import org.bouncycastle.crypto.params.MLKEMPublicKeyParameters
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters
 
+private const val X25519_LEN = 32
+private const val GCM_NONCE_BYTES = 12
+private const val HEADER_FIXED = 4 + 1 + 1 + X25519_LEN + 2 // magic|ver|suite|ephPub|kemCtLen
+
+internal fun hasCompleteHybridHeader(envelope: ByteArray): Boolean =
+    envelope.size >= HEADER_FIXED &&
+        envelope.size >= HEADER_FIXED + kemCiphertextLength(envelope) + GCM_NONCE_BYTES
+
+private fun kemCiphertextLength(envelope: ByteArray): Int =
+    ((envelope[HEADER_FIXED - 2].toInt() and 0xFF) shl 8) or (envelope[HEADER_FIXED - 1].toInt() and 0xFF)
+
 /**
  * Post-quantum **hybrid** KEM-DEM envelope. Confidentiality holds unless an attacker breaks
  * **both** X25519 and ML-KEM-768 — the two shared secrets are concatenated and run through one HKDF
@@ -55,11 +66,8 @@ object HybridKem {
     private const val SUITE_HYBRID: Byte = 3
     private const val SUITE_SIGNED_HYBRID: Byte = 4
 
-    private const val X25519_LEN = 32
-    private const val GCM_NONCE_BYTES = 12
     private const val GCM_TAG_BITS = 128
     private const val DEK_BYTES = 32
-    private const val HEADER_FIXED = 4 + 1 + 1 + X25519_LEN + 2 // magic|ver|suite|ephPub|kemCtLen
 
     // Domain-separation label for the HKDF so these keys can never collide with another use.
     private val HKDF_SALT = "passman-hybrid-v3".encodeToByteArray()
@@ -151,7 +159,7 @@ object HybridKem {
         }
 
         val ephPub = envelope.copyOfRange(6, 6 + X25519_LEN)
-        val kemCtLen = ((envelope[6 + X25519_LEN].toInt() and 0xFF) shl 8) or (envelope[7 + X25519_LEN].toInt() and 0xFF)
+        val kemCtLen = kemCiphertextLength(envelope)
         val kemStart = HEADER_FIXED
         val nonceStart = kemStart + kemCtLen
         val ctStart = nonceStart + GCM_NONCE_BYTES

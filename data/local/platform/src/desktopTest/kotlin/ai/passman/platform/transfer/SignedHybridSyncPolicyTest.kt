@@ -47,6 +47,7 @@ import ai.passman.domain.pgp.model.PgpEvent
 import ai.passman.domain.pgp.persistence.PgpEventPersistence
 import ai.passman.domain.settings.model.TransferEvent
 import ai.passman.domain.settings.persistence.TransferEventPersistence
+import ai.passman.domain.settings.repository.SyncSessionLease
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.persistences.InMemoryUserEventsPersistence
@@ -99,7 +100,7 @@ import org.koin.mp.KoinPlatform
  * Task 9's policy, end to end: after a pairing is upgraded to `SignedHybridRequired`, sync uses
  * only the peer keys persisted at pairing — nothing fetched over the wire — and every inbound
  * payload must be a suite-4 envelope signed by exactly the stored ML-DSA key. `LegacyRsa` pairings
- * keep today's behaviour byte for byte, and `AwaitingConfirmation` (a previously-signed pairing
+ * accept unsigned and signed hybrid envelopes, and `AwaitingConfirmation` (a previously-signed pairing
  * whose peer identity went stale) is refused in both directions rather than silently downgraded.
  *
  * Receive-side policy is driven through the real [FileTransferRepository] handlers with the caller
@@ -362,13 +363,55 @@ class SignedHybridSyncPolicyTest {
     }
 
     @Test
-    fun legacyRsaSender_classicalV2_isAcceptedExactlyAsToday() = runBlocking<Unit> {
-        val repo = repository(FakeTrustedDevices(legacySenderDevice()))
-        val payload = "legacy v2 vault".encodeToByteArray()
+    fun legacyRsaSender_classicalV2_isRejectedForAllUploadsButStillOpensLocally() = runBlocking<Unit> {
+        val vault = LegacySyncEnvelopes.suite2Vault()
+        assertEquals(2, vault[5].toInt())
+        assertLegacyUploadsRefused(vault, LegacySyncEnvelopes.suite2Bundle())
+    }
 
-        repo.processUploadedFile(JvmCryptoService().encryptBytes(payload, CryptoKey(localRsa.public)), STAGED, SENDER_PIN)
+    @Test
+    fun legacyRsaSender_jsonV1_isRejectedForAllUploadsButStillOpensLocally() = runBlocking<Unit> {
+        val vault = LegacySyncEnvelopes.jsonV1Vault()
+        assertEquals('{'.code.toByte(), vault[0])
+        assertLegacyUploadsRefused(vault, LegacySyncEnvelopes.jsonV1Bundle())
+    }
 
-        assertContentEquals(payload, storedVault())
+    @Test
+    fun malformedOrForbiddenHeaders_areRejectedBeforeAnyKeyManagerCall() = runBlocking<Unit> {
+        val keyPreferences = CountingKeyManagerPreferences(preferences)
+        val unsigned = EnvelopeCodec.encryptHybrid("unsigned".encodeToByteArray(), peerHybrid.publicKey)
+        val signed = EnvelopeCodec.encryptHybrid("signed".encodeToByteArray(), peerHybrid.publicKey, peerMlDsa)
+
+        for ((sender, envelope) in listOf(legacySenderDevice() to unsigned, signedSenderDevice() to signed)) {
+            val repo = repository(FakeTrustedDevices(sender), keyManagerPreferences = keyPreferences)
+            val refused = mapOf(
+                "wrong magic" to envelope.copyOf().apply { this[0] = 0 },
+                "wrong version" to envelope.copyOf().apply { this[4] = 2 },
+                "missing suite byte" to envelope.copyOf(5),
+                "missing hybrid key fields" to envelope.copyOf(6),
+                "truncated encapsulation" to envelope.copyOf(41),
+                "forbidden suite" to envelope.copyOf().apply { this[5] = 5 },
+            )
+            for ((reason, upload) in refused) {
+                assertFailsWith<IllegalArgumentException>(reason) {
+                    repo.processUploadedFile(upload, STAGED, SENDER_PIN)
+                }
+                assertEquals(0, keyPreferences.userReads, "${sender.pairingSecurity}: $reason")
+            }
+        }
+
+        val signedRepo = repository(FakeTrustedDevices(signedSenderDevice()), keyManagerPreferences = keyPreferences)
+        assertFailsWith<IllegalArgumentException> { signedRepo.processUploadedFile(unsigned, STAGED, SENDER_PIN) }
+        assertEquals(0, keyPreferences.userReads, "a signed pairing must refuse suite 3 before loading keys")
+
+        val awaiting = signedSenderDevice().copy(pairingSecurity = PairingSecurity.AwaitingConfirmation)
+        val awaitingRepo = repository(FakeTrustedDevices(awaiting), keyManagerPreferences = keyPreferences)
+        for (upload in listOf(unsigned, signed)) {
+            assertFailsWith<IllegalStateException> { awaitingRepo.processUploadedFile(upload, STAGED, SENDER_PIN) }
+            assertEquals(0, keyPreferences.userReads, "a pairing awaiting confirmation must refuse both hybrid suites")
+        }
+        assertNothingStaged()
+        assertFalse(File(root, "keystore/$USER").exists())
     }
 
     @Test
@@ -802,13 +845,73 @@ class SignedHybridSyncPolicyTest {
         assertTrue(!storage.exists(USER) || storage.read(USER).isEmpty(), "and never imported")
     }
 
+    private suspend fun assertLegacyUploadsRefused(vault: ByteArray, bundle: ByteArray) {
+        val key = CryptoKey(localRsa.private)
+        val unlocked = vaultCipher.decryptVault(vault, sessionKey) { key }
+        assertContentEquals("[]".encodeToByteArray(), unlocked.plaintext)
+        assertTrue(unlocked.needsMigration)
+        val unpacked = root.resolve("fixture-bundle")
+        DirectoryBundler.unbundle(vaultCipher.decryptVault(bundle, sessionKey) { key }.plaintext, unpacked)
+        assertEquals("peer artifact", unpacked.resolve("shared.key").readText())
+
+        storage.create(USER, vaultCipher.encryptVault("[]".encodeToByteArray(), sessionKey))
+        for (directory in listOf("pgp", "keystore")) {
+            root.resolve("$directory/$USER").apply { mkdirs() }.resolve("shared.key").writeText("local artifact")
+        }
+
+        val devices = FakeTrustedDevices(legacySenderDevice())
+        val transferEvents = RecordingTransferEvents()
+        val artifactEvents = RecordingArtifactEvents()
+        val keyPreferences = CountingKeyManagerPreferences(preferences)
+        val repo = repository(
+            devices,
+            transferEvents = transferEvents,
+            artifactEvents = artifactEvents,
+            keyManagerPreferences = keyPreferences,
+        )
+        val wireKey = serializedHybrid(peerHybrid)
+        val uploads = mapOf(SyncOps.PASSWORDS to vault, SyncOps.PGP to bundle, SyncOps.KEYSTORE to bundle)
+        val leases = mutableMapOf<String, SyncSessionLease>()
+        try {
+            for (artifact in uploads.keys) {
+                leases[artifact] = repo.startTransferServer(artifact, SENDER_FINGERPRINT)
+            }
+            for ((artifact, upload) in uploads) {
+                // Credit a real pull so any credit mistakenly given to the rejected push is observable.
+                assertNotNull(repo.syncPullHandlers().getValue(artifact)(wireKey, SENDER_PIN))
+                val filesBefore = snapshotFiles()
+                val keyReadsBefore = keyPreferences.userReads
+
+                assertFailsWith<IllegalArgumentException>(artifact) {
+                    when (artifact) {
+                        SyncOps.PASSWORDS -> repo.processUploadedFile(upload, STAGED, SENDER_PIN)
+                        else -> repo.artifactUploadHandlers().getValue(artifact)(upload, STAGED, SENDER_PIN)
+                    }
+                }
+
+                assertEquals(keyReadsBefore, keyPreferences.userReads, artifact)
+                assertEquals(filesBefore, snapshotFiles(), artifact)
+                assertTrue(transferEvents.recorded.isEmpty(), artifact)
+                assertTrue(artifactEvents.recorded.isEmpty(), artifact)
+                assertFalse(leases.getValue(artifact).peerHandshakeComplete.value, artifact)
+                assertEquals(0, devices.writes, artifact)
+            }
+        } finally {
+            leases.values.forEach { it.release() }
+        }
+    }
+
+    private fun snapshotFiles(): Map<String, String?> = root.walkTopDown().associate { file ->
+        file.relativeTo(root).path to if (file.isFile) Base64.Default.encode(file.readBytes()) else null
+    }
+
     // ------------------------------------------------------------------ construction
 
-    private fun hybridManager(devices: TrustedDevicesRepository) =
-        HybridKeyManager(platform, JvmCryptoService(), preferences, devices)
+    private fun hybridManager(devices: TrustedDevicesRepository, keyPreferences: UserPreferences = preferences) =
+        HybridKeyManager(platform, JvmCryptoService(), keyPreferences, devices)
 
-    private fun mlDsaManager(devices: TrustedDevicesRepository) =
-        MlDsaKeyManager(platform, JvmCryptoService(), preferences, devices)
+    private fun mlDsaManager(devices: TrustedDevicesRepository, keyPreferences: UserPreferences = preferences) =
+        MlDsaKeyManager(platform, JvmCryptoService(), keyPreferences, devices)
 
     private fun passwordTransferService(devices: FakeTrustedDevices) = JvmPasswordTransferService(
         syncClient(SyncTlsProvider(preferences, devices), hybridManager(devices), mlDsaManager(devices)),
@@ -831,23 +934,26 @@ class SignedHybridSyncPolicyTest {
         devices: TrustedDevicesRepository,
         transferEvents: TransferEventPersistence = NoopTransferEvents,
         passwordStorage: PasswordDatabaseStorage = storage,
+        artifactEvents: RecordingArtifactEvents? = null,
+        keyManagerPreferences: UserPreferences = preferences,
     ) = FileTransferRepository(
         platform = platform,
         coroutineScopeFacade = ImmediateScopeFacade(),
         coroutinesContextFacade = UnconfinedContexts,
         transferEventPersistence = transferEvents,
-        passwordEventPersistence = NoopPasswordEvents,
+        passwordEventPersistence = artifactEvents?.passwords ?: NoopPasswordEvents,
         passwordDatabaseStorage = passwordStorage,
-        pgpEventPersistence = NoopPgpEvents,
-        keystoreEventPersistence = NoopKeystoreEvents,
+        pgpEventPersistence = artifactEvents?.pgp ?: NoopPgpEvents,
+        keystoreEventPersistence = artifactEvents?.keystore ?: NoopKeystoreEvents,
         userPreferences = preferences,
         ipAddressProvider = NoIpAddress,
         syncTlsProvider = SyncTlsProvider(preferences, devices),
-        hybridKeyManager = hybridManager(devices),
-        mlDsaKeyManager = mlDsaManager(devices),
+        hybridKeyManager = hybridManager(devices, keyManagerPreferences),
+        mlDsaKeyManager = mlDsaManager(devices, keyManagerPreferences),
         vaultCipher = vaultCipher,
         entryIdentity = PasswordEntryIdentity(JvmSha256Service()),
         qrPairingSession = unarmedQrPairingSession(),
+        dataPort = 0,
     )
 
     private fun trustedDevices(): LocalTrustedDevicesRepository = LocalTrustedDevicesRepository(
@@ -961,6 +1067,16 @@ class SignedHybridSyncPolicyTest {
         override suspend fun clear() = Unit
     }
 
+    private class CountingKeyManagerPreferences(private val delegate: UserPreferences) : UserPreferences by delegate {
+        var userReads = 0
+            private set
+
+        override suspend fun getUser(): AppUser {
+            userReads++
+            return delegate.getUser()
+        }
+    }
+
     private class ImmediateScopeFacade : CoroutineScopeFacade {
         override val globalScope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
         override var transferScope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
@@ -1002,6 +1118,25 @@ class SignedHybridSyncPolicyTest {
         override suspend fun update(event: KeystoreEvent) = Unit
     }
 
+    private class RecordingArtifactEvents {
+        val recorded = mutableListOf<Any>()
+        val passwords: PasswordEventPersistence = object : PasswordEventPersistence by NoopPasswordEvents {
+            override suspend fun update(event: PasswordEvent) {
+                recorded += event
+            }
+        }
+        val pgp: PgpEventPersistence = object : PgpEventPersistence by NoopPgpEvents {
+            override suspend fun update(event: PgpEvent) {
+                recorded += event
+            }
+        }
+        val keystore: KeystoreEventPersistence = object : KeystoreEventPersistence by NoopKeystoreEvents {
+            override suspend fun update(event: KeystoreEvent) {
+                recorded += event
+            }
+        }
+    }
+
     private object NoIpAddress : IpAddressProvider {
         override suspend fun getLocalIpAddress(): String = HOST
 
@@ -1018,7 +1153,7 @@ class SignedHybridSyncPolicyTest {
         const val SENDER_PIN = "aabbccdd"
 
         // Shared immutable fixtures — generated once; every test only reads them.
-        val localRsa: KeyPair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+        val localRsa: KeyPair = LegacySyncEnvelopes.keyPair
         val peerRsa: KeyPair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
         val peerHybrid: HybridKem.KeyPair = HybridKem.generateKeyPair()
         val peerMlDsa: MlDsa.KeyPair = MlDsa.generateKeyPair()

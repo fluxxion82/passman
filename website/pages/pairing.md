@@ -74,7 +74,7 @@ The label on each paired device's card tells you which keys sync uses and whethe
 
 | State | Meaning |
 | --- | --- |
-| **Legacy transport pin** | Sync fetches the peer's hybrid key over pinned mutual TLS and sends hybrid-encrypted payloads, signed when the peer supports it. It can still receive older payloads encrypted with RSA-OAEP + AES-GCM. Tap **Upgrade pairing security** to run the ceremony again, pin the post-quantum keys, and require ML-DSA signatures. |
+| **Legacy transport pin** | Sync fetches the peer's hybrid key over pinned mutual TLS and sends hybrid-encrypted payloads, signed when the peer supports it. It accepts unsigned or signed hybrid payloads. Tap **Upgrade pairing security** to run the ceremony again, pin the post-quantum keys, and require ML-DSA signatures. |
 | **Re-verification needed — sync is paused until the safety number is re-confirmed** | Passman can put signed pairings in this state after setting aside an unusable post-quantum key file on this device. Sync is paused in both directions for those pairings. Tap **Re-verify pairing** to run the ceremony again. |
 | **Post-quantum signed sync** | Sync uses the pinned hybrid key for sealing and requires payloads signed by the peer's pinned ML-DSA key. |
 
