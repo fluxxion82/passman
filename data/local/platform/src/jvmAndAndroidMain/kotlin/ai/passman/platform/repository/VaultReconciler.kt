@@ -45,6 +45,7 @@ internal class VaultReconciler(
     private val sessionKey: suspend () -> VaultSessionKey,
     private val legacyKeyHandle: suspend () -> (() -> CryptoKey?),
     private val portableVaultFormat: PortableVaultFormat? = null,
+    private val capture: (File) -> File = VaultStaging::capture,
 ) {
 
     private val reconcileMutex = Mutex()
@@ -80,12 +81,12 @@ internal class VaultReconciler(
                     // every decision here is about a file no other writer knows the name of, and
                     // a new arrival is simply the next reconcile's payload.
                     val oldestFirst = passwordDatabaseStorage.withStagingLock {
-                        VaultStaging.oldestFirst(tmpDirFile, user.userName).map { staged ->
-                            runCatching { VaultStaging.capture(staged) }.onFailure {
+                        VaultStaging.oldestFirst(tmpDirFile, user.userName).mapNotNull { staged ->
+                            runCatching { capture(staged) }.onFailure {
                                 if (it is CancellationException) throw it
-                                if (it !is NoSuchFileException) failures += StagedFailure.Other
+                                if (it is NoSuchFileException) return@mapNotNull null
                                 KLogger.w { "reconcile: could not capture ${staged.name} (${it::class.simpleName})" }
-                            }.getOrNull()
+                            }
                         }
                     } ?: return@runCatching Outcome.Error(
                         "Could not lock the vault. Try again.",
@@ -93,10 +94,9 @@ internal class VaultReconciler(
                     )
                     val merging = reconcileAction == ReconcileAction.Merge
                     val pending = if (merging) oldestFirst else oldestFirst.asReversed()
-                    pending.forEachIndexed { index, newDb ->
-                        if (newDb == null) return@forEachIndexed
+                    pending.forEachIndexed { index, captured ->
                         var opened = false
-                        val result = runCatching reconcile@{
+                        val result = captured.mapCatching reconcile@{ newDb ->
                             val newEntries = entriesOf(newDb.readBytes(), allowEmpty = merging)
                             opened = true
                             if (!merging && vaultUpdated) {
@@ -183,10 +183,12 @@ internal class VaultReconciler(
                             check(newDb.delete())
                         }.onFailure {
                             if (it is CancellationException) throw it
+                            val newDb = captured.getOrNull() ?: return@onFailure
                             KLogger.e { "failed to reconcile staged password database ${newDb.name} (${it::class.simpleName})" }
                         }
                         if (result.isFailure) {
                             val failure = when {
+                                captured.isFailure -> StagedFailure.Other
                                 result.exceptionOrNull() is EmptyOverwrite -> StagedFailure.Empty
                                 !opened -> StagedFailure.Unreadable
                                 else -> StagedFailure.Other

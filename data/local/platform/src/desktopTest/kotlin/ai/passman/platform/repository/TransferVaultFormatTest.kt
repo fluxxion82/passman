@@ -1345,6 +1345,63 @@ class TransferVaultFormatTest {
     }
 
     @Test
+    fun `overwrite reports using an older vault when the newest cannot be captured`() = runBlocking<Unit> {
+        val live = vaultCipher.encryptVault(json(entry("local")), sessionKey)
+        storage.create(user, live)
+        val newest = vaultCipher.encryptVault(json(entry("newest")), sessionKey)
+        stageInbound(newest)
+        val tmp = File(root, "database/tmp")
+        val older = File(tmp, VaultStaging.RECONCILING_VAULT)
+        older.writeBytes(vaultCipher.encryptVault(json(entry("older")), sessionKey))
+        val reconciler = VaultReconciler(
+            storage, prefs, vaultCipher, PasswordEntryIdentity(JvmSha256Service()), tmp.absolutePath,
+            sessionKey = { sessionKey }, legacyKeyHandle = { { rsaPrivate } },
+            capture = { staged ->
+                if (staged.name == VaultStaging.INBOUND_VAULT) Files.move(staged.toPath(), older.toPath())
+                VaultStaging.capture(staged)
+            },
+        )
+
+        val error = assertIs<Outcome.Error>(reconciler.executeReconcileAction(ReconcileAction.Overwrite))
+
+        assertEquals(
+            "Your vault was replaced by an older received vault. The newest one could not be applied and was kept.",
+            error.message,
+        )
+        assertEquals(listOf("older"), entryNames(storage.read(user)))
+        assertContentEquals(live, File(root, "database/${user.hashCode()}_encrypted_passman.database.bak").readBytes())
+        assertContentEquals(newest, File(tmp, VaultStaging.INBOUND_VAULT).readBytes())
+        assertFalse(older.exists())
+    }
+
+    @Test
+    fun `overwrite treats the next capture as newest when the slot disappears before rename`() = runBlocking<Unit> {
+        storage.create(user, vaultCipher.encryptVault(json(entry("local")), sessionKey))
+        stageInbound(vaultCipher.encryptVault(json(entry("gone")), sessionKey))
+        val damaged = byteArrayOf(9, 8, 7)
+        stageCaptures(vaultCipher.encryptVault(json(entry("older")), sessionKey), damaged)
+        val tmp = File(root, "database/tmp")
+        val reconciler = VaultReconciler(
+            storage, prefs, vaultCipher, PasswordEntryIdentity(JvmSha256Service()), tmp.absolutePath,
+            sessionKey = { sessionKey }, legacyKeyHandle = { { rsaPrivate } },
+            capture = { staged ->
+                if (staged.name == VaultStaging.INBOUND_VAULT) Files.delete(staged.toPath())
+                VaultStaging.capture(staged)
+            },
+        )
+
+        val error = assertIs<Outcome.Error>(reconciler.executeReconcileAction(ReconcileAction.Overwrite))
+
+        assertEquals(
+            "Your vault was replaced by an older received vault. The newest one could not be opened and was kept.",
+            error.message,
+        )
+        assertEquals(listOf("older"), entryNames(storage.read(user)))
+        assertFalse(File(tmp, VaultStaging.INBOUND_VAULT).exists())
+        assertContentEquals(damaged, captures().single().readBytes())
+    }
+
+    @Test
     fun `opening the newest capture cannot supersede the older one until publication succeeds`() = runBlocking<Unit> {
         val live = vaultCipher.encryptVault(json(entry("local")), sessionKey)
         storage.create(user, live)
