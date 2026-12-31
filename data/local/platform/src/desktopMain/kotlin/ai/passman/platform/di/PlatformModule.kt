@@ -27,6 +27,7 @@ import ai.passman.platform.service.mac.JnaMacSecurityApi
 import ai.passman.platform.service.mac.MacosBioAuthService
 import ai.passman.platform.service.DesktopQrCodeService
 import ai.passman.platform.service.DesktopSettingsService
+import ai.passman.platform.service.DesktopSecretExportCleanup
 import ai.passman.platform.service.DesktopSystemClipboard
 import ai.passman.platform.service.ExpiringClipboard
 import ai.passman.platform.crypto.JvmSecureRandomService
@@ -45,6 +46,7 @@ import ai.passman.domain.settings.repository.PortableVaultRepository
 import ai.passman.platform.transfer.JvmPasswordTransferService
 import ai.passman.platform.transfer.PasswordTransferService
 import ai.passman.domain.base.CoroutineScopeFacade
+import ai.passman.domain.initialization.AppInitializer
 import ai.passman.domain.connectivity.service.FingerprintService
 import ai.passman.domain.password.repository.PasswordRepository
 import ai.passman.domain.settings.repository.ClipboardPreferences
@@ -57,6 +59,7 @@ import ai.passman.domain.user.repository.UserRepository
 import com.russhwolf.settings.PreferencesSettings
 import com.russhwolf.settings.Settings
 import org.koin.dsl.binds
+import org.koin.dsl.bind
 import org.koin.dsl.module
 
 val platformModule = module {
@@ -84,7 +87,8 @@ val platformModule = module {
     single<ThemePreferences> {
         LocalThemePreferences(encryptedFactory = get(), coroutinesContextFacade = get())
     }
-    single<SettingsService> { DesktopSettingsService(clipboard = get()) }
+    single<SettingsService> { DesktopSettingsService(clipboard = get(), platform = get()) }
+    single { DesktopSecretExportCleanup(get(), get(), get<CoroutineScopeFacade>().globalScope) } bind AppInitializer::class
     single<QrCodeService> { DesktopQrCodeService() }
     // Selected by OS, because the shared code above this cannot be: `BioAuthService` is one binding
     // and desktop is three platforms. macOS has a Secure Enclave; Windows Hello would need its own

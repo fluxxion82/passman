@@ -1,8 +1,11 @@
 package ai.passman.platform.service
 
 import ai.passman.logging.KLogger
+import ai.passman.domain.settings.model.ShareFileKind
 import ai.passman.domain.settings.model.ShareFileRequest
 import ai.passman.domain.settings.service.SettingsService
+import ai.passman.repo.Platform
+import ai.passman.repo.SecretKeyExports
 import java.awt.EventQueue
 import java.io.File
 import javax.swing.JFileChooser
@@ -16,6 +19,7 @@ import kotlinx.coroutines.withContext
 
 class DesktopSettingsService(
     private val clipboard: ExpiringClipboard,
+    private val platform: Platform,
 ) : SettingsService {
     override suspend fun goToBluetoothSettings() {
 
@@ -27,14 +31,27 @@ class DesktopSettingsService(
     }
 
     /** Desktop "share" is save-as: pick a destination, copy the file there. */
-    override suspend fun shareFile(request: ShareFileRequest): Boolean {
+    override suspend fun shareFile(request: ShareFileRequest): Boolean = saveFile(request, ::chooseDestination)
+
+    internal suspend fun saveFile(
+        request: ShareFileRequest,
+        choose: suspend (String, String) -> File?,
+    ): Boolean {
         val source = File(request.filePath)
-        if (!source.isFile) {
-            KLogger.e { "shareFile: not a file: ${request.filePath}" }
-            return false
+        try {
+            if (!source.isFile) {
+                KLogger.e { "shareFile: not a file: ${source.name}" }
+                return false
+            }
+            // A cancelled chooser is the user's decision, not a failure.
+            val destination = choose(source.name, request.shareTitle) ?: return true
+            return copyFile(source, destination)
+        } finally {
+            if (request.kind == ShareFileKind.PrivateKey) SecretKeyExports(platform).discard(request.filePath)
         }
-        // A cancelled chooser is the user's decision, not a failure.
-        val destination = chooseDestination(source.name, request.shareTitle) ?: return true
+    }
+
+    private suspend fun copyFile(source: File, destination: File): Boolean {
         return runCatching {
             withContext(Dispatchers.IO) {
                 // copyTo(overwrite) truncates the destination first: pointed back at the source

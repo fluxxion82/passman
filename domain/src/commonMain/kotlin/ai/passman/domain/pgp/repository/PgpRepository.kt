@@ -20,13 +20,10 @@ interface PgpRepository {
     /** Creates a missing public ring from the selected secret ring on explicit request. */
     suspend fun createPublicKeyFile(keyId: Long): Outcome<Unit>
 
-    /**
-     * Path of the standalone file holding [keyId]'s SECRET key ring, released only after
-     * [passphrase] actually unlocked the secret key (a real private-key extraction, not a string
-     * comparison). A wrong passphrase fails with `PgpFailure.WrongPassword`; a file that also
-     * carries other keys or rings is refused — the whole file is what leaves the app.
-     */
+    /** A fresh copy of just the protected secret ring, released after [passphrase] unlocks its primary. */
     suspend fun getSecretKeyPath(keyId: Long, passphrase: String): Outcome<String>
+
+    fun discardPrivateKeyExport(path: String)
 
     /** Returns the allocated file base name on success. */
     suspend fun createPgpKey(

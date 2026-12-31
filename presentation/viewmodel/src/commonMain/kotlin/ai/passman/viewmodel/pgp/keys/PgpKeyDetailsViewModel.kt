@@ -21,6 +21,7 @@ import ai.passman.viewmodel.base.BaseViewModel
 import ai.passman.viewmodel.pgp.launchPgpSubmission
 import ai.passman.viewvo.navigation.*
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.onSubscription
@@ -42,6 +43,7 @@ open class PgpKeyDetailsViewModel(
 
     /** Share or export waiting on the user's confirmation dialog; null when none is pending. */
     val pendingShare = MutableStateFlow<ShareFileRequest?>(null)
+    private var shareGeneration = 0L
 
     /** True while the export flow is waiting for the key's passphrase. */
     val exportPassphraseRequested = MutableStateFlow(false)
@@ -60,10 +62,10 @@ open class PgpKeyDetailsViewModel(
             userMessages.send("Could not load this key")
             return
         }
+        if (key != pgpKey.value) onShareDismissed()
         pgpKey.value = key
         keyUnavailable.value = key == null
         if (key == null) {
-            pendingShare.value = null
             exportPassphraseRequested.value = false
         }
     }
@@ -116,10 +118,12 @@ open class PgpKeyDetailsViewModel(
     }
 
     fun onShareKeyClick() = withKey { key ->
+        onShareDismissed()
+        val generation = shareGeneration
         // Hold only the exported copy for confirmation. The original may also contain secret
         // keys, and sync can replace it while the dialog is open.
         when (val outcome = getPgpPublicKeyPath(keyId)) {
-            is Outcome.Success -> if (pgpKey.value == key) pendingShare.emit(
+            is Outcome.Success -> if (pgpKey.value == key && generation == shareGeneration) pendingShare.emit(
                 ShareFileRequest(
                     filePath = outcome.value,
                     displayName = keyDisplayName(),
@@ -157,15 +161,22 @@ open class PgpKeyDetailsViewModel(
 
     fun onExportPassphraseEntered(passphrase: String) {
         exportPassphraseRequested.value = false
+        onShareDismissed()
+        val generation = shareGeneration
         withKey { key ->
+            if (generation != shareGeneration) return@withKey
             when (val outcome = exportPgpPrivateKey(ExportPgpPrivateKey.Request(keyId, passphrase))) {
-                is Outcome.Success -> if (pgpKey.value == key) pendingShare.emit(
-                    ShareFileRequest(
+                is Outcome.Success -> {
+                    if (pgpKey.value != key || generation != shareGeneration) {
+                        exportPgpPrivateKey.discard(outcome.value)
+                        return@withKey
+                    }
+                    pendingShare.value = ShareFileRequest(
                         filePath = outcome.value,
                         displayName = keyDisplayName(),
                         kind = ShareFileKind.PrivateKey,
                     )
-                )
+                }
                 is Outcome.Error -> {
                     KLogger.e { "private key export refused" }
                     userMessages.send(
@@ -183,15 +194,31 @@ open class PgpKeyDetailsViewModel(
     fun onShareConfirmed() {
         val request = pendingShare.value ?: return
         pendingShare.value = null
-        withKey {
-            if (!shareFile(request)) {
-                userMessages.send("Can't share ${request.displayName}: the file could not be offered")
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var offered = false
+            try {
+                if (pgpKey.value == null) return@launch
+                offered = catchingCancellable { shareFile(request) }.getOrDefault(false)
+            } finally {
+                if (!offered) discardPrivateCopy(request)
             }
+            if (!offered) userMessages.send("Can't share ${request.displayName}: the file could not be offered")
         }
     }
 
+    private fun discardPrivateCopy(request: ShareFileRequest) {
+        if (request.kind == ShareFileKind.PrivateKey) exportPgpPrivateKey.discard(request.filePath)
+    }
+
     fun onShareDismissed() {
+        shareGeneration++
+        pendingShare.value?.let(::discardPrivateCopy)
         pendingShare.value = null
+    }
+
+    override fun onCleared() {
+        onShareDismissed()
+        super.onCleared()
     }
 
     /** Blank-guarded display name for share titles and dialogs; also used by the screen. */

@@ -92,6 +92,7 @@ class FakePgpRepository(
     override suspend fun createPublicKeyFile(keyId: Long): Outcome<Unit> = publicKeyFileCreate(keyId)
     override suspend fun getSecretKeyPath(keyId: Long, passphrase: String): Outcome<String> =
         unsupported("getSecretKeyPath")
+    override fun discardPrivateKeyExport(path: String): Unit = unsupported("discardPrivateKeyExport")
     override suspend fun createPgpKey(
         name: String,
         email: String,

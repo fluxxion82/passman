@@ -5,10 +5,9 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.repository.PgpRepository
 
 /**
- * Guarded private-key export: resolves the secret-ring file for a key, but only after the
- * repository has verified the passphrase by actually unlocking the secret key. The returned path
- * is the passphrase-encrypted ring file as it sits on disk — key material is never decrypted for
- * export.
+ * Returns a temporary armored copy of the selected secret ring. Every non-empty secret must
+ * be protected and the passphrase must unlock the primary. The copy retains that protection.
+ * Call [discard] when the copy is no longer needed. An Android recipient may read it later.
  */
 class ExportPgpPrivateKey(
     private val pgpRepository: PgpRepository,
@@ -21,4 +20,6 @@ class ExportPgpPrivateKey(
     override suspend fun invoke(param: Request): Outcome<String> {
         return pgpRepository.getSecretKeyPath(keyId = param.keyId, passphrase = param.passphrase)
     }
+
+    fun discard(path: String) = pgpRepository.discardPrivateKeyExport(path)
 }

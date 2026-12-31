@@ -358,8 +358,10 @@ def smoke():
         tap_text(ENTRY, VAULT_TIMEOUT)
         ui(f"entry username {LOGIN}", lambda nodes: text(nodes, LOGIN), VAULT_TIMEOUT)
 
-    if has_pgp_fixtures():
+    run_pgp = has_pgp_fixtures()
+    if run_pgp:
         pgp_smoke()
+    return run_pgp
 
 
 def report_error(message):
@@ -389,13 +391,14 @@ def main():
         verified = any(shell("getprop", key) == "1" for key in ("ro.kernel.qemu", "ro.boot.qemu"))
         if not verified:
             raise RuntimeError("Expected ro.kernel.qemu or ro.boot.qemu to be 1")
-        smoke()
+        ran_pgp = smoke()
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
         report_error(f"{current_step} failed: {error}")
         if verified:
             diagnostics()
         return 1
-    print(f"OK: verified {ENTRY} after restart and login")
+    pgp_status = "PGP steps passed" if ran_pgp else "PGP steps skipped"
+    print(f"OK: verified {ENTRY} after restart and login, {pgp_status}")
     return 0
 
 

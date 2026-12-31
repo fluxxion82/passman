@@ -25,6 +25,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -269,6 +270,56 @@ class PgpKeyDetailsViewModelTest {
 
         coVerify(exactly = 1) { exportPgpPrivateKey(any()) }
         assertNull(vm.pendingShare.value, "A late export must not reopen sharing for a deleted key")
+        verify(exactly = 1) { exportPgpPrivateKey.discard("/keys/export.asc") }
+    }
+
+    @Test
+    fun exportPrivateKey_dismissalDiscardsPendingAndLateResults() = runTest {
+        coEvery { exportPgpPrivateKey(any()) } returns Outcome.Success("/first.asc")
+        val vm = newVm()
+        vm.onExportPassphraseEntered("password")
+        vm.onShareDismissed()
+        verify(exactly = 1) { exportPgpPrivateKey.discard("/first.asc") }
+
+        val export = CompletableDeferred<Outcome<String>>()
+        coEvery { exportPgpPrivateKey(any()) } coAnswers { export.await() }
+        vm.onExportPassphraseEntered("password")
+        vm.onShareDismissed()
+        export.complete(Outcome.Success("/late.asc"))
+        assertNull(vm.pendingShare.value)
+        verify(exactly = 1) { exportPgpPrivateKey.discard("/late.asc") }
+    }
+
+    @Test
+    fun exportPrivateKey_discardsAFailedShareButLeavesAnOfferedFileForTheReceiver() = runTest {
+        val vm = newVm()
+        coEvery { exportPgpPrivateKey(any()) } returns Outcome.Success("/failed.asc")
+        coEvery { shareFile(any()) } returns false
+        vm.onExportPassphraseEntered("password")
+        vm.onShareConfirmed()
+        verify(exactly = 1) { exportPgpPrivateKey.discard("/failed.asc") }
+        assertNotNull(vm.userMessages.tryReceive().getOrNull())
+
+        coEvery { exportPgpPrivateKey(any()) } returns Outcome.Success("/offered.asc")
+        coEvery { shareFile(any()) } returns true
+        vm.onExportPassphraseEntered("password")
+        vm.onShareConfirmed()
+        vm.onShareDismissed()
+        verify(exactly = 0) { exportPgpPrivateKey.discard("/offered.asc") }
+    }
+
+    @Test
+    fun exportPrivateKey_discardsAPendingResultWhenTheKeyDisappears() = runTest {
+        val events = MutableSharedFlow<PgpEvent>()
+        every { pgpEventPersistence.events() } returns events
+        coEvery { exportPgpPrivateKey(any()) } returns Outcome.Success("/pending.asc")
+        val vm = newVm()
+        vm.onExportPassphraseEntered("password")
+        coEvery { getPgpKey(42L) } returns null
+        events.emit(PgpEvent.KeyModified)
+
+        assertNull(vm.pendingShare.value)
+        verify(exactly = 1) { exportPgpPrivateKey.discard("/pending.asc") }
     }
 
     @Test

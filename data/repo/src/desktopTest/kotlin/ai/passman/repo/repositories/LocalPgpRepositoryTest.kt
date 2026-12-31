@@ -1,5 +1,6 @@
 package ai.passman.repo.repositories
 
+import ai.passman.domain.pgp.ExportPgpPrivateKey
 import ai.passman.domain.pgp.model.PgpKeyRef
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.keys.model.ECDSA
@@ -16,6 +17,7 @@ import ai.passman.crypto.io.DurableFiles
 import ai.passman.crypto.io.DurableWriter
 import ai.passman.domain.pgp.model.PgpKeyAlgorithm
 import ai.passman.repo.Platform
+import ai.passman.repo.clearCryptOutputs
 import ai.passman.repo.datamapper.toAlgorithm
 import ai.passman.domain.base.DefaultContextFacade
 import ai.passman.domain.base.model.Outcome
@@ -38,6 +40,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.Base64
 import java.util.Date
 import kotlin.test.AfterTest
@@ -1789,13 +1792,226 @@ class LocalPgpRepositoryTest {
         assertEquals(publicRingFile.absolutePath, assertIs<Outcome.Success<String>>(outcome).value)
     }
 
+    private val secretExports get() = File(localDir, "crypt/secret-keys")
+
+    private fun assertSecretExport(exported: File, source: File, packets: ByteArray = secretRing.encoded) {
+        assertTrue(exported.canonicalFile.toPath().startsWith(secretExports.canonicalFile.toPath()))
+        assertEquals(source.name, exported.name)
+        val raw = exported.readText()
+        assertTrue(raw.startsWith("-----BEGIN PGP PRIVATE KEY BLOCK-----"))
+        assertTrue(raw.trimEnd().endsWith("-----END PGP PRIVATE KEY BLOCK-----"))
+        assertEquals(1, Regex("-----BEGIN").findAll(raw).count())
+        val decoded = PGPUtil.getDecoderStream(exported.inputStream()).use { it.readBytes() }
+        assertContentEquals(packets, decoded)
+        val factory = PGPObjectFactory(decoded, BcKeyFingerprintCalculator())
+        val ring = assertIs<PGPSecretKeyRing>(factory.nextObject())
+        assertContentEquals(secretRing.publicKey.fingerprint, ring.publicKey.fingerprint)
+        assertNull(factory.nextObject())
+    }
+
     @Test
-    fun getSecretKeyPath_returnsTheSecretRingPathForTheCorrectPassphrase() = runBlocking {
-        val keyId = repository.getKeys().single().publicKey.keyId
+    fun getSecretKeyPath_omitsLooseBase64AndTextAndRestoresIntoAnEmptyAccount() = runBlocking {
+        val other = otherKeyForDeletion().generateSecretKeyRing()
+        val decryptor = BcPBESecretKeyDecryptorBuilder(BcPGPDigestCalculatorProvider())
+            .build("other-password".toCharArray())
+        val plain = PGPSecretKeyRing.copyWithNewPassword(other, decryptor, null)
+        val armor = secretRingFile.readText()
+        val encrypted = encryptTo(publicRingFile.ref(publicRing.publicKey))
+        val note = "Backup for someone else"
+        for (ring in listOf(other, plain)) {
+            val hidden = Base64.getEncoder().encodeToString(ring.encoded)
+            for (text in listOf("$armor\n$hidden", "$armor\n$note\n$hidden", "$note\n$hidden\n$armor")) {
+                secretRingFile.writeText(text)
+                val exported = exportSecretRing()
+                assertSecretExport(exported, secretRingFile)
+                assertFalse(hidden in exported.readText())
+                assertFalse(note in exported.readText())
+                assertEquals(text, secretRingFile.readText())
 
-        val outcome = repository.getSecretKeyPath(keyId, "test-password")
+                check(secretRingFile.delete())
+                publicRingFile.delete()
+                assertTrue(repository.getKeys().isEmpty())
+                assertIs<Outcome.Success<Unit>>(repository.importPgpFile(exported.path))
+                val restored = assertNotNull(repository.getKeys().single().secretKey)
+                val opened = repository.decryptPgpMessage(
+                    encrypted, PgpKeyRef(restored.path, restored.fingerprint), "test-password",
+                )
+                assertEquals("message", assertIs<Outcome.Success<PgpDecryption>>(opened).value.output)
+            }
+        }
+    }
 
-        assertEquals(secretRingFile.absolutePath, assertIs<Outcome.Success<String>>(outcome).value)
+    @Test
+    fun getSecretKeyPath_stripsTrustButKeepsAnUnknownSignatureAndOriginalPacketHeaders() = runBlocking {
+        val signature = byteArrayOf(0x88.toByte(), 4, 99, 1, 2, 3)
+        val source = secretRing.encoded + TrustPacket(2).encoded + signature
+        secretRingFile.writeBytes(source)
+
+        assertSecretExport(exportSecretRing(), secretRingFile, secretRing.encoded + signature)
+        assertContentEquals(source, secretRingFile.readBytes())
+    }
+
+    @Test
+    fun getSecretKeyPath_rejectsAnExperimentalPacketInsideTheSecretRing() = runBlocking {
+        secretRingFile.writeBytes(secretRing.encoded + byteArrayOf(0xfc.toByte(), 2, 1, 2))
+
+        assertExportRefused("packet")
+        assertTrue(secretExports.listFiles().isNullOrEmpty())
+    }
+
+    @Test
+    fun getSecretKeyPath_ignoresUnsupportedSubkeysOfOtherSecretAndPublicRingsInTheSameBlock() = runBlocking {
+        val contact = otherKeyForDeletion()
+        val bytes = contact.generateSecretKeyRing().encoded + unknownAlgorithmSubkeyPacket(secret = true) +
+            secretRing.encoded + contact.generatePublicKeyRing().encoded + unknownAlgorithmSubkeyPacket() +
+            publicRing.encoded + unknownAlgorithmSubkeyPacket()
+        secretRingFile.writeBytes(bytes)
+
+        assertSecretExport(exportSecretRing(), secretRingFile)
+        assertContentEquals(bytes, secretRingFile.readBytes())
+    }
+
+    @Test
+    fun getSecretKeyPath_skipsATruncatedNewerRingAndNamesItWhenItIsAllThatRemains() = runBlocking {
+        val older = secretRingFile.readBytes()
+        saveWithMlKemSubkey("key", publicRing, secretRing)
+        val newer = PgpKeys.loadSecretKeyRing(secretRingFile.path)
+        val truncated = File(pgpUserDir, "zzz_truncated.gpg")
+        truncated.writeBytes(newer.encoded.copyOf(newer.encoded.size - 1))
+        secretRingFile.writeBytes(older)
+
+        assertSecretExport(exportSecretRing(), secretRingFile)
+        check(secretRingFile.delete())
+        val error = assertIs<Outcome.Error>(repository.getSecretKeyPath(secretRing.publicKey.keyID, "test-password"))
+        assertEquals(PgpFailure.ExportPrivateKeyFailure, error.cause)
+        assertTrue(truncated.name in error.message)
+        assertFalse(pgpUserDir.absolutePath in error.message)
+    }
+
+    @Test
+    fun getSecretKeyPath_replacingTheSourceCannotChangeTheOwnerOnlyCopy() = runBlocking {
+        val exported = exportSecretRing()
+        secretRingFile.writeBytes(otherKeyForDeletion().generateSecretKeyRing().encoded)
+
+        assertSecretExport(exported, secretRingFile)
+        if (Files.getFileStore(exported.toPath()).supportsFileAttributeView("posix")) {
+            for (dir in listOf(secretExports, exported.parentFile)) {
+                assertEquals(PosixFilePermissions.fromString("rwx------"), Files.getPosixFilePermissions(dir.toPath()))
+            }
+            assertEquals(PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(exported.toPath()))
+        }
+    }
+
+    @Test
+    fun getSecretKeyPath_neverFollowsLinksAtEitherOutputDirectory() = runBlocking {
+        if (!Files.getFileStore(localDir.toPath()).supportsFileAttributeView("posix")) return@runBlocking
+        for (dir in listOf(secretExports.parentFile, secretExports)) {
+            dir.parentFile.mkdirs()
+            Files.createSymbolicLink(dir.toPath(), pgpUserDir.toPath())
+            try {
+                val outcome = repository.getSecretKeyPath(secretRing.publicKey.keyID, "test-password")
+                assertEquals(PgpFailure.ExportPrivateKeyFailure, assertIs<Outcome.Error>(outcome).cause)
+                assertEquals(setOf(publicRingFile.name, secretRingFile.name), pgpUserDir.list()!!.toSet())
+            } finally {
+                Files.delete(dir.toPath())
+            }
+        }
+    }
+
+    @Test
+    fun getSecretKeyPath_checksTheDurableWriteAndRemovesAnIncorrectCopy() = runBlocking {
+        val writer = object : DurableWriter {
+            override fun write(target: File, onTempCreated: (File) -> Unit, block: (java.io.OutputStream) -> Unit) {
+                DurableFiles.write(target, onTempCreated, block)
+                target.appendBytes("extra data".toByteArray())
+            }
+        }
+        val faulty = LocalPgpRepository(
+            platform = FakePlatform(localDir),
+            coroutinesContextFacade = DefaultContextFacade(),
+            pgpClient = PgpClient(),
+            userPreferences = userPreferences,
+            pgpTransferService = FakeTransferService(),
+            pgpPreferences = pgpPreferences,
+            durable = writer,
+        )
+        val result = faulty.getSecretKeyPath(secretRing.publicKey.keyID, "test-password")
+
+        assertEquals(PgpFailure.ExportPrivateKeyFailure, assertIs<Outcome.Error>(result).cause)
+        assertTrue(secretExports.listFiles().isNullOrEmpty())
+    }
+
+    @Test
+    fun getSecretKeyPath_sweepsBeforeEveryAttemptAndDiscardOnlyRemovesItsOwnCopy() = runBlocking {
+        val public = exportPublicRing()
+        val first = exportSecretRing()
+        val second = exportSecretRing()
+        assertFalse(first.exists())
+        val export = ExportPgpPrivateKey(repository)
+        export.discard(first.path)
+        export.discard(public.path)
+        export.discard(secretRingFile.path)
+        assertTrue(second.exists())
+        export.discard(second.path)
+        assertFalse(second.exists())
+        val third = exportSecretRing()
+        assertIs<Outcome.Error>(repository.getSecretKeyPath(secretRing.publicKey.keyID, "wrong"))
+        assertFalse(third.exists())
+        assertTrue(public.exists())
+        assertTrue(secretRingFile.exists())
+    }
+
+    @Test
+    fun getSecretKeyPath_aFailedSweepDoesNotHideTheNewExport() = runBlocking {
+        val stale = File(secretExports, "export-stale")
+        check(stale.mkdirs())
+        val previous = File(stale, "previous.asc").apply { writeBytes(secretRingFile.readBytes()) }
+        val posix = Files.getFileStore(stale.toPath()).supportsFileAttributeView("posix")
+        if (posix) Files.setPosixFilePermissions(stale.toPath(), PosixFilePermissions.fromString("r-x------"))
+        val removable = File(secretExports, "leftover.asc").apply { writeBytes(previous.readBytes()) }
+        try {
+            assertSecretExport(exportSecretRing(), secretRingFile)
+            assertFalse(removable.exists())
+        } finally {
+            if (posix && stale.exists()) {
+                Files.setPosixFilePermissions(stale.toPath(), PosixFilePermissions.fromString("rwx------"))
+            }
+        }
+    }
+
+    @Test
+    fun clearingAndroidCryptOutputsRemovesAnOfferedCopyAndKeepsTheLiveRing() = runBlocking {
+        val copy = exportSecretRing()
+        val live = secretRingFile.readBytes()
+        if (Files.getFileStore(localDir.toPath()).supportsFileAttributeView("posix")) {
+            Files.createSymbolicLink(secretExports.toPath().resolve("linked"), pgpUserDir.toPath())
+        }
+
+        clearCryptOutputs(FakePlatform(localDir))
+
+        assertFalse(copy.exists())
+        assertContentEquals(live, secretRingFile.readBytes())
+    }
+
+    @Test
+    fun changingThePassphraseAndDeletingAKeyClearAllPrivateExports() = runBlocking {
+        val public = exportPublicRing()
+        val first = exportSecretRing()
+        val pair = repository.getKeys().single()
+        assertIs<Outcome.Success<Unit>>(repository.changeKeyPassword(pair, "test-password", "new-password"))
+        assertFalse(first.exists())
+
+        val result = repository.getSecretKeyPath(secretRing.publicKey.keyID, "new-password")
+        val second = File(assertIs<Outcome.Success<String>>(result).value)
+        assertTrue(second.exists())
+        assertIs<Outcome.Success<Unit>>(repository.deletePgpKey(secretRing.publicKey.keyID))
+        assertFalse(second.exists())
+        assertTrue(public.exists())
+    }
+
+    @Test
+    fun getSecretKeyPath_returnsACleanCopyForTheCorrectPassphrase() = runBlocking {
+        assertSecretExport(exportSecretRing(), secretRingFile)
     }
 
     @Test
@@ -1904,38 +2120,30 @@ class LocalPgpRepositoryTest {
     }
 
     @Test
-    fun getSecretKeyPath_skipsAMultiKeySecretFileWhenTheStandaloneRingExists() = runBlocking {
-        // Two keys' secret rings concatenated in one file; sorts first, so it is the naive
-        // first match for the key.
-        writeMultiKeySecretFile("aaa_multi_secret.pgp")
+    fun getSecretKeyPath_selectsTheFirstCompleteRingEvenInAMultiKeyFile() = runBlocking {
+        val shared = File(pgpUserDir, "aaa_multi_secret.pgp")
+        writeMultiKeySecretFile(shared.name)
 
-        val keyId = repository.getKeys().first { it.publicKey.path == publicRingFile.absolutePath }.publicKey.keyId
-        val outcome = repository.getSecretKeyPath(keyId, "test-password")
-
-        assertEquals(secretRingFile.absolutePath, assertIs<Outcome.Success<String>>(outcome).value)
+        assertSecretExport(exportSecretRing(), shared)
     }
 
     @Test
-    fun getSecretKeyPath_refusesWhenTheKeyOnlyLivesInAMultiKeySecretFile() = runBlocking<Unit> {
-        writeMultiKeySecretFile("aaa_multi_secret.pgp")
-        val keyId = repository.getKeys().first { it.publicKey.path == publicRingFile.absolutePath }.publicKey.keyId
+    fun getSecretKeyPath_extractsTheOnlyCopyFromAMultiKeySecretFile() = runBlocking {
+        val shared = File(pgpUserDir, "aaa_multi_secret.pgp")
+        writeMultiKeySecretFile(shared.name)
+        val before = shared.readBytes()
         check(secretRingFile.delete())
 
-        val outcome = repository.getSecretKeyPath(keyId, "test-password")
-
-        // Exporting that file would leak the OTHER key's secret ring with it.
-        assertEquals(PgpFailure.ExportPrivateKeyFailure, assertIs<Outcome.Error>(outcome).cause)
+        assertSecretExport(exportSecretRing(), shared)
+        assertContentEquals(before, shared.readBytes())
     }
 
     @Test
     fun getSecretKeyPath_acceptsACombinedPublicAndSecretFileOfTheSameKey() = runBlocking {
         writeCombinedRingFile("aaa_combined.pgp")
-        val keyId = repository.getKeys().single().publicKey.keyId
         check(secretRingFile.delete())
 
-        val outcome = repository.getSecretKeyPath(keyId, "test-password")
-
-        assertEquals(File(pgpUserDir, "aaa_combined.pgp").absolutePath, assertIs<Outcome.Success<String>>(outcome).value)
+        assertSecretExport(exportSecretRing(), File(pgpUserDir, "aaa_combined.pgp"))
     }
 
     @Test
@@ -1958,7 +2166,7 @@ class LocalPgpRepositoryTest {
     fun getSecretKeyPath_skipsAnEarlierCopyMissingTheSubkey() = runBlocking {
         File(pgpUserDir, "aaa_old.gpg").writeBytes(primaryOnly().encoded)
 
-        assertEquals(secretRingFile.absolutePath, exportSecretRing().absolutePath)
+        assertSecretExport(exportSecretRing(), secretRingFile)
     }
 
     @Test
@@ -1966,7 +2174,7 @@ class LocalPgpRepositoryTest {
         secretRingFile.copyTo(File(pgpUserDir, "second_complete.asc"))
         File(pgpUserDir, "zzz_old.gpg").writeBytes(primaryOnly().encoded)
 
-        assertEquals(secretRingFile.absolutePath, exportSecretRing().absolutePath)
+        assertSecretExport(exportSecretRing(), secretRingFile)
     }
 
     @Test
@@ -1984,10 +2192,10 @@ class LocalPgpRepositoryTest {
         val reloaded = PgpKeys.loadSecretKeyRing(stubFile.path)
         assertTrue(reloaded.secretKeys.asSequence().single { !it.isMasterKey }.isPrivateKeyEmpty)
 
-        assertEquals(secretRingFile.absolutePath, exportSecretRing().absolutePath)
+        assertSecretExport(exportSecretRing(), secretRingFile)
         stubFile.writeBytes(primaryOnly().encoded)
         secretRingFile.writeBytes(reloaded.encoded)
-        assertEquals(stubFile.absolutePath, exportSecretRing().absolutePath)
+        assertSecretExport(exportSecretRing(), stubFile, primaryOnly().encoded)
     }
 
     @Test
@@ -2002,12 +2210,12 @@ class LocalPgpRepositoryTest {
     }
 
     @Test
-    fun getSecretKeyPath_refusesAnOlderStandaloneCopyWhenOnlyASharedFileIsComplete() = runBlocking {
+    fun getSecretKeyPath_selectsTheOnlyCompleteCopyInASharedFile() = runBlocking {
         val shared = File(pgpUserDir, "shared.gpg")
         writeMultiKeySecretFile(shared.name)
         secretRingFile.writeBytes(primaryOnly().encoded)
 
-        assertIncompleteExport(shared)
+        assertSecretExport(exportSecretRing(), shared)
     }
 
     @Test
@@ -2017,7 +2225,7 @@ class LocalPgpRepositoryTest {
         shared.appendBytes(secretRingFile.readBytes())
         secretRingFile.writeBytes(primaryOnly().encoded)
 
-        assertIncompleteExport(shared)
+        assertSecretExport(exportSecretRing(), shared)
     }
 
     @Test
@@ -2037,50 +2245,49 @@ class LocalPgpRepositoryTest {
 
     private suspend fun assertExportWithTrailingContent() {
         val exported = exportSecretRing()
-        assertEquals(secretRingFile.absolutePath, exported.absolutePath)
+        assertSecretExport(exported, secretRingFile)
         val backup = exported.copyTo(File(localDir, "backup.asc"))
-        val imported = repository.importPgpFile(backup.path)
-        assertEquals(PgpFailure.ImportKeyFailure, assertIs<Outcome.Error>(imported).cause)
+        assertIs<Outcome.Success<Unit>>(repository.importPgpFile(backup.path))
     }
 
     @Test
-    fun getSecretKeyPath_identifiesAnotherKeyInASecondArmoredBlock() = runBlocking {
+    fun getSecretKeyPath_omitsAnotherKeyInASecondArmoredBlock() = runBlocking {
         PgpKeys.savePublicKeyRingToFile(otherKeyForDeletion().generatePublicKeyRing(), senderFile.path)
         secretRingFile.appendBytes(senderFile.readBytes())
 
-        assertExportRefused("another key")
+        assertSecretExport(exportSecretRing(), secretRingFile)
     }
 
     @Test
-    fun getSecretKeyPath_identifiesASecondSecretRingEvenForTheSameKey() = runBlocking {
+    fun getSecretKeyPath_omitsASecondSecretRingEvenForTheSameKey() = runBlocking {
         secretRingFile.appendBytes(secretRingFile.readBytes())
 
-        assertExportRefused("second secret ring")
+        assertSecretExport(exportSecretRing(), secretRingFile)
     }
 
     @Test
-    fun getSecretKeyPath_identifiesAnUnreadableBlockAfterTheSecretRing() = runBlocking {
+    fun getSecretKeyPath_omitsAnUnreadableBlockAfterTheSecretRing() = runBlocking {
         val broken = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\ninvalid!\n-----END PGP PUBLIC KEY BLOCK-----\n"
         secretRingFile.appendBytes(broken.toByteArray())
 
-        assertExportRefused("unreadable block")
+        assertSecretExport(exportSecretRing(), secretRingFile)
     }
 
     @Test
     fun getSecretKeyPath_doesNotTreatBinaryPacketsAfterArmorAsText() = runBlocking {
         secretRingFile.appendBytes(otherKeyForDeletion().generateSecretKeyRing().encoded)
 
-        assertExportRefused("unreadable block")
+        assertSecretExport(exportSecretRing(), secretRingFile)
     }
 
     @Test
     fun getSecretKeyPath_isNotBlockedByAPublicFileItCannotRead() = runBlocking {
         val public = File(pgpUserDir, "aaa_public.gpg")
         public.writeBytes(publicRing.encoded + unknownAlgorithmSubkeyPacket())
-        assertEquals(secretRingFile.absolutePath, exportSecretRing().absolutePath)
+        assertSecretExport(exportSecretRing(), secretRingFile)
 
         public.writeBytes(publicRing.encoded + byteArrayOf(0x01, 0x02, 0x03))
-        assertEquals(secretRingFile.absolutePath, exportSecretRing().absolutePath)
+        assertSecretExport(exportSecretRing(), secretRingFile)
     }
 
     @Test
@@ -2088,7 +2295,7 @@ class LocalPgpRepositoryTest {
         val damaged = File(pgpUserDir, "aaa_damaged.gpg")
         damaged.writeBytes(secretRing.encoded + byteArrayOf(0x01, 0x02, 0x03))
 
-        assertEquals(secretRingFile.absolutePath, exportSecretRing().absolutePath)
+        assertSecretExport(exportSecretRing(), secretRingFile)
     }
 
     @Test
@@ -2099,7 +2306,7 @@ class LocalPgpRepositoryTest {
         damaged.writeBytes(PgpKeys.loadSecretKeyRing(secretRingFile.path).encoded + byteArrayOf(0x01, 0x02, 0x03))
         secretRingFile.writeBytes(older)
 
-        assertExportRefused("${damaged.name} (contains an unreadable block)")
+        assertIncompleteExport(damaged)
     }
 
     private suspend fun assertExportRefused(reason: String) {
@@ -2230,7 +2437,7 @@ class LocalPgpRepositoryTest {
 
         val outcome = repository.getSecretKeyPath(keyId, "test-password")
 
-        assertEquals(binaryFile.absolutePath, assertIs<Outcome.Success<String>>(outcome).value)
+        assertSecretExport(File(assertIs<Outcome.Success<String>>(outcome).value), binaryFile)
     }
 
     @Test

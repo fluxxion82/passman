@@ -2,9 +2,12 @@ package ai.passman.repo
 
 import ai.passman.crypto.io.DurableFiles
 import ai.passman.domain.base.model.Outcome
+import ai.passman.logging.KLogger
 import java.io.File
 import java.io.IOException
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.io.path.ExperimentalPathApi
+import kotlin.io.path.deleteRecursively
 
 private const val MAX_OUTPUT_ATTEMPTS = 999
 
@@ -109,6 +112,12 @@ internal fun newOutputFile(sourcePath: String, outputDirectory: File, appendName
 }
 
 // Half of these are decrypted plaintext, in storage nothing evicts: they end with the session.
+@OptIn(ExperimentalPathApi::class)
 fun clearCryptOutputs(platform: Platform) {
-    File(platform.getLocalPath(), Platform.CRYPT_OUTPUT_DIR).deleteRecursively()
+    try {
+        // Path deletion leaves the targets of symbolic links alone.
+        File(platform.getLocalPath(), Platform.CRYPT_OUTPUT_DIR).toPath().deleteRecursively()
+    } catch (_: Exception) {
+        KLogger.w { "Could not clear all crypt outputs." }
+    }
 }
