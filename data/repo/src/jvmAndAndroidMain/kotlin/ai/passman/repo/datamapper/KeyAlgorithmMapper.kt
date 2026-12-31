@@ -7,7 +7,7 @@ fun Int.toAlgorithm(): String {
         3 -> "RSA SIGN"
         16 -> "ELGAMAL ENCRYPT"
         17 -> "DSA"
-        18 -> "ECDH (Curve25519)"
+        18 -> "ECDH"
         19 -> "ECDSA"
         20 -> "ELGAMAL"
         21 -> "DIFFIE HELLMAN"
@@ -30,7 +30,7 @@ fun String.toAlgorithm(): Int {
         "RSA SIGN" -> 3
         "ELGAMAL ENCRYPT" -> 16
         "DSA" -> 17
-        "EC", "ECDH (Curve25519)" -> 18
+        "ECDH", "ECDH (Curve25519)", "EC" -> 18
         "ECDSA" -> 19
         "ELGAMAL" -> 20
         "DIFFIE HELLMAN" -> 21

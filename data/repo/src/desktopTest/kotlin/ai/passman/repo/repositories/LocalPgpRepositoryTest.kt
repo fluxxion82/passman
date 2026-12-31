@@ -789,6 +789,26 @@ class LocalPgpRepositoryTest {
     }
 
     @Test
+    fun getKeys_labelsBothNistAndCurve25519SubkeysAsEcdh() = runBlocking {
+        val outcome = repository.createPgpKey(
+            name = "NIST",
+            email = "nist@example.com",
+            password = "test-password",
+            algorithm = PgpKeyAlgorithm.ECDSA_ECDH,
+            length = 384,
+            expiration = 0,
+        )
+        assertIs<Outcome.Success<String>>(outcome)
+
+        val pairs = repository.getKeys()
+        assertEquals(2, pairs.size)
+        for (pair in pairs) {
+            assertEquals("ECDH", pair.publicKey.subKeys.single().algorithm)
+            assertEquals("ECDH", assertNotNull(pair.secretKey).subKeys.single().algorithm)
+        }
+    }
+
+    @Test
     fun getKeys_publicEntryPathAlwaysPointsAtThePublicRingFile() = runBlocking {
         val pair = repository.getKeys().single()
 

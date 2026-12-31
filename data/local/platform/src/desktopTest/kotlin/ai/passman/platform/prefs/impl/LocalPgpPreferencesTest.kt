@@ -3,6 +3,7 @@ package ai.passman.platform.prefs.impl
 import ai.passman.platform.prefs.EncryptionSettingsFactory
 import ai.passman.domain.pgp.model.PgpKey
 import ai.passman.domain.pgp.model.PgpKeyType
+import ai.passman.repo.datamapper.toAlgorithm
 import com.russhwolf.settings.MapSettings
 import com.russhwolf.settings.Settings
 import kotlin.test.Test
@@ -53,6 +54,17 @@ class LocalPgpPreferencesTest {
         preferences.addPgpKey(key(type = PgpKeyType.Secret))
 
         assertEquals(listOf(PgpKeyType.Secret), preferences.getPgpKeyList().map { it.type })
+    }
+
+    @Test
+    fun `current and older ECDH names in stored keys resolve to algorithm 18`() = runBlocking {
+        for (name in listOf("ECDH", "ECDH (Curve25519)", "EC")) {
+            val settings = MapSettings()
+            preferences(settings).addPgpKey(key(PgpKeyType.Public).copy(algorithm = name, bitStrength = 256))
+
+            val stored = preferences(settings).getPgpKeyList().single()
+            assertEquals(18, stored.algorithm.toAlgorithm(), name)
+        }
     }
 
     @Test
