@@ -16,6 +16,7 @@ import ai.passman.domain.connectivity.RemoveTrustedDevice
 import ai.passman.domain.connectivity.UpdateTrustedDeviceOps
 import ai.passman.domain.connectivity.model.PairingQrPayload
 import ai.passman.domain.connectivity.model.PairingSecurity
+import ai.passman.domain.connectivity.model.SafetyNumber
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.GetIpAddress
@@ -263,9 +264,29 @@ class TrustedDevicesViewModelTest {
         teardownScope = CoroutineScope(UnconfinedTestDispatcher()),
     )
 
-    private fun pending(host: String = PEER_HOST, verifiedViaQr: Boolean = false) = PendingPairing(
+    private fun TrustedDevicesViewModel.compareAllRows() {
+        for (row in 0 until SafetyNumber.ROWS) {
+            onSafetyNumberRowComparedChanged(row, true)
+        }
+    }
+
+    private fun manualCompareCard(safetyNumber: String = SAFETY_NUMBER): TrustedDevicesViewModel {
+        coEvery { beginDevicePairing.invoke(any()) } returns Outcome.Success(pending(safetyNumber = safetyNumber))
+        val vm = newVm()
+        vm.onPairAddressChanged(PEER_HOST)
+        vm.onBeginPairingClick()
+        vm.onPairNameChanged("Pixel")
+        assertIs<TrustedDevicesViewModel.PairingState.CompareSafetyNumber>(vm.pairingState.value)
+        return vm
+    }
+
+    private fun pending(
+        host: String = PEER_HOST,
+        verifiedViaQr: Boolean = false,
+        safetyNumber: String = SAFETY_NUMBER,
+    ) = PendingPairing(
         peerBundleBytes = byteArrayOf(1, 2, 3),
-        safetyNumber = SAFETY_NUMBER,
+        safetyNumber = safetyNumber,
         peerAddress = host,
         verifiedViaQr = verifiedViaQr,
     )
@@ -337,6 +358,7 @@ class TrustedDevicesViewModelTest {
         gate.complete(Outcome.Success(pending()))
         val state = assertIs<TrustedDevicesViewModel.PairingState.CompareSafetyNumber>(vm.pairingState.value)
         assertEquals(SAFETY_NUMBER, state.safetyNumber)
+        assertEquals(SafetyNumber.rows(SAFETY_NUMBER), state.rows)
         assertEquals(PEER_HOST, state.peerAddress)
     }
 
@@ -390,16 +412,16 @@ class TrustedDevicesViewModelTest {
         val vm = newVm()
         // No validated bundle yet: name and attestation alone must not enable confirmation.
         vm.onPairNameChanged("Pixel")
-        vm.onSafetyNumberComparedChanged(true)
+        vm.compareAllRows()
         assertFalse(vm.canConfirm.value)
         vm.onConfirmPairingClick()
         coVerify(exactly = 0) { confirmDevicePairing.invoke(any()) }
 
         vm.onPairNameChanged("")
-        vm.onSafetyNumberComparedChanged(false)
         vm.onPairAddressChanged(PEER_HOST)
         vm.onBeginPairingClick()
         assertIs<TrustedDevicesViewModel.PairingState.CompareSafetyNumber>(vm.pairingState.value)
+        assertTrue(vm.comparedRows.value.isEmpty())
         assertFalse(vm.canConfirm.value)
 
         vm.onPairNameChanged("Pixel")
@@ -407,8 +429,75 @@ class TrustedDevicesViewModelTest {
         vm.onConfirmPairingClick()
         coVerify(exactly = 0) { confirmDevicePairing.invoke(any()) }
 
-        vm.onSafetyNumberComparedChanged(true)
+        vm.compareAllRows()
         assertTrue(vm.canConfirm.value)
+    }
+
+    @Test
+    fun `any three matching rows leave confirmation unavailable`() = runTest {
+        for (missing in 0 until SafetyNumber.ROWS) {
+            val vm = manualCompareCard()
+            val checked = (0 until SafetyNumber.ROWS).toSet() - missing
+            checked.forEach { vm.onSafetyNumberRowComparedChanged(it, true) }
+
+            assertEquals(checked, vm.comparedRows.value)
+            assertFalse(vm.canConfirm.value, "missing row $missing")
+            vm.onConfirmPairingClick()
+        }
+        coVerify(exactly = 0) { confirmDevicePairing.invoke(any()) }
+    }
+
+    @Test
+    fun `unticking a row withdraws confirmation`() = runTest {
+        val vm = manualCompareCard()
+        vm.compareAllRows()
+        assertTrue(vm.canConfirm.value)
+
+        vm.onSafetyNumberRowComparedChanged(1, false)
+
+        assertEquals(setOf(0, 2, 3), vm.comparedRows.value)
+        assertFalse(vm.canConfirm.value)
+        vm.onConfirmPairingClick()
+        coVerify(exactly = 0) { confirmDevicePairing.invoke(any()) }
+    }
+
+    @Test
+    fun `a short safety number cannot be confirmed even with every row ticked`() = runTest {
+        val vm = manualCompareCard("12345 67890 12345 67890 12345")
+        val card = assertIs<TrustedDevicesViewModel.PairingState.CompareSafetyNumber>(vm.pairingState.value)
+        assertTrue(card.rows.size < SafetyNumber.ROWS)
+
+        for (row in 0 until SafetyNumber.ROWS) {
+            vm.onSafetyNumberRowComparedChanged(row, true)
+            assertFalse(vm.canConfirm.value)
+            vm.onConfirmPairingClick()
+        }
+        coVerify(exactly = 0) { confirmDevicePairing.invoke(any()) }
+    }
+
+    @Test
+    fun `out of range row ticks are ignored`() = runTest {
+        val vm = manualCompareCard()
+        vm.onSafetyNumberRowComparedChanged(0, true)
+        vm.onSafetyNumberRowComparedChanged(-1, true)
+        vm.onSafetyNumberRowComparedChanged(SafetyNumber.ROWS, true)
+
+        assertEquals(setOf(0), vm.comparedRows.value)
+    }
+
+    @Test
+    fun `a scanned code verifies the card without any row ticks`() = runTest {
+        coEvery { beginDevicePairing.invoke(any()) } returns
+            Outcome.Success(pending(host = QR_HOST, verifiedViaQr = true))
+        coEvery { confirmDevicePairing.invoke(any()) } returns Outcome.Success(confirmedDevice("Pixel", QR_HOST))
+        val vm = newVm()
+        vm.onScanResult(qrPayload().encode())
+        vm.onPairNameChanged("Pixel")
+
+        assertTrue(vm.comparedRows.value.isEmpty())
+        assertTrue(vm.canConfirm.value)
+        vm.onConfirmPairingClick()
+        coVerify(exactly = 1) { confirmDevicePairing.invoke(ConfirmDevicePairing.Parameters("Pixel")) }
     }
 
     @Test
@@ -421,14 +510,14 @@ class TrustedDevicesViewModelTest {
         vm.onPairAddressChanged(PEER_HOST)
         vm.onBeginPairingClick()
         vm.onPairNameChanged("Pixel")
-        vm.onSafetyNumberComparedChanged(true)
+        vm.compareAllRows()
         vm.onConfirmPairingClick()
 
         val state = assertIs<TrustedDevicesViewModel.PairingState.Confirmed>(vm.pairingState.value)
         assertEquals("Pixel", state.deviceName)
         assertEquals("", vm.pairAddress.value)
         assertEquals("", vm.pairName.value)
-        assertFalse(vm.safetyNumberCompared.value)
+        assertTrue(vm.comparedRows.value.isEmpty())
         // init start + one restart per ceremony boundary (begin, confirm).
         coVerify(exactly = 3) { startPairingServer.invoke(Unit) }
         coVerify(exactly = 2) { stopPairingServer.invoke(Unit) }
@@ -448,7 +537,7 @@ class TrustedDevicesViewModelTest {
         vm.onPairAddressChanged(PEER_HOST)
         vm.onBeginPairingClick()
         vm.onPairNameChanged("Pixel")
-        vm.onSafetyNumberComparedChanged(true)
+        vm.compareAllRows()
         vm.onConfirmPairingClick()
 
         val state = assertIs<TrustedDevicesViewModel.PairingState.Failed>(vm.pairingState.value)
@@ -462,13 +551,13 @@ class TrustedDevicesViewModelTest {
         val vm = newVm()
         vm.onPairAddressChanged(PEER_HOST)
         vm.onBeginPairingClick()
-        vm.onSafetyNumberComparedChanged(true)
+        vm.compareAllRows()
         vm.onCancelPairingClick()
 
         coVerify(exactly = 1) { cancelDevicePairing.invoke(Unit) }
         // Cancelling drops back to the entry the mode calls for, which is the QR by default.
         assertIs<TrustedDevicesViewModel.PairingState.ShowingQr>(vm.pairingState.value)
-        assertFalse(vm.safetyNumberCompared.value)
+        assertTrue(vm.comparedRows.value.isEmpty())
         // init start + begin restart + cancel restart.
         coVerify(exactly = 3) { startPairingServer.invoke(Unit) }
         coVerify(exactly = 2) { stopPairingServer.invoke(Unit) }
@@ -489,7 +578,7 @@ class TrustedDevicesViewModelTest {
         coVerify(exactly = 1) { beginDevicePairing.invoke(BeginDevicePairing.Parameters("10.0.0.9")) }
         assertIs<TrustedDevicesViewModel.PairingState.CompareSafetyNumber>(vm.pairingState.value)
 
-        vm.onSafetyNumberComparedChanged(true)
+        vm.compareAllRows()
         vm.onConfirmPairingClick()
         coVerify(exactly = 1) { confirmDevicePairing.invoke(ConfirmDevicePairing.Parameters("Old Phone")) }
         assertIs<TrustedDevicesViewModel.PairingState.Confirmed>(vm.pairingState.value)
@@ -600,7 +689,7 @@ class TrustedDevicesViewModelTest {
         assertEquals(QR_HOST, state.peerAddress)
         assertFalse(state.verifiedViaQr)
         assertEquals("", vm.pairName.value)
-        vm.onSafetyNumberComparedChanged(true)
+        vm.compareAllRows()
         assertFalse(vm.canConfirm.value)
         vm.onConfirmPairingClick()
         coVerify(exactly = 0) { confirmDevicePairing.invoke(any()) }
@@ -669,7 +758,7 @@ class TrustedDevicesViewModelTest {
         val vm = newVm()
         vm.onUpgradePairingClick(confirmedDevice("Laptop"))
         assertIs<TrustedDevicesViewModel.PairingState.CompareSafetyNumber>(vm.pairingState.value)
-        vm.onSafetyNumberComparedChanged(true)
+        vm.compareAllRows()
         vm.onConfirmPairingClick()
 
         assertIs<TrustedDevicesViewModel.PairingState.Failed>(vm.pairingState.value)
@@ -754,7 +843,7 @@ class TrustedDevicesViewModelTest {
 
         gate.complete(Outcome.Success(pending()))
         assertIs<TrustedDevicesViewModel.PairingState.CompareSafetyNumber>(vm.pairingState.value)
-        vm.onSafetyNumberComparedChanged(true)
+        vm.compareAllRows()
         vm.onConfirmPairingClick()
 
         coVerify(exactly = 1) { confirmDevicePairing.invoke(ConfirmDevicePairing.Parameters("Old Phone")) }
@@ -814,14 +903,19 @@ class TrustedDevicesViewModelTest {
         val vm = newVm()
         vm.onPairAddressChanged(PEER_HOST)
         vm.onPairNameChanged("Pixel")
+        vm.compareAllRows()
         vm.onBeginPairingClick()
+        assertIs<TrustedDevicesViewModel.PairingState.Fetching>(vm.pairingState.value)
+        assertTrue(vm.comparedRows.value.isEmpty())
         // Attested while still fetching: there is nothing on screen to have compared yet, so this
         // must not carry over to whatever bundle the fetch eventually produces.
-        vm.onSafetyNumberComparedChanged(true)
+        vm.compareAllRows()
+        assertEquals((0 until SafetyNumber.ROWS).toSet(), vm.comparedRows.value)
+        assertFalse(vm.canConfirm.value)
 
         gate.complete(Outcome.Success(pending()))
         assertIs<TrustedDevicesViewModel.PairingState.CompareSafetyNumber>(vm.pairingState.value)
-        assertFalse(vm.safetyNumberCompared.value)
+        assertTrue(vm.comparedRows.value.isEmpty())
         assertFalse(vm.canConfirm.value)
         vm.onConfirmPairingClick()
         coVerify(exactly = 0) { confirmDevicePairing.invoke(any()) }
@@ -837,7 +931,7 @@ class TrustedDevicesViewModelTest {
         vm.onPairAddressChanged(PEER_HOST)
         vm.onBeginPairingClick()
         vm.onPairNameChanged("Pixel")
-        vm.onSafetyNumberComparedChanged(true)
+        vm.compareAllRows()
         vm.onConfirmPairingClick()
         // A begin here would replace the pending bundle the in-flight confirmation is persisting,
         // so it must be dropped, not queued.
@@ -858,7 +952,7 @@ class TrustedDevicesViewModelTest {
         vm.onPairAddressChanged(PEER_HOST)
         vm.onBeginPairingClick()
         vm.onPairNameChanged("Pixel")
-        vm.onSafetyNumberComparedChanged(true)
+        vm.compareAllRows()
         vm.onConfirmPairingClick()
         vm.onConfirmPairingClick()
 
@@ -1097,8 +1191,8 @@ class TrustedDevicesViewModelTest {
         assertTrue(state.verifiedViaQr)
         assertEquals(SAFETY_NUMBER, state.safetyNumber)
         assertEquals(PEER_HOST, state.peerAddress)
-        // The possession proof already did what the checkbox attests to.
-        assertFalse(vm.safetyNumberCompared.value)
+        // The possession proof already did what the row ticks attest to.
+        assertTrue(vm.comparedRows.value.isEmpty())
         assertFalse(vm.canConfirm.value)
         vm.onPairNameChanged("Pixel")
         assertTrue(vm.canConfirm.value)
@@ -1384,7 +1478,7 @@ class TrustedDevicesViewModelTest {
         assertFalse(vm.canConfirm.value)
         vm.onConfirmPairingClick()
         coVerify(exactly = 0) { confirmDevicePairing.invoke(any()) }
-        vm.onSafetyNumberComparedChanged(true)
+        vm.compareAllRows()
         assertTrue(vm.canConfirm.value)
     }
 

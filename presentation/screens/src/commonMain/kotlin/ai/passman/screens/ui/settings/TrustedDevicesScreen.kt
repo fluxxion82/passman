@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -41,6 +43,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -56,6 +59,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -75,7 +79,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
     val localAddresses by presenter.localAddresses.collectAsState()
     val pairAddress by presenter.pairAddress.collectAsState()
     val pairName by presenter.pairName.collectAsState()
-    val safetyNumberCompared by presenter.safetyNumberCompared.collectAsState()
+    val comparedRows by presenter.comparedRows.collectAsState()
     val pairingState by presenter.pairingState.collectAsState()
     val entryMode by presenter.entryMode.collectAsState()
     val canConfirm by presenter.canConfirm.collectAsState()
@@ -257,7 +261,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
             is PairingState.CompareSafetyNumber -> CompareSafetyNumberCard(
                 state = state,
                 pairName = pairName,
-                safetyNumberCompared = safetyNumberCompared,
+                comparedRows = comparedRows,
                 canConfirm = canConfirm,
                 presenter = presenter,
             )
@@ -547,7 +551,7 @@ private fun PairingFailedCard(message: String, onShowQr: () -> Unit, onEnterManu
 private fun CompareSafetyNumberCard(
     state: PairingState.CompareSafetyNumber,
     pairName: String,
-    safetyNumberCompared: Boolean,
+    comparedRows: Set<Int>,
     canConfirm: Boolean,
     presenter: TrustedDevicesViewModel,
 ) {
@@ -561,19 +565,21 @@ private fun CompareSafetyNumberCard(
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(text = "Safety number for ${state.peerAddress}", fontWeight = FontWeight.SemiBold)
-            SelectionContainer {
-                Text(
-                    text = state.safetyNumber,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
             // The number stays visible either way: an auto-verified pairing should still be
             // checkable by hand if the user wants to.
+            // The attestation is what the manual ceremony rests on; the possession proof already made it,
+            // so asking for it again would only teach the user to tick boxes without looking.
             if (state.verifiedViaQr) {
+                SelectionContainer {
+                    Text(
+                        text = state.rows.joinToString("\n"),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 // The success green is tuned for the surface palette and lands at about 1.05:1 on
                 // this card's primary container in dark mode — the strongest signal on the screen,
                 // rendered invisible. The card's own contentColor is the pair that is guaranteed to
@@ -597,9 +603,42 @@ private fun CompareSafetyNumberCard(
                 }
             } else {
                 Text(
-                    text = "The peer must start pairing toward this device to see its number. Both " +
-                        "screens must show exactly these digits — if they differ, cancel: someone " +
-                        "may be intercepting the connection.",
+                    text = "The peer must start pairing toward this device to see its number. " +
+                        "Compare every row with the other screen and tick each one that matches. " +
+                        "If any row differs, cancel: someone may be intercepting the connection.",
+                    fontSize = 12.sp,
+                )
+                val checkboxColors = CheckboxDefaults.colors(
+                    checkedColor = MaterialTheme.colorScheme.onPrimary,
+                    uncheckedColor = MaterialTheme.colorScheme.onPrimary,
+                    checkmarkColor = MaterialTheme.colorScheme.primary,
+                )
+                state.rows.forEachIndexed { index, row ->
+                    val checked = index in comparedRows
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .toggleable(
+                                value = checked,
+                                role = Role.Checkbox,
+                                onValueChange = { presenter.onSafetyNumberRowComparedChanged(index, it) },
+                            ),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = checked, onCheckedChange = null, colors = checkboxColors)
+                        Text(
+                            text = row,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+                Text(
+                    text = "If the other device shows only 25 digits, it is running an older version. " +
+                        "Cancel, then update it or pair with a code.",
                     fontSize = 12.sp,
                 )
             }
@@ -613,21 +652,6 @@ private fun CompareSafetyNumberCard(
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
-
-    // The attestation is what the manual ceremony rests on; the possession proof already made it,
-    // so asking for it again would only teach the user to tick boxes without looking.
-    if (!state.verifiedViaQr) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Checkbox(
-                checked = safetyNumberCompared,
-                onCheckedChange = presenter::onSafetyNumberComparedChanged,
-            )
-            Text(text = "I compared these values on both devices and they match")
-        }
-    }
 
     Row(
         modifier = Modifier.fillMaxWidth(),

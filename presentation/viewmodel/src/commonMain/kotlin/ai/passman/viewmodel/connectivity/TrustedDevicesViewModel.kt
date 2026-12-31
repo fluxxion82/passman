@@ -15,6 +15,7 @@ import ai.passman.domain.connectivity.QrPairingEvent
 import ai.passman.domain.connectivity.RemoveTrustedDevice
 import ai.passman.domain.connectivity.UpdateTrustedDeviceOps
 import ai.passman.domain.connectivity.model.PairingQrPayload
+import ai.passman.domain.connectivity.model.SafetyNumber
 import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.GetIpAddress
@@ -36,6 +37,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
@@ -106,7 +108,9 @@ class TrustedDevicesViewModel(
             val peerAddress: String,
             /** True when the QR possession proof already verified both identities — no manual compare. */
             val verifiedViaQr: Boolean = false,
-        ) : PairingState
+        ) : PairingState {
+            val rows: List<String> get() = SafetyNumber.rows(safetyNumber)
+        }
 
         /** The peer bundle was persisted as a signed-hybrid pairing. */
         data class Confirmed(val deviceName: String) : PairingState
@@ -144,8 +148,9 @@ class TrustedDevicesViewModel(
     val pairName = MutableStateFlow("")
     private var pairNamePrefilled = false
 
-    /** The explicit "I compared these values" attestation; reset on every new ceremony. */
-    val safetyNumberCompared = MutableStateFlow(false)
+    /** The rows the user compared on both screens, reset on every new ceremony. */
+    private val _comparedRows = MutableStateFlow<Set<Int>>(emptySet())
+    val comparedRows: StateFlow<Set<Int>> = _comparedRows.asStateFlow()
     val pairingState = MutableStateFlow<PairingState>(PairingState.Idle)
 
     /**
@@ -167,13 +172,19 @@ class TrustedDevicesViewModel(
 
     /**
      * Confirmation stays unavailable until the peer bundle validated, a device name is present, and
-     * the comparison was attested — either by the user ticking it, or by a QR possession proof that
+     * the comparison was attested — either by the user ticking every row, or by a QR possession proof that
      * already bound these two identities to each other, which is the whole point of the code.
      */
     val canConfirm: StateFlow<Boolean> =
-        combine(pairingState, pairName, safetyNumberCompared) { state, name, compared ->
-            state is PairingState.CompareSafetyNumber && name.isNotBlank() && (state.verifiedViaQr || compared)
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+        combine(pairingState, pairName, comparedRows, ::canConfirmPairing)
+            .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    private fun canConfirmPairing(state: PairingState, name: String, compared: Set<Int>): Boolean {
+        if (state !is PairingState.CompareSafetyNumber || name.isBlank()) return false
+        if (state.verifiedViaQr) return true
+        val rows = state.rows
+        return rows.size == SafetyNumber.ROWS && rows.indices.all { it in compared }
+    }
 
     init {
         viewModelScope.launch {
@@ -229,7 +240,7 @@ class TrustedDevicesViewModel(
                         is QrPairingEvent.VerifiedInbound -> {
                             // Legitimate outside a showing code too: only an armed nonce can
                             // produce this, and closing the dialog is how the user reaches the card.
-                            safetyNumberCompared.value = false
+                            _comparedRows.value = emptySet()
                             pairingState.value = PairingState.CompareSafetyNumber(
                                 safetyNumber = event.safetyNumber,
                                 peerAddress = event.peerAddress,
@@ -295,7 +306,7 @@ class TrustedDevicesViewModel(
     private suspend fun recoverArmedQrPairing() {
         if (pairingState.value !is PairingState.Idle) return
         val armed = getArmedQrPairing() ?: return
-        safetyNumberCompared.value = false
+        _comparedRows.value = emptySet()
         pairingState.value = PairingState.CompareSafetyNumber(
             safetyNumber = armed.safetyNumber,
             peerAddress = armed.peerAddress,
@@ -408,8 +419,9 @@ class TrustedDevicesViewModel(
         if (pairNamePrefilled) onPairNameChanged("")
     }
 
-    fun onSafetyNumberComparedChanged(value: Boolean) {
-        safetyNumberCompared.value = value
+    fun onSafetyNumberRowComparedChanged(row: Int, compared: Boolean) {
+        if (row !in 0 until SafetyNumber.ROWS) return
+        _comparedRows.update { rows -> if (compared) rows + row else rows - row }
     }
 
     /**
@@ -464,7 +476,7 @@ class TrustedDevicesViewModel(
             pairingState.value = PairingState.Idle
             if (abandoned) {
                 cancelDevicePairing()
-                safetyNumberCompared.value = false
+                _comparedRows.value = emptySet()
             }
             restartPairingListener()
             showGeneratedCode()
@@ -607,7 +619,7 @@ class TrustedDevicesViewModel(
             // nonce atomically, so a push already in flight is decided there, not by this ordering.
             dismissPairingQr()
             pairingState.value = PairingState.Fetching
-            safetyNumberCompared.value = false
+            _comparedRows.value = emptySet()
             // The listener accepts exactly one peer push per lifecycle, so it restarts per
             // ceremony — pairing a second device from the same screen visit would 409 otherwise.
             restartPairingListener()
@@ -619,8 +631,8 @@ class TrustedDevicesViewModel(
                 ),
             )
             // Reset again right before publishing: an attestation must never predate the bundle
-            // it gates, even if the checkbox was toggled while the exchange was in flight.
-            safetyNumberCompared.value = false
+            // it gates, even if rows were ticked while the exchange was in flight.
+            _comparedRows.value = emptySet()
             pairingState.value = when (outcome) {
                 is Outcome.Success -> PairingState.CompareSafetyNumber(
                     safetyNumber = outcome.value.safetyNumber,
@@ -641,16 +653,15 @@ class TrustedDevicesViewModel(
         if (ceremonyJob?.isActive == true) return
         val state = pairingState.value
         val name = pairName.value.trim()
-        if (state !is PairingState.CompareSafetyNumber || name.isBlank()) return
-        // The same disjunction [canConfirm] publishes, restated because the UI is not the gate.
-        if (!state.verifiedViaQr && !safetyNumberCompared.value) return
+        // Recheck the condition [canConfirm] publishes because the UI is not the gate.
+        if (!canConfirmPairing(state, name, comparedRows.value)) return
         ceremonyJob = viewModelScope.launch {
             when (val outcome = confirmDevicePairing(ConfirmDevicePairing.Parameters(name))) {
                 is Outcome.Success -> {
                     pairingState.value = PairingState.Confirmed(outcome.value.name)
                     pairAddress.value = ""
                     pairName.value = ""
-                    safetyNumberCompared.value = false
+                    _comparedRows.value = emptySet()
                     restartPairingListener()
                 }
                 // Covers the pending-pairing timeout as well: the expired exchange was discarded
@@ -674,7 +685,7 @@ class TrustedDevicesViewModel(
         clearPrefilledPairName()
         ceremonyJob = viewModelScope.launch {
             cancelDevicePairing()
-            safetyNumberCompared.value = false
+            _comparedRows.value = emptySet()
             returnToEntry()
         }
     }
