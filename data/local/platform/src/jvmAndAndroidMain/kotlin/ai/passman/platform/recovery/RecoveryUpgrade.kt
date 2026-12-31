@@ -1,7 +1,7 @@
 package ai.passman.platform.recovery
 
 import ai.passman.crypto.vault.VaultSessionKey
-import ai.passman.domain.settings.model.PortableVaultAccess
+import ai.passman.domain.settings.model.PortableVaultUpgradeProposal
 import ai.passman.platform.repository.convertVault
 import ai.passman.platform.storage.PasswordDatabaseStorage
 import ai.passman.platform.storage.VaultCopy
@@ -19,10 +19,7 @@ internal class RecoveryUpgrade(
     private val format: PortableVaultFormat,
     private val storage: PasswordDatabaseStorage,
 ) {
-    class Proposal(val before: JvmPortableVaultRecovery.Snapshot, val phrase: String)
-
-    fun upgrade(username: String, key: VaultSessionKey): PortableVaultAccess =
-        commit(username, key, propose(username, key))
+    class Proposal(val username: String, val before: ByteArray, phrase: String) : PortableVaultUpgradeProposal(phrase)
 
     fun propose(username: String, key: VaultSessionKey): Proposal {
         check(storage.exists(username)) { "no vault to upgrade" }
@@ -45,7 +42,7 @@ internal class RecoveryUpgrade(
         check(result is CmsKekVaultCodec.Opened) { "cannot open vault for upgrade" }
         result.plaintext.fill(0)
         val phrase = if (record.format == RecoveryRecord.BIP39) record.secret else recovery.newPhrase()
-        return Proposal(before, phrase)
+        return Proposal(username, before.bytes, phrase)
     }
 
     private fun convert(username: String, key: VaultSessionKey, live: ByteArray) {
@@ -65,7 +62,8 @@ internal class RecoveryUpgrade(
         }
     }
 
-    fun commit(username: String, key: VaultSessionKey, proposal: Proposal): PortableVaultAccess {
+    fun commit(username: String, key: VaultSessionKey, proposal: Proposal) {
+        check(proposal.username == username) { "recovery account changed" }
         recovery.commitPhrase(username, key, proposal.before, proposal.phrase)
         // No artifact lock across the vault write. A concurrent save wins or is retried.
         repeat(RESEAL_ATTEMPTS) {
@@ -90,9 +88,10 @@ internal class RecoveryUpgrade(
                 val verified = CmsKekVaultCodec.open(storage.read(username), listOf(proposal.phrase))
                 check(verified is CmsKekVaultCodec.Opened) { "the vault does not open with the new phrase" }
                 verified.plaintext.fill(0)
-                val access = recovery.access(username, key)
-                check(access.recoveryPassword == proposal.phrase) { "recovery record changed during upgrade" }
-                return access
+                check(recovery.readRecord(username, key).secret == proposal.phrase) {
+                    "recovery record changed during upgrade"
+                }
+                return
             }
         }
         error("could not publish the resealed vault")

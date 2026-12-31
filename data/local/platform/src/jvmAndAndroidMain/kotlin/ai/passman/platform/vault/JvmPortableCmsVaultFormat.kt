@@ -52,31 +52,33 @@ class JvmPortableCmsVaultFormat(
                     else -> error("cannot open authenticated vault")
                 }
             }
-            VaultKind.LegacyRsa -> openLegacy(username, ciphertext, sessionKey)
+            VaultKind.LegacyRsa -> openLegacyVault(ciphertext, recovery.open(username, sessionKey))
             VaultKind.NotPortable -> error("unrecognized portable vault")
         }
+}
 
-    private fun openLegacy(username: String, ciphertext: ByteArray, sessionKey: VaultSessionKey): ByteArray {
-        val material = recovery.open(username, sessionKey)
-        val envelope = CMSEnvelopedData(ciphertext)
-        val recipient = envelope.recipientInfos.recipients.singleOrNull()
-            ?: throw IllegalArgumentException("portable vault must have exactly one recipient")
-        val signedBytes = recipient.getContent(
-            JceKeyTransEnvelopedRecipient(material.privateKey).setProvider(BouncyCastleRegistry.provider),
-        )
-        try {
-            val signed = CMSSignedData(signedBytes)
-            val signer = signed.signerInfos.signers.singleOrNull()
-                ?: throw IllegalArgumentException("portable vault must have exactly one signer")
-            // An expired pinned certificate must still work for an old backup.
-            val verifier = JcaSimpleSignerInfoVerifierBuilder()
-                .setProvider(BouncyCastleRegistry.provider)
-                .build(material.certificate.publicKey)
-            check(signer.verify(verifier)) { "portable vault signature did not verify" }
-            return signed.signedContent?.content as? ByteArray
-                ?: throw IllegalArgumentException("portable vault has detached or non-byte content")
-        } finally {
-            signedBytes.fill(0)
-        }
+internal fun openLegacyVault(
+    ciphertext: ByteArray,
+    material: JvmPortableVaultRecovery.RecoveryKeyMaterial,
+): ByteArray {
+    val envelope = CMSEnvelopedData(ciphertext)
+    val recipient = envelope.recipientInfos.recipients.singleOrNull()
+        ?: throw IllegalArgumentException("portable vault must have exactly one recipient")
+    val signedBytes = recipient.getContent(
+        JceKeyTransEnvelopedRecipient(material.privateKey).setProvider(BouncyCastleRegistry.provider),
+    )
+    try {
+        val signed = CMSSignedData(signedBytes)
+        val signer = signed.signerInfos.signers.singleOrNull()
+            ?: throw IllegalArgumentException("portable vault must have exactly one signer")
+        // An expired pinned certificate must still work for an old backup.
+        val verifier = JcaSimpleSignerInfoVerifierBuilder()
+            .setProvider(BouncyCastleRegistry.provider)
+            .build(material.certificate.publicKey)
+        check(signer.verify(verifier)) { "portable vault signature did not verify" }
+        return signed.signedContent?.content as? ByteArray
+            ?: throw IllegalArgumentException("portable vault has detached or non-byte content")
+    } finally {
+        signedBytes.fill(0)
     }
 }

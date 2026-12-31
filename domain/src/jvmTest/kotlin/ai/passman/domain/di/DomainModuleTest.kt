@@ -4,6 +4,7 @@ import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.settings.GetPortableVaultAccess
 import ai.passman.domain.settings.UpgradePortableVaultRecovery
 import ai.passman.domain.settings.model.PortableVaultAccess
+import ai.passman.domain.settings.model.PortableVaultUpgradeProposal
 import ai.passman.domain.settings.repository.PortableVaultRepository
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -29,7 +30,10 @@ class DomainModuleTest {
                             override suspend fun getAccess(): Outcome<PortableVaultAccess> =
                                 error("The use case is resolved but not invoked in this test")
 
-                            override suspend fun upgradeToBip39Phrase(): Outcome<PortableVaultAccess> =
+                            override suspend fun proposeUpgrade(): Outcome<PortableVaultUpgradeProposal> =
+                                error("The use case is resolved but not invoked in this test")
+
+                            override suspend fun commitUpgrade(proposal: PortableVaultUpgradeProposal): Outcome<Unit> =
                                 error("The use case is resolved but not invoked in this test")
                         }
                     }
@@ -51,7 +55,10 @@ class DomainModuleTest {
                             override suspend fun getAccess(): Outcome<PortableVaultAccess> =
                                 error("The use case is resolved but not invoked in this test")
 
-                            override suspend fun upgradeToBip39Phrase(): Outcome<PortableVaultAccess> =
+                            override suspend fun proposeUpgrade(): Outcome<PortableVaultUpgradeProposal> =
+                                error("The use case is resolved but not invoked in this test")
+
+                            override suspend fun commitUpgrade(proposal: PortableVaultUpgradeProposal): Outcome<Unit> =
                                 error("The use case is resolved but not invoked in this test")
                         }
                     }

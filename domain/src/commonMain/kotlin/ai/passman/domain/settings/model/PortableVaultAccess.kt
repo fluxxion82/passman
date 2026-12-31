@@ -10,16 +10,30 @@ import ai.passman.domain.base.REDACTED
  */
 data class PortableVaultAccess(
     val profileDirectory: String,
-    val pkcs12Path: String,
-    val certificatePath: String,
+    val pkcs12Path: String?,
+    val certificatePath: String?,
     val vaultPath: String,
     val recoveryPassword: String,
     val recoveryFormat: PortableVaultRecoveryFormat,
+    val status: PortableVaultStatus,
+    val previousRecoveryPassword: String? = null,
 ) {
+    val canUpgrade: Boolean
+        get() = status == PortableVaultStatus.UpgradePending ||
+            (recoveryFormat == PortableVaultRecoveryFormat.LegacyBase64Url &&
+                (status == PortableVaultStatus.Ready || status == PortableVaultStatus.NeedsP12))
+
     override fun toString() =
         "PortableVaultAccess(profileDirectory=$profileDirectory, pkcs12Path=$pkcs12Path, " +
             "certificatePath=$certificatePath, vaultPath=$vaultPath, recoveryPassword=$REDACTED, " +
-            "recoveryFormat=$recoveryFormat)"
+            "recoveryFormat=$recoveryFormat, status=$status, previousRecoveryPassword=$REDACTED)"
+}
+
+enum class PortableVaultStatus { Ready, UpgradePending, NeedsP12, NotConverted, Unreadable }
+
+/** The caller returns the same proposal after the user saves the phrase. */
+abstract class PortableVaultUpgradeProposal(val phrase: String) {
+    final override fun toString() = "PortableVaultUpgradeProposal(phrase=$REDACTED)"
 }
 
 enum class PortableVaultRecoveryFormat {

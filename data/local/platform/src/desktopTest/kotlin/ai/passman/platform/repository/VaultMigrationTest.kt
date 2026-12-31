@@ -303,7 +303,10 @@ class VaultMigrationTest {
     fun restoredOldRecordBlocksSavingAndOverwriteMustKeepTheUnreadableVaultThroughTheNextSave() = runBlocking<Unit> {
         installPortable()
         val record = legacy.record.readBytes()
-        val phrase = RecoveryUpgrade(recovery, format, storage).upgrade(user, sessionKey).recoveryPassword
+        val upgrade = RecoveryUpgrade(recovery, format, storage)
+        val proposal = upgrade.propose(user, sessionKey)
+        upgrade.commit(user, sessionKey, proposal)
+        val phrase = recovery.access(user, sessionKey).recoveryPassword
         val upgraded = storage.read(user)
         legacy.record.writeBytes(record)
         val error = assertFailsWith<IllegalStateException> { format.open(user, upgraded, sessionKey) }
@@ -388,7 +391,10 @@ class VaultMigrationTest {
                 error("interrupted after rename")
             }
         }
-        assertFailsWith<IllegalStateException> { RecoveryUpgrade(recovery, format, afterRename).upgrade(user, sessionKey) }
+        val retry = RecoveryUpgrade(recovery, format, afterRename)
+        val pending = retry.propose(user, sessionKey)
+        assertTrue(pending.phrase == phrase)
+        assertFailsWith<IllegalStateException> { retry.commit(user, sessionKey, pending) }
         fun checkCurrent() {
             val opened = assertIs<CmsKekVaultCodec.Opened>(CmsKekVaultCodec.open(storage.read(user), listOf(phrase)))
             assertContentEquals(plain, opened.plaintext)
@@ -396,7 +402,8 @@ class VaultMigrationTest {
         }
         checkCurrent()
         repeat(2) {
-            assertTrue(phrase == upgrade.upgrade(user, sessionKey).recoveryPassword)
+            upgrade.commit(user, sessionKey, upgrade.propose(user, sessionKey))
+            assertTrue(phrase == recovery.access(user, sessionKey).recoveryPassword)
             checkCurrent()
         }
     }
@@ -416,14 +423,16 @@ class VaultMigrationTest {
                 return storage.replaceIfUnchanged(username, expected, replacement, rotateBackup)
             }
         }
-        val access = RecoveryUpgrade(recovery, format, racing).commit(user, sessionKey, proposal)
+        RecoveryUpgrade(recovery, format, racing).commit(user, sessionKey, proposal)
+        val access = recovery.access(user, sessionKey)
         assertEquals(2, attempts)
         val result = CmsKekVaultCodec.open(storage.read(user), listOf(access.recoveryPassword))
         val plain = assertIs<CmsKekVaultCodec.Opened>(result).plaintext
         val rows = Json.decodeFromString<List<PasswordEntry>>(plain.decodeToString())
         assertEquals(setOf("bank", "saved"), rows.map { it.entryName }.toSet())
         val corrupt = RecoveryUpgrade(recovery, format, CorruptingPublishStorage(storage))
-        assertFailsWith<IllegalStateException> { corrupt.upgrade(user, sessionKey) }
+        val retry = corrupt.propose(user, sessionKey)
+        assertFailsWith<IllegalStateException> { corrupt.commit(user, sessionKey, retry) }
     }
 
     @Test

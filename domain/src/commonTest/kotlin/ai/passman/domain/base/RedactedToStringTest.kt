@@ -1,5 +1,6 @@
 package ai.passman.domain.base
 
+import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.keystore.model.KeyStoreInfo
 import ai.passman.domain.keystore.model.KeyStoreType
 import ai.passman.domain.keystore.model.KeystoreKey
@@ -8,6 +9,8 @@ import ai.passman.domain.password.model.CustomField
 import ai.passman.domain.password.model.PasswordEntry
 import ai.passman.domain.settings.model.PortableVaultAccess
 import ai.passman.domain.settings.model.PortableVaultRecoveryFormat
+import ai.passman.domain.settings.model.PortableVaultStatus
+import ai.passman.domain.settings.model.PortableVaultUpgradeProposal
 import ai.passman.domain.user.models.Password
 import kotlin.test.Test
 import kotlin.test.assertContains
@@ -85,6 +88,8 @@ class RedactedToStringTest {
             vaultPath = "/profile/vault",
             recoveryPassword = "$SECRET-phrase",
             recoveryFormat = PortableVaultRecoveryFormat.Bip39English24,
+            status = PortableVaultStatus.UpgradePending,
+            previousRecoveryPassword = "$SECRET-previous",
         )
 
         assertRedacted(access)
@@ -94,6 +99,13 @@ class RedactedToStringTest {
     @Test
     fun `a credential verifier hides its hash and salt`() {
         assertRedacted(Password(hash = "$SECRET-hash", salt = "$SECRET-salt"))
+    }
+
+    @Test
+    fun `a proposed recovery phrase is redacted even inside an outcome`() {
+        val proposal = object : PortableVaultUpgradeProposal("$SECRET-proposed") {}
+        assertRedacted(proposal)
+        assertRedacted(Outcome.Success(proposal))
     }
 
     private fun assertRedacted(value: Any) {

@@ -1,5 +1,6 @@
 package ai.passman.design.settings
 
+import ai.passman.domain.settings.model.PortableVaultStatus
 import ai.passman.domain.settings.model.ThemeMode
 import ai.passman.domain.settings.model.PortableVaultAccess
 import ai.passman.domain.settings.model.PortableVaultRecoveryFormat
@@ -89,6 +90,10 @@ fun SettingsContent(
     onPortableVaultDialogDismissed: () -> Unit,
     onPortableVaultRecoveryCopyClicked: () -> Unit,
     onPortableVaultRecoveryUpgradeClicked: () -> Unit,
+    proposedRecoveryPhrase: String?,
+    onPortableVaultRecoveryUpgradeConfirmed: () -> Unit,
+    isUpgradingRecovery: Boolean,
+    recoveryUpgradeError: String?,
     filesAreAppPrivate: Boolean = recoveryFilesAreAppPrivate,
 ) {
     Column(
@@ -203,13 +208,17 @@ fun SettingsContent(
             }
         }
 
-        if (portableVaultDialogVisible && portableVaultAccess != null) {
+        if (portableVaultDialogVisible) {
             PortableVaultAccessDialog(
                 access = portableVaultAccess,
                 filesAreAppPrivate = filesAreAppPrivate,
                 onDismiss = onPortableVaultDialogDismissed,
                 onCopy = onPortableVaultRecoveryCopyClicked,
                 onUpgrade = onPortableVaultRecoveryUpgradeClicked,
+                proposedPhrase = proposedRecoveryPhrase,
+                onConfirm = onPortableVaultRecoveryUpgradeConfirmed,
+                busy = isUpgradingRecovery,
+                error = recoveryUpgradeError,
             )
         }
     }
@@ -356,63 +365,128 @@ private fun BiometricEnrolDialog(
 
 @Composable
 private fun PortableVaultAccessDialog(
-    access: PortableVaultAccess,
+    access: PortableVaultAccess?,
     filesAreAppPrivate: Boolean,
     onDismiss: () -> Unit,
     onCopy: () -> Unit,
     onUpgrade: () -> Unit,
+    proposedPhrase: String?,
+    onConfirm: () -> Unit,
+    busy: Boolean,
+    error: String?,
 ) {
-    val legacy = access.recoveryFormat == PortableVaultRecoveryFormat.LegacyBase64Url
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = MaterialTheme.shapes.large) {
             Column(modifier = Modifier.padding(24.dp)) {
                 Text("Portable Vault Recovery", style = MaterialTheme.typography.titleLarge)
-                Column(modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        if (legacy) {
-                            "Save this legacy recovery password outside Passman. It opens the recovery P12 for command-line access."
-                        } else {
-                            "Save this 24-word recovery phrase outside Passman. It is the password for the recovery P12 and opens it with standard command-line tools."
-                        },
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text(access.recoveryPassword, style = MaterialTheme.typography.bodyMedium)
-                    if (filesAreAppPrivate) {
-                        val secret = if (legacy) "password" else "phrase"
+                Spacer(Modifier.height(12.dp))
+                when {
+                    busy -> {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp))
                         Spacer(Modifier.height(8.dp))
-                        Text(
-                            "On Android, the files listed below are private to Passman and are not backed up. " +
-                                "If this phone is lost or reset, or Passman is uninstalled, they are gone and " +
-                                "this $secret alone recovers nothing.",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+                        Text("Updating recovery details…")
                     }
-                    Spacer(Modifier.height(12.dp))
-                    PassmanPrimaryButton(
-                        text = if (legacy) "Copy recovery password" else "Copy recovery phrase",
-                        onClick = onCopy,
-                    )
-                    if (legacy) {
-                        Spacer(Modifier.height(12.dp))
-                        Text(
-                            "Upgrade to a 24-word phrase to make the recovery secret easier to record. " +
-                                "The old recovery password will stop opening this P12.",
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        PassmanPrimaryButton(text = "Upgrade to 24-word phrase", onClick = onUpgrade)
+                    proposedPhrase != null -> {
+                        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                            Text("Save this 24-word phrase outside Passman.")
+                            Spacer(Modifier.height(12.dp))
+                            Text(proposedPhrase, style = MaterialTheme.typography.bodyMedium)
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                "Anyone with the phrase and vault file can open your vault. Keep them separate.",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            PassmanPrimaryButton(text = "I have saved this phrase", onClick = onConfirm)
+                        }
                     }
-                    Spacer(Modifier.height(12.dp))
-                    Text("P12: ${access.pkcs12Path}", style = MaterialTheme.typography.bodySmall)
-                    Text("Certificate: ${access.certificatePath}", style = MaterialTheme.typography.bodySmall)
-                    Text("Vault: ${access.vaultPath}", style = MaterialTheme.typography.bodySmall)
-                    Spacer(Modifier.height(16.dp))
+                    access != null -> {
+                        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                            RecoveryDetails(access, filesAreAppPrivate, error, onCopy, onUpgrade)
+                        }
+                    }
                 }
-                PassmanPrimaryButton(text = "Done", onClick = onDismiss, modifier = Modifier.align(Alignment.End))
+                Spacer(Modifier.height(12.dp))
+                PassmanPrimaryButton(
+                    text = if (proposedPhrase != null) "Cancel" else "Done",
+                    onClick = onDismiss,
+                    modifier = Modifier.align(Alignment.End),
+                )
             }
         }
     }
+}
+
+@Composable
+private fun RecoveryDetails(
+    access: PortableVaultAccess,
+    filesAreAppPrivate: Boolean,
+    error: String?,
+    onCopy: () -> Unit,
+    onUpgrade: () -> Unit,
+) {
+    val legacy = access.recoveryFormat == PortableVaultRecoveryFormat.LegacyBase64Url
+    val secret = if (legacy) "password" else "phrase"
+    val small = MaterialTheme.typography.bodySmall
+    Text(if (legacy) "Recovery password" else "24-word recovery phrase", fontWeight = FontWeight.Bold)
+    Spacer(Modifier.height(4.dp))
+    Text(access.recoveryPassword, style = MaterialTheme.typography.bodyMedium)
+    Spacer(Modifier.height(8.dp))
+    val guidance = when (access.status) {
+        PortableVaultStatus.Ready -> {
+            val label = if (legacy) "Recovery password" else "Phrase"
+            "$label and vault file are enough. Anyone with both can open your vault. " +
+                "You no longer need a P12 file. Save your $secret separately, outside Passman."
+        }
+        PortableVaultStatus.UpgradePending ->
+            "Not finished yet. The vault file still opens only with your previous recovery password"
+        PortableVaultStatus.NeedsP12 -> {
+            val which = if (access.previousRecoveryPassword != null) "your previous recovery password" else "this $secret"
+            "This vault also needs the P12 file. Use $which to open the P12 file."
+        }
+        PortableVaultStatus.NotConverted -> "Open your password list first"
+        PortableVaultStatus.Unreadable ->
+            "The vault on this device cannot be opened. This $secret opens backups made with it"
+    }
+    Text(guidance, style = small)
+    if (filesAreAppPrivate) {
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "On Android, the files listed below are private to Passman and are not backed up. " +
+                "If this phone is lost or reset, or Passman is uninstalled, they are gone and " +
+                "this $secret alone recovers nothing.",
+            style = small,
+        )
+    }
+    Spacer(Modifier.height(12.dp))
+    PassmanPrimaryButton(text = "Copy recovery $secret", onClick = onCopy)
+    access.previousRecoveryPassword?.let { previous ->
+        Spacer(Modifier.height(12.dp))
+        Text("Previous recovery password, only for backups made before the upgrade", style = small, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(4.dp))
+        Text(previous, style = MaterialTheme.typography.bodyMedium)
+    }
+    if (error != null) {
+        Spacer(Modifier.height(8.dp))
+        Text(error, color = MaterialTheme.colorScheme.error, style = small)
+    }
+    if (access.canUpgrade) {
+        Spacer(Modifier.height(12.dp))
+        if (legacy) {
+            Text("We recommend a 24-word phrase. Keep your old password for older backups.", style = small)
+            Spacer(Modifier.height(8.dp))
+        }
+        PassmanPrimaryButton(
+            text = if (legacy) "Upgrade to 24-word phrase" else "Finish upgrade",
+            onClick = onUpgrade,
+        )
+    }
+    Spacer(Modifier.height(12.dp))
+    if (access.status == PortableVaultStatus.NeedsP12) {
+        access.pkcs12Path?.let { Text("P12: $it", style = small) }
+        access.certificatePath?.let { Text("Certificate: $it", style = small) }
+    }
+    Text("Vault: ${access.vaultPath}", style = small)
 }
 
 @Composable

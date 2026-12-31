@@ -4,6 +4,7 @@ import ai.passman.design.settings.SettingsContent
 import ai.passman.design.util.recoveryFilesAreAppPrivate
 import ai.passman.domain.settings.model.PortableVaultAccess
 import ai.passman.domain.settings.model.PortableVaultRecoveryFormat
+import ai.passman.domain.settings.model.PortableVaultStatus
 import ai.passman.domain.settings.model.ThemeMode
 import ai.passman.domain.user.models.BiometricUnlockState
 import ai.passman.screens.ui.assertFullyInside
@@ -40,6 +41,7 @@ class PortableVaultDialogTest {
         showDialog(PortableVaultRecoveryFormat.LegacyBase64Url, filesAreAppPrivate = true)
 
         onNodeWithText("$WARNING_START password alone recovers nothing.").assertIsDisplayed()
+        onNodeWithText("Use this password to open the P12 file.", substring = true).assertIsDisplayed()
     }
 
     @Test
@@ -115,22 +117,91 @@ class PortableVaultDialogTest {
         }
     }
 
+    @Test
+    fun `a ready phrase needs only the vault file and warns about sharing it`() = runComposeUiTest {
+        showDialog(PortableVaultRecoveryFormat.Bip39English24, false, status = PortableVaultStatus.Ready)
+        onNodeWithText("Phrase and vault file are enough", substring = true).assertIsDisplayed()
+        onNodeWithText("Anyone with both can open your vault.", substring = true).assertIsDisplayed()
+        onNodeWithText("You no longer need a P12 file.", substring = true).assertIsDisplayed()
+        onNodeWithText("Vault: profile/vault").performScrollTo().assertIsDisplayed()
+        onNodeWithText("P12:", substring = true).assertDoesNotExist()
+        onNodeWithText("Certificate:", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `a pending upgrade shows the previous password separately and offers to finish`() = runComposeUiTest {
+        var requests = 0
+        showDialog(
+            PortableVaultRecoveryFormat.Bip39English24, false, status = PortableVaultStatus.UpgradePending,
+            previous = "old-secret", onUpgrade = { requests++ },
+        )
+        onNodeWithText("Not finished yet. The vault file still opens only with your previous recovery password").assertIsDisplayed()
+        onNodeWithText("Previous recovery password, only for backups made before the upgrade").performScrollTo().assertIsDisplayed()
+        onNodeWithText("old-secret").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Finish upgrade").performScrollTo().performClick()
+        runOnIdle { assertEquals(1, requests) }
+    }
+
+    @Test
+    fun `a restored vault points to the previous password for its P12`() = runComposeUiTest {
+        showDialog(PortableVaultRecoveryFormat.Bip39English24, false, previous = "old-secret")
+        onNodeWithText("Use your previous recovery password to open the P12 file.", substring = true).assertIsDisplayed()
+        onNodeWithText("P12: profile/recovery.p12").performScrollTo().assertIsDisplayed()
+        onNodeWithText("Vault: profile/vault").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun `an import directs the user to the list`() = runComposeUiTest {
+        showDialog(PortableVaultRecoveryFormat.LegacyBase64Url, false, status = PortableVaultStatus.NotConverted)
+        onNodeWithText("Open your password list first").assertIsDisplayed()
+        onNodeWithText("Upgrade to 24-word phrase").assertDoesNotExist()
+    }
+
+    @Test
+    fun `a damaged vault still shows the phrase for backups`() = runComposeUiTest {
+        showDialog(PortableVaultRecoveryFormat.Bip39English24, false, status = PortableVaultStatus.Unreadable)
+        onNodeWithText("The vault on this device cannot be opened. This phrase opens backups made with it").assertIsDisplayed()
+        onNodeWithText("Phrase and vault file are enough", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `the saved phrase confirmation is separate from requesting an upgrade`() = runComposeUiTest {
+        var commits = 0
+        showDialog(
+            PortableVaultRecoveryFormat.LegacyBase64Url, false,
+            proposed = "proposed phrase", onConfirm = { commits++ },
+        )
+        onNodeWithText("test-secret").assertDoesNotExist()
+        onNodeWithText("Copy recovery password").assertDoesNotExist()
+        onNodeWithText("Cancel").assertIsDisplayed()
+        runOnIdle { assertEquals(0, commits) }
+        onNodeWithText("I have saved this phrase").performScrollTo().performClick()
+        runOnIdle { assertEquals(1, commits) }
+    }
+
     private val longProfile = "directory/".repeat(19) + "profile"
 
     private fun ComposeUiTest.showDialog(
         format: PortableVaultRecoveryFormat,
         filesAreAppPrivate: Boolean,
         profile: String = "profile",
+        status: PortableVaultStatus = PortableVaultStatus.NeedsP12,
+        previous: String? = null,
+        proposed: String? = null,
+        onUpgrade: () -> Unit = {},
+        onConfirm: () -> Unit = {},
     ) {
         val icon = ColorPainter(Color.Transparent)
         val visible = mutableStateOf(true)
         val access = PortableVaultAccess(
             profileDirectory = profile,
-            pkcs12Path = "$profile/recovery.p12",
-            certificatePath = "$profile/certificate.pem",
+            pkcs12Path = if (status == PortableVaultStatus.NeedsP12) "$profile/recovery.p12" else null,
+            certificatePath = if (status == PortableVaultStatus.NeedsP12) "$profile/certificate.pem" else null,
             vaultPath = "$profile/vault",
             recoveryPassword = "test-secret",
             recoveryFormat = format,
+            status = status,
+            previousRecoveryPassword = previous,
         )
         setContent {
             SettingsContent(
@@ -175,16 +246,20 @@ class PortableVaultDialogTest {
                 onBiometricDialogDismissed = {},
                 onBiometricEnrollConfirmed = {},
                 onThemeModeSelected = {},
-                portableVaultAccess = access,
+                portableVaultAccess = if (proposed == null) access else null,
                 portableVaultDialogVisible = visible.value,
                 onPortableVaultAccessClick = {},
                 onPortableVaultDialogDismissed = { visible.value = false },
                 onPortableVaultRecoveryCopyClicked = {},
-                onPortableVaultRecoveryUpgradeClicked = {},
+                onPortableVaultRecoveryUpgradeClicked = onUpgrade,
+                proposedRecoveryPhrase = proposed,
+                onPortableVaultRecoveryUpgradeConfirmed = onConfirm,
+                isUpgradingRecovery = false,
+                recoveryUpgradeError = null,
                 filesAreAppPrivate = filesAreAppPrivate,
             )
         }
-        onNodeWithText(access.recoveryPassword).assertIsDisplayed()
+        onNodeWithText(proposed ?: access.recoveryPassword).assertIsDisplayed()
     }
 }
 

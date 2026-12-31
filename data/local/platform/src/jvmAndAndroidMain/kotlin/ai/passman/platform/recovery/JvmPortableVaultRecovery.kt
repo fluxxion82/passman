@@ -7,9 +7,12 @@ import ai.passman.crypto.keyring.KeyFileEnvelope
 import ai.passman.crypto.keyring.KeyFilePurpose
 import ai.passman.crypto.vault.VaultSessionKey
 import ai.passman.domain.settings.model.PortableVaultAccess
+import ai.passman.domain.settings.model.PortableVaultStatus
 import ai.passman.platform.crypto.SecureRandomService
 import ai.passman.platform.transfer.DirectoryBundler
+import ai.passman.platform.vault.CmsKekVaultCodec
 import ai.passman.platform.vault.VaultKind
+import ai.passman.platform.vault.openLegacyVault
 import ai.passman.platform.vault.vaultKind
 import ai.passman.repo.Platform
 import ai.passman.repo.io.SecureFiles
@@ -38,12 +41,45 @@ class JvmPortableVaultRecovery(
         val record = readRecord(username, sessionKey)
         return PortableVaultAccess(
             profileDirectory = directory(username).absolutePath,
-            pkcs12Path = p12File(username).absolutePath,
-            certificatePath = certificateFile(username).absolutePath,
+            status = status(username, sessionKey, record),
+            pkcs12Path = p12File(username).takeIf { it.isFile }?.absolutePath,
+            certificatePath = certificateFile(username).takeIf { it.isFile }?.absolutePath,
             vaultPath = vaultFile(username).absolutePath,
             recoveryPassword = record.secret,
+            previousRecoveryPassword = record.legacySecret,
             recoveryFormat = record.recoveryFormat,
         )
+    }
+
+    private fun status(
+        username: String,
+        sessionKey: VaultSessionKey,
+        record: RecoveryRecord,
+    ): PortableVaultStatus = try {
+        val bytes = vaultFile(username).readBytes()
+        when (vaultKind(bytes)) {
+            VaultKind.Current -> when {
+                opensWith(bytes, record.secret) -> PortableVaultStatus.Ready
+                record.legacySecret != null && opensWith(bytes, record.legacySecret) -> PortableVaultStatus.UpgradePending
+                else -> PortableVaultStatus.Unreadable
+            }
+            VaultKind.LegacyRsa -> {
+                openLegacyVault(bytes, open(username, sessionKey)).fill(0)
+                PortableVaultStatus.NeedsP12
+            }
+            VaultKind.NotPortable -> if (bytes.isEmpty()) PortableVaultStatus.Unreadable else PortableVaultStatus.NotConverted
+        }
+    } catch (failure: Exception) {
+        if (failure is CancellationException) throw failure
+        // A damaged live vault must not hide the password for a backup.
+        PortableVaultStatus.Unreadable
+    }
+
+    private fun opensWith(bytes: ByteArray, secret: String): Boolean {
+        val result = CmsKekVaultCodec.open(bytes, listOf(secret))
+        if (result !is CmsKekVaultCodec.Opened) return false
+        result.plaintext.fill(0)
+        return true
     }
 
     internal fun recordForSeal(username: String, sessionKey: VaultSessionKey): RecoveryRecord {
@@ -94,10 +130,10 @@ class JvmPortableVaultRecovery(
 
     internal class Snapshot(val bytes: ByteArray, val record: RecoveryRecord)
 
-    internal fun commitPhrase(username: String, sessionKey: VaultSessionKey, before: Snapshot, phrase: String) {
+    internal fun commitPhrase(username: String, sessionKey: VaultSessionKey, before: ByteArray, phrase: String) {
         ArtifactDirectoryLock.withStrictLock(directory(username)) {
             val stored = snapshot(username, sessionKey)
-            check(stored.bytes.contentEquals(before.bytes)) { "recovery record changed during upgrade" }
+            check(stored.bytes.contentEquals(before)) { "recovery record changed during upgrade" }
             val old = stored.record
             check(old.version == RecoveryRecord.VERSION)
             if (old.format == RecoveryRecord.BIP39) {

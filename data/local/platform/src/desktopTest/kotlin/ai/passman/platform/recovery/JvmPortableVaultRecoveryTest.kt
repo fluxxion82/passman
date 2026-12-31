@@ -6,6 +6,7 @@ import ai.passman.crypto.keyring.KeyFilePurpose
 import ai.passman.crypto.vault.PasswordVaultCipher
 import ai.passman.crypto.vault.VaultSessionKey
 import ai.passman.domain.settings.model.PortableVaultRecoveryFormat
+import ai.passman.domain.settings.model.PortableVaultStatus
 import ai.passman.keystore.LowPbePkcs12Writer
 import ai.passman.keystore.Pkcs12Certificates
 import ai.passman.platform.crypto.JvmSecureRandomService
@@ -34,6 +35,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 
@@ -153,8 +155,11 @@ class JvmPortableVaultRecoveryTest {
             assertEquals(PortableVaultRecoveryFormat.Bip39English24, first.recoveryFormat)
             assertEquals(24, first.recoveryPassword.split(' ').size)
             assertTrue(Bip39RecoveryPhrase.isValid(first.recoveryPassword))
-            assertFalse(File(first.pkcs12Path).exists())
-            assertFalse(File(first.certificatePath).exists())
+            assertNull(first.pkcs12Path)
+            assertNull(first.certificatePath)
+            assertNull(first.previousRecoveryPassword)
+            assertFalse(File(root, "keystore/work/work.recovery.p12").exists())
+            assertFalse(File(root, "keystore/work/work.recovery.crt").exists())
             assertTrue(File(root, "keystore/work/portable-recovery.pmk").isFile)
             assertEquals(3.toByte(), recovery.readRecord("work", session).version)
             assertEquals(
@@ -195,7 +200,13 @@ class JvmPortableVaultRecoveryTest {
             val recovery = JvmPortableVaultRecovery(platform(root), JvmSecureRandomService())
             val format = JvmPortableCmsVaultFormat(recovery)
 
-            val upgraded = RecoveryUpgrade(recovery, format, storage).upgrade("legacy", session)
+            val upgrade = RecoveryUpgrade(recovery, format, storage)
+            val proposal = upgrade.propose("legacy", session)
+            upgrade.commit("legacy", session, proposal)
+            val upgraded = recovery.access("legacy", session)
+            assertEquals(PortableVaultStatus.Ready, upgraded.status)
+            assertTrue(upgraded.recoveryPassword == proposal.phrase)
+            assertEquals(password, upgraded.previousRecoveryPassword)
 
             assertEquals(PortableVaultRecoveryFormat.Bip39English24, upgraded.recoveryFormat)
             assertTrue(Bip39RecoveryPhrase.isValid(upgraded.recoveryPassword))
@@ -236,7 +247,7 @@ class JvmPortableVaultRecoveryTest {
             val access = recovery.access(fixture.username, session)
 
             assertEquals(PortableVaultRecoveryFormat.LegacyBase64Url, access.recoveryFormat)
-            assertContentEquals(fixture.p12, File(access.pkcs12Path).readBytes())
+            assertContentEquals(fixture.p12, File(assertNotNull(access.pkcs12Path)).readBytes())
             assertFalse(File(profile, "portable-recovery.previous").exists())
         } finally {
             session.destroy()
@@ -299,7 +310,7 @@ class JvmPortableVaultRecoveryTest {
             assertEquals(fixture.password, recovery.access("work", session).recoveryPassword)
 
             val upgrade = RecoveryUpgrade(recovery, JvmPortableCmsVaultFormat(recovery), JvmPasswordDatabaseStorage(platform(root)))
-            assertFailsWith<IllegalStateException> { upgrade.upgrade("work", session) }
+            assertFailsWith<IllegalStateException> { upgrade.propose("work", session) }
 
             assertContentEquals(sealed, File(profile, "portable-recovery.pmk").readBytes())
             assertContentEquals(fixture.p12, File(profile, "work.recovery.p12").readBytes())

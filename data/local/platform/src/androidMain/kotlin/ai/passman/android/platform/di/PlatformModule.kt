@@ -104,7 +104,13 @@ val platformModule = module {
     single<SecureRandomService> { JvmSecureRandomService() }
     single { JvmPortableVaultRecovery(platform = get(), random = get()) }
     single<PortableVaultRepository> {
-        JvmPortableVaultRepository(userPreferences = get(), recovery = get(), format = get(), storage = get())
+        JvmPortableVaultRepository(
+            userPreferences = get(),
+            recovery = get(),
+            format = get(),
+            storage = get(),
+            coroutinesContextFacade = get(),
+        )
     }
     single<PortableVaultFormat> { JvmPortableCmsVaultFormat(recovery = get()) }
     single<Sha256Service> { JvmSha256Service() }

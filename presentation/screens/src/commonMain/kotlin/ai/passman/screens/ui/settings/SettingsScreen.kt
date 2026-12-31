@@ -36,6 +36,9 @@ fun SettingsScreen(
     snackbarHostState: SnackbarHostState,
     onThemeModeChanged: (ThemeMode) -> Unit,
 ) {
+    DisposableEffect(presenter) {
+        onDispose { presenter.onPortableVaultDialogDismissed() }
+    }
     val uriHandler = LocalUriHandler.current
     val scope = rememberCoroutineScope()
     LaunchedEffect(scope) {
@@ -64,6 +67,9 @@ fun SettingsScreen(
     val themeMode by presenter.themeMode.collectAsState()
     val portableVaultAccess by presenter.portableVaultAccess.collectAsState()
     val portableVaultDialogVisible by presenter.portableVaultDialogVisible.collectAsState()
+    val recoveryProposal by presenter.recoveryProposal.collectAsState()
+    val isUpgradingRecovery by presenter.isUpgradingRecovery.collectAsState()
+    val recoveryUpgradeError by presenter.recoveryUpgradeError.collectAsState()
     val pendingRecoveryReveal by presenter.pendingRecoveryReveal.collectAsState()
     val recoveryPasswordError by presenter.recoveryPasswordError.collectAsState()
     val biometricUnlock by presenter.biometricUnlock.collectAsState()
@@ -124,13 +130,17 @@ fun SettingsScreen(
         onPortableVaultDialogDismissed = presenter::onPortableVaultDialogDismissed,
         onPortableVaultRecoveryCopyClicked = presenter::onPortableVaultRecoveryCopyClicked,
         onPortableVaultRecoveryUpgradeClicked = presenter::onPortableVaultRecoveryUpgradeClicked,
+        proposedRecoveryPhrase = recoveryProposal?.phrase,
+        onPortableVaultRecoveryUpgradeConfirmed = presenter::onPortableVaultRecoveryUpgradeConfirmed,
+        isUpgradingRecovery = isUpgradingRecovery,
+        recoveryUpgradeError = recoveryUpgradeError,
     )
 
     if (pendingRecoveryReveal) {
         MasterPasswordDialog(
             title = "Confirm it's you",
-            message = "Enter your master password to show your recovery phrase. Anyone who has both the phrase " +
-                "and your recovery files can open this vault on any device, so it is not shown without checking.",
+            message = "Enter your master password to see your recovery details. " +
+                "Anyone with your phrase and vault file can open your vault.",
             error = recoveryPasswordError,
             onConfirm = presenter::onRecoveryPasswordEntered,
             onDismiss = presenter::onRecoveryPasswordDismissed,
@@ -189,6 +199,10 @@ fun PreviewSettings() {
         onPortableVaultDialogDismissed = {},
         onPortableVaultRecoveryCopyClicked = {},
         onPortableVaultRecoveryUpgradeClicked = {},
+        proposedRecoveryPhrase = null,
+        onPortableVaultRecoveryUpgradeConfirmed = {},
+        isUpgradingRecovery = false,
+        recoveryUpgradeError = null,
     )
 }
 
