@@ -6,6 +6,9 @@ Download Passman 1.0.5 for desktop below. For Android, follow the build-from-sou
 
 This site describes the current source, which will ship as 1.0.8. Some screens and messages in 1.0.5 differ from what these pages describe.
 
+!!! warning "Backups of a 1.0.5 vault need one more file"
+    Vaults written by 1.0.5 open outside the app only with the recovery phrase **and** the matching `<user>.recovery.p12`. The phrase and the vault file alone are not enough. Back up the whole [data directory](#where-your-data-lives). See [Vault files and backups made before 1.0.8](recovery.md#vault-files-and-backups-made-before-108).
+
 | Platform | File | Size |
 | --- | --- | --- |
 | macOS | [PassMan-1.0.5.dmg](https://pub-91e36a392a674d6796d6674016be2cf5.r2.dev/PassMan-1.0.5.dmg) | 144 MB |

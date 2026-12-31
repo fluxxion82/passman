@@ -56,6 +56,7 @@ Entries are matched by their UUID, an internal identifier. Two entries called "g
 - **Deletion records expire after 90 days.** A device that has been out of contact for longer can bring an entry back when it finally syncs. Expiry keeps old deleted entries from accumulating in the vault.
 - **Entry history is combined.** The merge keeps the earliest known creation time (`createdAt`) and combines activity records from both devices, removing duplicates. It keeps up to 20 records, giving deletion records priority and filling the remaining space with the newest other records.
 - **A UUID survives a rename.** When Passman first reads a legacy row without a UUID, it derives one from the row's name and username. If either value already differs between the two devices, the copies can appear as separate entries after sync. Delete the extra if both represent the same credential.
+- **Two legacy rows with the same name and username share one UUID.** Passman cannot tell them apart. A merge keeps only one of them, and deleting one can make a later merge delete the other too. If you have such a pair from an old version, first add both credentials again as new entries and check them. Only then delete the two old ones.
 
 Passman checks the TLS pin and applies the saved pairing's payload rules before accepting incoming vault data. A signed pairing requires a hybrid envelope and a signature verified against the peer's pinned signing key. A legacy pairing can also accept unsigned payloads. Passman seals the merged vault under this device's own keys.
 
