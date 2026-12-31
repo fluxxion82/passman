@@ -12,21 +12,22 @@ internal fun PasswordDatabaseStorage.convertVault(
     username: String,
     original: ByteArray,
     plaintext: ByteArray,
-    copy: VaultCopy,
+    copy: VaultCopy? = null,
     prepare: () -> Unit,
     sealAndVerify: () -> ByteArray,
     open: (ByteArray) -> ByteArray,
     onReadError: ((String) -> Unit)? = null,
 ): Boolean = withExclusiveLock {
     prepare()
-    val retained = retainPreMigration(username, original, copy)
+    val retained = copy?.let { retainPreMigration(username, original, it) }
     val sealed = sealAndVerify()
     if (!replaceIfUnchanged(username, original, sealed, rotateBackup = false)) return@withExclusiveLock false
 
+    var observed = sealed
     val verified = runCatching {
-        val bytes = read(username)
-        check(bytes.contentEquals(sealed))
-        val opened = open(bytes)
+        observed = read(username)
+        check(observed.contentEquals(sealed))
+        val opened = open(observed)
         try {
             opened.contentEquals(plaintext)
         } finally {
@@ -35,20 +36,23 @@ internal fun PasswordDatabaseStorage.convertVault(
     }.onFailure { if (it is CancellationException) throw it }.getOrDefault(false)
     if (verified) return@withExclusiveLock true
 
-    val restored = runCatching {
-        repeat(ROLLBACK_ATTEMPTS) {
-            if (replaceIfUnchanged(username, sealed, original, rotateBackup = false)) return@runCatching true
-        }
-        false
-    }.onFailure { if (it is CancellationException) throw it }.getOrDefault(false)
+    val restored = (1..ROLLBACK_ATTEMPTS).any {
+        runCatching {
+            replaceIfUnchanged(username, observed, original, rotateBackup = false)
+        }.onFailure { if (it is CancellationException) throw it }.getOrDefault(false)
+    }
     if (!restored) {
         val recovered = runCatching {
             val current = read(username)
-            check(!current.contentEquals(sealed))
+            check(!current.contentEquals(observed))
             open(current).fill(0)
         }.onFailure { if (it is CancellationException) throw it }.isSuccess
         if (!recovered) {
-            val message = "Could not restore the vault. Recover from $retained"
+            val message = if (retained != null) {
+                "Could not restore the vault. Recover from $retained"
+            } else {
+                "Could not restore the vault. Restore it from a backup"
+            }
             KLogger.e { message }
             onReadError?.invoke(message)
         }

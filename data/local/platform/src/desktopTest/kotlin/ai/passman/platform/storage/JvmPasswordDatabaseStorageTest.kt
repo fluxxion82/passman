@@ -4,6 +4,7 @@ import ai.passman.repo.Platform
 import ai.passman.logging.KLogger
 import ai.passman.logging.Logger
 import java.io.File
+import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
@@ -131,8 +132,60 @@ class JvmPasswordDatabaseStorageTest {
         copy.writeBytes(ByteArray(0))
         assertEquals(copy.name, storage.retainPreMigration(user, byteArrayOf(1, 2)))
         assertContentEquals(byteArrayOf(1, 2), copy.readBytes())
-        assertEquals(copy.name, storage.retainPreMigration(user, byteArrayOf(3)))
+        assertEquals(copy.name, storage.retainPreMigration(user, byteArrayOf(1, 2)))
+        assertNull(storage.retainPreMigration(user, byteArrayOf(3)))
+        assertNull(storage.retainPreMigration(user, byteArrayOf(2, 1)))
         assertContentEquals(byteArrayOf(1, 2), copy.readBytes())
+    }
+
+    @Test
+    fun retainedCopiesFallBackToMovingTheCompleteFileEvenWithoutAFileLock() {
+        val platform = object : Platform() {
+            override fun getLocalPath(): String = tmpDir.absolutePath
+        }
+        val failures = listOf(IOException(), UnsupportedOperationException(), SecurityException())
+        for ((index, failure) in failures.withIndex()) {
+            if (failure is SecurityException) {
+                val lock = File(tmpDir, "database/vault.lock")
+                lock.delete()
+                assertTrue(lock.mkdir())
+                assertNull(storage.withExclusiveLock { })
+            }
+            val bytes = byteArrayOf(4, index.toByte())
+            var links = 0
+            val files = JvmPasswordDatabaseStorage(platform) { target, temporary ->
+                links++
+                assertFalse(target.exists())
+                assertContentEquals(bytes, temporary.readBytes())
+                throw failure
+            }
+            val name = assertNotNull(files.retainPreMigration(user, bytes, VaultCopy.LegacyRsa))
+            assertEquals(1, links)
+            assertContentEquals(bytes, File(tmpDir, "database/$name").readBytes())
+        }
+    }
+
+    @Test
+    fun aRacingCopyOfTheSameLengthSurvivesTheFallbackMove() {
+        val platform = object : Platform() {
+            override fun getLocalPath(): String = tmpDir.absolutePath
+        }
+        val other = byteArrayOf(3, 2)
+        val bytes = byteArrayOf(2, 3)
+        var first: File? = null
+        val files = JvmPasswordDatabaseStorage(platform) { target, _ ->
+            if (first == null) {
+                first = target
+                target.writeBytes(other)
+            }
+            throw IOException("link refused")
+        }
+        val name = files.retainPreMigration(user, bytes, VaultCopy.Unreadable)
+        val taken = assertNotNull(first)
+        assertEquals(taken.name + "-2", name)
+        assertContentEquals(other, taken.readBytes())
+        assertContentEquals(bytes, File(tmpDir, "database/$name").readBytes())
+        assertEquals(name, files.retainPreMigration(user, bytes, VaultCopy.Unreadable))
     }
 
     @Test

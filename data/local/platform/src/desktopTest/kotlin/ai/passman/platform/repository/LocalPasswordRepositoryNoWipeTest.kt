@@ -75,9 +75,9 @@ class LocalPasswordRepositoryNoWipeTest {
             writeCount++
             bytes = encryptedBytes
         }
-        override fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy): String {
+        override fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy): String? {
             if (preMigration == null) preMigration = ciphertext
-            return ".premigration.v2"
+            return if (ciphertext.contentEquals(preMigration)) ".premigration.v2" else null
         }
         override fun <T> withExclusiveLock(block: () -> T): T = block()
         override fun replaceIfUnchanged(

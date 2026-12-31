@@ -416,7 +416,7 @@ open class SettingsViewModel(
 
     fun onPortableVaultRecoveryCopyClicked() {
         if (isUpgradingRecovery.value) return
-        val recoveryPassword = portableVaultAccess.value?.recoveryPassword ?: return
+        val recoveryPassword = proposal.value?.phrase ?: portableVaultAccess.value?.recoveryPassword ?: return
         val copy = copyToClipboard ?: run {
             viewModelScope.launch { userMessages.send("Clipboard access is unavailable") }
             return
@@ -466,7 +466,11 @@ open class SettingsViewModel(
         upgradeJob = viewModelScope.launch {
             val outcome = upgrade.commit(saved)
             if (generation != revealGeneration) {
-                if (outcome is Outcome.Success) userMessages.send("Recovery phrase upgraded.")
+                val message = when (outcome) {
+                    is Outcome.Success -> "Recovery phrase upgraded."
+                    is Outcome.Error -> "The recovery phrase upgrade did not finish. Open Portable Vault Recovery to check."
+                }
+                userMessages.send(message)
                 return@launch
             }
             refreshRecovery(generation, (outcome as? Outcome.Error)?.message)

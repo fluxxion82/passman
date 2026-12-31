@@ -2111,9 +2111,9 @@ class KeyringBootstrapTest {
         override fun write(username: String, encryptedBytes: ByteArray) {
             vaults[username] = encryptedBytes
         }
-        override fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy): String {
+        override fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy): String? {
             preMigration.putIfAbsent(username, ciphertext)
-            return ".premigration.v2"
+            return if (ciphertext.contentEquals(preMigration[username])) ".premigration.v2" else null
         }
         override fun <T> withExclusiveLock(block: () -> T): T = block()
         override fun replaceIfUnchanged(

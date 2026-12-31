@@ -25,8 +25,8 @@ interface PasswordDatabaseStorage {
      */
     fun delete(username: String)
 
-    /** Return the filename kept. The first V2 copy stays, portable copies are matched by content. */
-    fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy = VaultCopy.V2): String
+    /** Return the filename for these exact bytes, or null when an older V2 copy was kept. */
+    fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy = VaultCopy.V2): String?
 
     /** Return null without running the block if cross-process exclusion is unavailable. */
     fun <T> withExclusiveLock(block: () -> T): T?

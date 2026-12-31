@@ -9,6 +9,7 @@ import ai.passman.domain.connectivity.model.TrustedDevice
 import ai.passman.platform.storage.PasswordDatabaseStorage
 import ai.passman.platform.storage.VaultCopy
 import ai.passman.platform.transfer.PasswordTransferService
+import ai.passman.platform.vault.MissingRecoveryRecord
 import ai.passman.platform.vault.NewerRecoveryRecordRequired
 import ai.passman.platform.vault.PortableVaultFormat
 import ai.passman.platform.vault.VaultKind
@@ -583,7 +584,7 @@ class LocalPasswordRepository(
         }
     }.getOrElse {
         if (it is CancellationException) throw it
-        if (it is NewerRecoveryRecordRequired) {
+        if (it is MissingRecoveryRecord || it is NewerRecoveryRecordRequired) {
             onReadError?.invoke(it.message.orEmpty())
         } else {
             KLogger.e { "$caller: failed to open the vault, preserving ciphertext (${it::class.simpleName})" }

@@ -11,6 +11,7 @@ import ai.passman.domain.settings.model.PortableVaultStatus
 import ai.passman.platform.crypto.SecureRandomService
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.platform.vault.CmsKekVaultCodec
+import ai.passman.platform.vault.MissingRecoveryRecord
 import ai.passman.platform.vault.VaultKind
 import ai.passman.platform.vault.openLegacyVault
 import ai.passman.platform.vault.vaultKind
@@ -30,8 +31,6 @@ import java.security.PrivateKey
 import java.security.cert.X509Certificate
 import java.util.Base64
 import kotlin.coroutines.cancellation.CancellationException
-
-internal class MissingRecoveryRecord : IllegalStateException("Open your password list first")
 
 class JvmPortableVaultRecovery(
     private val platform: Platform,
@@ -123,7 +122,12 @@ class JvmPortableVaultRecovery(
 
     internal fun snapshot(username: String, sessionKey: VaultSessionKey): Snapshot {
         val file = materialFile(username)
-        if (Files.notExists(file.toPath(), NOFOLLOW_LINKS)) throw MissingRecoveryRecord()
+        if (Files.notExists(file.toPath(), NOFOLLOW_LINKS)) {
+            val vault = vaultFile(username)
+            val portable = !Files.notExists(vault.toPath(), NOFOLLOW_LINKS) &&
+                vaultKind(vault.readBytes()) != VaultKind.NotPortable
+            throw MissingRecoveryRecord(portable)
+        }
         val bytes = file.readBytes()
         return Snapshot(bytes, unseal(username, sessionKey, bytes))
     }

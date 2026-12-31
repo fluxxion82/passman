@@ -166,15 +166,20 @@ class PortableVaultDialogTest {
 
     @Test
     fun `the saved phrase confirmation is separate from requesting an upgrade`() = runComposeUiTest {
+        var copies = 0
         var commits = 0
         showDialog(
             PortableVaultRecoveryFormat.LegacyBase64Url, false,
-            proposed = "proposed phrase", onConfirm = { commits++ },
+            proposed = "proposed phrase", onCopy = { copies++ }, onConfirm = { commits++ },
         )
         onNodeWithText("test-secret").assertDoesNotExist()
         onNodeWithText("Copy recovery password").assertDoesNotExist()
         onNodeWithText("Cancel").assertIsDisplayed()
-        runOnIdle { assertEquals(0, commits) }
+        onNodeWithText("Copy recovery phrase").performScrollTo().performClick()
+        runOnIdle {
+            assertEquals(1, copies)
+            assertEquals(0, commits)
+        }
         onNodeWithText("I have saved this phrase").performScrollTo().performClick()
         runOnIdle { assertEquals(1, commits) }
     }
@@ -189,6 +194,7 @@ class PortableVaultDialogTest {
         previous: String? = null,
         proposed: String? = null,
         onUpgrade: () -> Unit = {},
+        onCopy: () -> Unit = {},
         onConfirm: () -> Unit = {},
     ) {
         val icon = ColorPainter(Color.Transparent)
@@ -250,7 +256,7 @@ class PortableVaultDialogTest {
                 portableVaultDialogVisible = visible.value,
                 onPortableVaultAccessClick = {},
                 onPortableVaultDialogDismissed = { visible.value = false },
-                onPortableVaultRecoveryCopyClicked = {},
+                onPortableVaultRecoveryCopyClicked = onCopy,
                 onPortableVaultRecoveryUpgradeClicked = onUpgrade,
                 proposedRecoveryPhrase = proposed,
                 onPortableVaultRecoveryUpgradeConfirmed = onConfirm,

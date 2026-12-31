@@ -436,6 +436,37 @@ class SettingsViewModelTest {
     }
 
     @Test
+    fun `copying the proposed phrase does not commit it and dismissal disables copying`() = runTest {
+        val copy = mockk<CopyToClipboard>(relaxed = true)
+        val vm = newVm(
+            userRepository = AcceptingUserRepository,
+            getPortableVaultAccess = GetPortableVaultAccess(vault),
+            upgradePortableVaultRecovery = UpgradePortableVaultRecovery(vault),
+            copyToClipboard = copy,
+        )
+        vm.revealRecovery()
+        runCurrent()
+        vm.onPortableVaultRecoveryUpgradeClicked()
+        runCurrent()
+        vm.onPortableVaultRecoveryCopyClicked()
+        runCurrent()
+
+        coVerify(exactly = 1) { copy.invoke(vault.proposal.phrase) }
+        assertEquals("Recovery secret copied", vm.userMessages.tryReceive().getOrNull())
+        assertTrue(vm.recoveryProposal.value === vault.proposal)
+        assertEquals(0, vault.upgrades)
+        assertEquals(legacyAccess(), vault.stored)
+
+        vm.onPortableVaultDialogDismissed()
+        vm.onPortableVaultRecoveryCopyClicked()
+        runCurrent()
+        coVerify(exactly = 1) { copy.invoke(any()) }
+        assertNull(vm.userMessages.tryReceive().getOrNull())
+        assertNull(vm.recoveryProposal.value)
+        assertEquals(0, vault.upgrades)
+    }
+
+    @Test
     fun `an upgrade hides both secrets until the confirmed change is read back`() = runTest {
         val vm = startUpgrade()
         assertNull(vm.recoveryProposal.value)
@@ -899,13 +930,18 @@ class SettingsViewModelTest {
         runCurrent()
 
         assertTrue(vault.upgradeFinished)
+        assertEquals(
+            "The recovery phrase upgrade did not finish. Open Portable Vault Recovery to check.",
+            vm.userMessages.tryReceive().getOrNull(),
+        )
         assertNull(vm.userMessages.tryReceive().getOrNull())
+        assertNull(vm.recoveryProposal.value)
         assertNull(vm.portableVaultAccess.value)
         assertFalse(vm.portableVaultDialogVisible.value)
     }
 
     @Test
-    fun `an upgrade failure after dismissal is silent`() = runTest {
+    fun `an upgrade failure after dismissal warns without reopening recovery`() = runTest {
         val vm = startUpgrade()
         vm.onPortableVaultDialogDismissed()
         runCurrent()
@@ -921,7 +957,7 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun `an upgrade failure after an idle lock is silent`() = runTest {
+    fun `an upgrade failure after an idle lock warns without revealing the phrase`() = runTest {
         val vm = startUpgrade()
         sessionLock.update()
         runCurrent()

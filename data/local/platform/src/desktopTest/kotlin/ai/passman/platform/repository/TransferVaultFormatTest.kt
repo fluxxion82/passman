@@ -500,14 +500,7 @@ class TransferVaultFormatTest {
         assertTrue(isSuiteFive(storage.read(user)))
     }
 
-    /**
-     * **Overwrite** stays best-effort, and deliberately.
-     *
-     * Discarding the local vault is the entire point of the action — the user picked it, often
-     * precisely because the local copy is the broken one, and it may not decrypt at all. Failing the
-     * reconcile because a copy of bytes nobody can read could not be written would leave them unable
-     * to take the peer's vault, which is the outcome they asked for.
-     */
+    /** The downgrade copy remains optional on Overwrite when the local vault opens. */
     @Test
     fun `an overwrite proceeds when the downgrade copy cannot be retained`() = runBlocking<Unit> {
         storage.create(user, JvmCryptoService().encryptBytes(json(entry("gmail")), rsaPublic))
@@ -778,6 +771,79 @@ class TransferVaultFormatTest {
     }
 
     @Test
+    fun `merging an empty staged vault preserves both local twins byte for byte`() = runBlocking<Unit> {
+        val twins = json(entry("bank", password = "one"), entry("bank", password = "two"))
+        val live = vaultCipher.encryptVault(twins, sessionKey)
+        storage.create(user, live)
+        val backup = File(root, "database/${user.hashCode()}_encrypted_passman.database.bak")
+        backup.writeBytes(byteArrayOf(7))
+        for (empty in listOf(ByteArray(0), json())) {
+            stageInbound(vaultCipher.encryptVault(empty, sessionKey))
+            assertIs<Outcome.Success<Unit>>(repository().executeReconcileAction(ReconcileAction.Merge))
+            assertContentEquals(live, storage.read(user))
+            assertContentEquals(byteArrayOf(7), backup.readBytes())
+            assertFalse(File(root, "database/tmp/${VaultStaging.INBOUND_VAULT}").exists())
+            assertFalse(File(root, "database/tmp/${VaultStaging.RECONCILING_VAULT}").exists())
+        }
+    }
+
+    @Test
+    fun `an empty merge still requires a readable live vault`() = runBlocking<Unit> {
+        val damaged = byteArrayOf(1, 2, 3)
+        storage.create(user, damaged)
+        val incoming = vaultCipher.encryptVault(json(), sessionKey)
+        stageInbound(incoming)
+        val repo = repository()
+        assertIs<Outcome.Error>(repo.executeReconcileAction(ReconcileAction.Merge))
+        assertContentEquals(damaged, storage.read(user))
+        assertContentEquals(incoming, File(root, "database/tmp/${VaultStaging.RECONCILING_VAULT}").readBytes())
+        val empty = vaultCipher.encryptVault(ByteArray(0), sessionKey)
+        storage.write(user, empty)
+        assertIs<Outcome.Success<Unit>>(repo.executeReconcileAction(ReconcileAction.Merge))
+        assertContentEquals(empty, storage.read(user))
+    }
+
+    @Test
+    fun `overwrite refuses zero bytes but accepts an explicit empty list`() = runBlocking<Unit> {
+        val live = vaultCipher.encryptVault(json(entry("bank")), sessionKey)
+        storage.create(user, live)
+        val backup = File(root, "database/${user.hashCode()}_encrypted_passman.database.bak")
+        backup.writeBytes(byteArrayOf(7))
+        val incoming = vaultCipher.encryptVault(ByteArray(0), sessionKey)
+        stageInbound(incoming)
+        val repo = repository()
+        assertIs<Outcome.Error>(repo.executeReconcileAction(ReconcileAction.Overwrite))
+        assertContentEquals(live, storage.read(user))
+        assertContentEquals(byteArrayOf(7), backup.readBytes())
+        val staged = File(root, "database/tmp/${VaultStaging.RECONCILING_VAULT}")
+        assertContentEquals(incoming, staged.readBytes())
+        staged.writeBytes(vaultCipher.encryptVault(json(), sessionKey))
+        assertIs<Outcome.Success<Unit>>(repo.executeReconcileAction(ReconcileAction.Overwrite))
+        assertTrue(storedEntries().isEmpty())
+    }
+
+    @Test
+    fun `overwrite must retain a truncated vault even when its format is unrecognizable`() = runBlocking<Unit> {
+        val format = JvmPortableCmsVaultFormat(JvmPortableVaultRecovery(platform, JvmSecureRandomService()))
+        val damaged = format.seal(user, json(entry("local")), sessionKey).copyOf(3)
+        assertEquals(VaultKind.NotPortable, format.kind(damaged))
+        storage.create(user, damaged)
+        val incoming = vaultCipher.encryptVault(json(entry("peer")), sessionKey)
+        stageInbound(incoming)
+        val blocked = repository(FailingRetentionStorage(storage), format)
+        assertIs<Outcome.Error>(blocked.executeReconcileAction(ReconcileAction.Overwrite))
+        assertContentEquals(damaged, storage.read(user))
+        assertContentEquals(incoming, File(root, "database/tmp/${VaultStaging.RECONCILING_VAULT}").readBytes())
+
+        val repo = repository(portableVaultFormat = format)
+        assertIs<Outcome.Success<Unit>>(repo.executeReconcileAction(ReconcileAction.Overwrite))
+        val hash = Hex.toHexString(MessageDigest.getInstance("SHA-256").digest(damaged))
+        val saved = File(root, "database/${user.hashCode()}_encrypted_passman.database.unreadable.$hash")
+        assertContentEquals(damaged, saved.readBytes())
+        assertEquals(VaultKind.Current, format.kind(storage.read(user)))
+    }
+
+    @Test
     fun mergeAndOverwriteRequireTheRsaCopyAndNeverFileCurrentVaults() = runBlocking<Unit> {
         val recovery = JvmPortableVaultRecovery(platform, JvmSecureRandomService())
         val format = JvmPortableCmsVaultFormat(recovery)
@@ -966,7 +1032,7 @@ class TransferVaultFormatTest {
     /** Real storage that cannot write the one-generation downgrade copy. */
     private class FailingRetentionStorage(private val delegate: PasswordDatabaseStorage) :
         PasswordDatabaseStorage by delegate {
-        override fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy): String =
+        override fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy): String? =
             throw java.io.IOException("simulated retention failure")
     }
 

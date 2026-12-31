@@ -2,17 +2,25 @@ package ai.passman.platform.recovery
 
 import ai.passman.crypto.vault.PasswordVaultCipher
 import ai.passman.crypto.vault.VaultSession
+import ai.passman.domain.base.CoroutinesContextFacade
 import ai.passman.domain.base.defaultContextFacade
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.initialization.models.UserState
+import ai.passman.domain.settings.CopyToClipboard
 import ai.passman.domain.settings.exception.PortableVaultFailure
+import ai.passman.domain.settings.model.ClipboardExpiry
 import ai.passman.domain.settings.model.PortableVaultAccess
 import ai.passman.domain.settings.model.PortableVaultStatus
 import ai.passman.domain.settings.model.PortableVaultUpgradeProposal
+import ai.passman.domain.settings.repository.ClipboardPreferences
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.models.Password
 import ai.passman.domain.user.repository.UserPreferences
 import ai.passman.platform.crypto.JvmSecureRandomService
+import ai.passman.platform.service.ClipToken
+import ai.passman.platform.service.DesktopSettingsService
+import ai.passman.platform.service.ExpiringClipboard
+import ai.passman.platform.service.SystemClipboard
 import ai.passman.platform.storage.JvmPasswordDatabaseStorage
 import ai.passman.platform.storage.PasswordDatabaseStorage
 import ai.passman.platform.vault.JvmPortableCmsVaultFormat
@@ -33,8 +41,12 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.koin.core.context.startKoin
 import org.koin.core.context.stopKoin
@@ -99,6 +111,71 @@ class JvmPortableVaultRepositoryTest {
             assertTrue(!root.resolve("keystore").exists())
         } finally {
             key.destroy()
+        }
+    }
+
+    @Test
+    fun missingRecordRequiresAKeystoreBackupOnlyForPortableVaults() = runTest {
+        preferences.user.complete(AppUser.LoggedIn("work", Password("h", "s")))
+        val cipher = PasswordVaultCipher()
+        val key = cipher.createSession("login").sessionKey
+        try {
+            session.bind(key)
+            val plain = "[]".encodeToByteArray()
+            val writer = LegacyVaultWriter(root, "work")
+            writer.install(1, key)
+            val rsa = writer.seal(plain)
+            val current = format.seal("work", plain, key)
+            assertTrue(writer.record.delete())
+            for (vault in listOf(rsa, current)) {
+                storage.write("work", vault)
+                val error = assertIs<Outcome.Error>(repository.getAccess())
+                assertEquals(
+                    "The recovery record of this vault is missing. Restore the keystore folder from a backup",
+                    error.message,
+                )
+                assertFalse(writer.record.exists())
+                assertContentEquals(vault, storage.read("work"))
+            }
+            storage.write("work", cipher.encryptVault(plain, key))
+            assertEquals("Open your password list first", assertIs<Outcome.Error>(repository.getAccess()).message)
+        } finally {
+            session.destroy()
+        }
+    }
+
+    @Test
+    fun `access proposal and confirmation use the io context for recovery files and vault locks`() = runTest {
+        preferences.user.complete(AppUser.LoggedIn("work", Password("h", "s")))
+        val key = PasswordVaultCipher().createSession("login").sessionKey
+        try {
+            session.bind(key)
+            val writer = LegacyVaultWriter(root, "work")
+            writer.install(1, key)
+            storage.create("work", writer.seal("[]".encodeToByteArray()))
+            val inIo = ThreadLocal<Boolean>()
+            val contexts = object : CoroutinesContextFacade by defaultContextFacade() {
+                override val io = defaultContextFacade().io + inIo.asContextElement(true)
+            }
+            val checked = object : Platform() {
+                override fun getLocalPath(): String {
+                    check(inIo.get() == true)
+                    return root.absolutePath
+                }
+            }
+            val files = object : PasswordDatabaseStorage by storage {
+                override fun <T> withExclusiveLock(block: () -> T): T? {
+                    check(inIo.get() == true)
+                    return storage.withExclusiveLock(block)
+                }
+            }
+            val records = JvmPortableVaultRecovery(checked, JvmSecureRandomService())
+            val repo = JvmPortableVaultRepository(preferences, records, JvmPortableCmsVaultFormat(records), files, contexts)
+            assertIs<Outcome.Success<PortableVaultAccess>>(repo.getAccess())
+            val saved = assertIs<Outcome.Success<PortableVaultUpgradeProposal>>(repo.proposeUpgrade()).value
+            assertIs<Outcome.Success<Unit>>(repo.commitUpgrade(saved))
+        } finally {
+            session.destroy()
         }
     }
 
@@ -190,6 +267,49 @@ class JvmPortableVaultRepositoryTest {
             assertContentEquals(rsa, storage.read("work"))
             assertTrue(writer.p12.delete())
             assertEquals(upgraded.copy(status = PortableVaultStatus.Unreadable, pkcs12Path = null), access())
+        } finally {
+            session.destroy()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `copying a proposal expires without changing the converted vault or its record`() = runTest {
+        preferences.user.complete(AppUser.LoggedIn("work", Password("h", "s")))
+        val key = PasswordVaultCipher().createSession("login").sessionKey
+        try {
+            session.bind(key)
+            val writer = LegacyVaultWriter(root, "work")
+            writer.install(1, key)
+            storage.create("work", writer.seal("[]".encodeToByteArray()))
+            val proposal = assertIs<Outcome.Success<PortableVaultUpgradeProposal>>(repository.proposeUpgrade()).value
+            val vault = storage.read("work")
+            val record = writer.record.readBytes()
+            var clip: String? = null
+            val system = object : SystemClipboard {
+                override fun write(text: String): ClipToken {
+                    clip = text
+                    return object : ClipToken {
+                        override fun stillOurs() = true
+                    }
+                }
+
+                override fun clear() {
+                    clip = null
+                }
+            }
+            val expiry = object : ClipboardPreferences {
+                override suspend fun getExpiry() = ClipboardExpiry.Default
+                override suspend fun setExpiry(expiry: ClipboardExpiry) = error("unexpected preference change")
+            }
+            val copy = CopyToClipboard(DesktopSettingsService(ExpiringClipboard(system, expiry, backgroundScope), platform))
+            copy(proposal.phrase)
+            assertTrue(clip == proposal.phrase)
+            advanceTimeBy(ClipboardExpiry.Default.duration)
+            runCurrent()
+            assertTrue(clip == null)
+            assertContentEquals(vault, storage.read("work"))
+            assertContentEquals(record, writer.record.readBytes())
         } finally {
             session.destroy()
         }

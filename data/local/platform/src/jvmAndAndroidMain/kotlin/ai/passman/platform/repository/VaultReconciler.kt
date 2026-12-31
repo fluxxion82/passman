@@ -81,8 +81,15 @@ internal class VaultReconciler(
                             KLogger.w { "reconcile: could not capture ${staged.name}; another pass has it" }
                             return@forEach
                         }
-                        val result = runCatching {
-                            val newJsonString = openedJson(newDb.readBytes())
+                        val result = runCatching reconcile@{
+                            val merging = reconcileAction == ReconcileAction.Merge
+                            val newEntries = entriesOf(newDb.readBytes(), allowEmpty = merging)
+                            if (merging && newEntries.isEmpty()) {
+                                // Keying the live rows by UUID can collapse twins even with nothing to merge.
+                                entriesOf(passwordDatabaseStorage.read(user.userName))
+                                check(newDb.delete())
+                                return@reconcile
+                            }
                             // Read, merge and publish under a compare-and-swap, retried - the shape
                             // LocalPasswordRepository.mutateVault uses for every other vault write.
                             // This path used to read the vault, spend a decrypt, a merge and an
@@ -94,21 +101,8 @@ internal class VaultReconciler(
                                 if (published) return@repeat
                                 val existing = passwordDatabaseStorage.read(user.userName)
 
-                                // Both sides are stabilised before anything is keyed or written. The
-                                // staged file can come from a build that has no uuid field at all, and
-                                // taking its rows verbatim would publish a vault whose entries have no
-                                // identity — silently discarding the identities the local rows already
-                                // carry, and handing the next rename a duplicate. Deriving here reaches
-                                // the same values the peer derives for itself.
-                                val entries = if (reconcileAction == ReconcileAction.Merge) {
-                                    val curJsonString = openedJson(existing)
-
-                                    // VaultJson (lenient on unknown keys): the staged file can come from
-                                    // a build one field ahead of this one — see VaultJson's KDoc.
-                                    val curEntries =
-                                        entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(curJsonString))
-                                    val newEntries =
-                                        entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(newJsonString))
+                                val entries = if (merging) {
+                                    val curEntries = entriesOf(existing)
 
                                     // Keyed on uuid, like LocalPasswordRepository.mergePasswordEntries:
                                     // on two migrated vaults the uuid is a relabelling of entryName, so
@@ -138,7 +132,7 @@ internal class VaultReconciler(
                                     // gap this schema step missed; there is no local row left to union
                                     // against. Expiry is left to the next read, which reaps on a path
                                     // that already writes.
-                                    entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(newJsonString))
+                                    newEntries
                                 }
 
                                 val key = sessionKey()
@@ -267,7 +261,7 @@ internal class VaultReconciler(
         }
     }
 
-    private fun prepareReplacement(
+    private suspend fun prepareReplacement(
         username: String,
         existing: ByteArray,
         action: ReconcileAction,
@@ -275,9 +269,9 @@ internal class VaultReconciler(
     ) {
         val portable = portableVaultFormat
         val kind = portable?.kind(existing) ?: VaultKind.NotPortable
-        val unreadable = if (portable != null && kind != VaultKind.NotPortable && action == ReconcileAction.Overwrite) {
+        val unreadable = if (existing.isNotEmpty() && action == ReconcileAction.Overwrite) {
             try {
-                portable.open(username, existing, key).fill(0)
+                openVault(existing).fill(0)
                 false
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
@@ -287,7 +281,9 @@ internal class VaultReconciler(
 
         portable?.prepareSeal(username, key)
         when {
-            unreadable -> passwordDatabaseStorage.retainPreMigration(username, existing, VaultCopy.Unreadable)
+            unreadable -> {
+                checkNotNull(passwordDatabaseStorage.retainPreMigration(username, existing, VaultCopy.Unreadable))
+            }
             kind == VaultKind.LegacyRsa -> passwordDatabaseStorage.retainPreMigration(username, existing, VaultCopy.LegacyRsa)
             kind == VaultKind.NotPortable && existing.isNotEmpty() &&
                 (portable != null || !isSuiteFiveVault(existing)) -> {
@@ -301,17 +297,24 @@ internal class VaultReconciler(
         }
     }
 
-    private suspend fun openedJson(bytes: ByteArray): String {
-        val plaintext = openVault(bytes)
+    /**
+     * Both sides go through here before anything is keyed or written. A staged file can come from a
+     * build without a uuid field: taking its rows verbatim would publish entries without an identity
+     * and hand the next rename a duplicate. Deriving here reaches the values the peer derives itself.
+     * It can also be one field ahead of this build, hence the lenient [VaultJson].
+     */
+    private suspend fun entriesOf(sealed: ByteArray, allowEmpty: Boolean = true): List<PasswordEntry> {
+        val plaintext = openVault(sealed)
         try {
-            return if (plaintext.isEmpty()) "[]" else plaintext.decodeToString()
+            if (plaintext.isEmpty()) {
+                check(allowEmpty) { "empty overwrite payload" }
+                return emptyList()
+            }
+            return entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(plaintext.decodeToString()))
         } finally {
             plaintext.fill(0)
         }
     }
-
-    private suspend fun entriesOf(sealed: ByteArray): List<PasswordEntry> =
-        entryIdentity.stabilize(VaultJson.decodeFromString<List<PasswordEntry>>(openedJson(sealed)))
 
     private fun restoreClaimed(claimed: File) {
         runCatching {

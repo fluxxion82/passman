@@ -69,25 +69,25 @@ internal class RecoveryUpgrade(
         repeat(RESEAL_ATTEMPTS) {
             val live = storage.read(username)
             val plaintext = format.open(username, live, key)
-            val replacement = try {
-                if (format.kind(live) == VaultKind.LegacyRsa) {
-                    // An old backup may have been restored since the proposal.
-                    recovery.existingRecordForSeal(username, key)
-                    storage.retainPreMigration(username, live, VaultCopy.LegacyRsa)
-                }
-                format.sealAndVerify(username, plaintext, key)
+            val published = try {
+                // An old backup may have been restored since the proposal.
+                val copy = if (format.kind(live) == VaultKind.LegacyRsa) VaultCopy.LegacyRsa else null
+                storage.convertVault(
+                    username, live, plaintext, copy,
+                    prepare = { recovery.existingRecordForSeal(username, key) },
+                    sealAndVerify = { format.sealAndVerify(username, plaintext, key) },
+                    open = { bytes ->
+                        val result = CmsKekVaultCodec.open(bytes, listOf(proposal.phrase))
+                        check(result is CmsKekVaultCodec.Opened) { "the vault does not open with the new phrase" }
+                        result.plaintext
+                    },
+                )
+            } catch (_: IOException) {
+                error("vault reseal failed")
             } finally {
                 plaintext.fill(0)
             }
-            val published = try {
-                storage.withExclusiveLock { storage.replaceIfUnchanged(username, live, replacement) }
-            } catch (_: IOException) {
-                error("vault reseal failed")
-            }
-            if (published == true) {
-                val verified = CmsKekVaultCodec.open(storage.read(username), listOf(proposal.phrase))
-                check(verified is CmsKekVaultCodec.Opened) { "the vault does not open with the new phrase" }
-                verified.plaintext.fill(0)
+            if (published) {
                 check(recovery.readRecord(username, key).secret == proposal.phrase) {
                     "recovery record changed during upgrade"
                 }

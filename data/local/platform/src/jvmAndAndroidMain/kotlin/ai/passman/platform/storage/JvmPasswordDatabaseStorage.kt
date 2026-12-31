@@ -55,7 +55,10 @@ internal const val VAULT_LOCK_RETRY_DELAY_MS = 50L
  */
 private enum class VaultExclusion { HELD, CONTENDED, ERRORED }
 
-class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatabaseStorage {
+class JvmPasswordDatabaseStorage(
+    private val platform: Platform,
+    private val link: (File, File) -> Unit = { target, temporary -> Files.createLink(target.toPath(), temporary.toPath()) },
+) : PasswordDatabaseStorage {
     private val passwordDbDir = "${platform.getLocalPath()}${File.separator}database${File.separator}"
 
     private val lockFile = File(passwordDbDir, LOCK_FILE_NAME)
@@ -139,7 +142,7 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
     }
 
     @Synchronized
-    override fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy): String =
+    override fun retainPreMigration(username: String, ciphertext: ByteArray, copy: VaultCopy): String? =
         withVaultLock {
             require(ciphertext.isNotEmpty()) { "refusing to retain an empty pre-migration copy" }
             val base = when (copy) {
@@ -166,11 +169,14 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
                 if (copy == VaultCopy.V2) {
                     check(regular) { "unusable pre-migration copy" }
                     // An empty file holds nothing to keep, and refusing it would block every later save.
-                    if (target.length() == 0L) publish(target, ciphertext)
-                    break
+                    if (target.length() == 0L) {
+                        publish(target, ciphertext)
+                        break
+                    }
                 }
                 if (regular && target.length() == ciphertext.size.toLong() &&
                     target.readBytes().contentEquals(ciphertext)) break
+                if (copy == VaultCopy.V2) return@withVaultLock null
                 check(Files.exists(path, NOFOLLOW_LINKS)) { "cannot inspect retained vault" }
                 index++
                 target = File(base.path + "-" + index)
@@ -310,7 +316,7 @@ class JvmPasswordDatabaseStorage(private val platform: Platform) : PasswordDatab
 
     private fun publishRetained(tmp: File, target: File) {
         try {
-            Files.createLink(target.toPath(), tmp.toPath())
+            link(target, tmp)
         } catch (failure: FileAlreadyExistsException) {
             throw failure
         } catch (failure: Exception) {

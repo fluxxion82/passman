@@ -13,6 +13,7 @@ import ai.passman.domain.settings.exception.PortableVaultFailure
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.repository.UserPreferences
 import ai.passman.platform.storage.PasswordDatabaseStorage
+import ai.passman.platform.vault.MissingRecoveryRecord
 import ai.passman.platform.vault.NewerRecoveryRecordRequired
 import ai.passman.platform.vault.PortableVaultFormat
 import ai.passman.repo.di.VAULT_SESSION_HANDLE

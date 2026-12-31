@@ -397,6 +397,8 @@ private fun PortableVaultAccessDialog(
                                 style = MaterialTheme.typography.bodySmall,
                             )
                             Spacer(Modifier.height(12.dp))
+                            PassmanPrimaryButton(text = "Copy recovery phrase", onClick = onCopy)
+                            Spacer(Modifier.height(12.dp))
                             PassmanPrimaryButton(text = "I have saved this phrase", onClick = onConfirm)
                         }
                     }
