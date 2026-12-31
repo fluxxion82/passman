@@ -24,11 +24,13 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.navigation.compose.rememberNavController
 import io.mockk.coEvery
 import io.mockk.mockk
 import kotlin.test.Test
+import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flowOf
 
@@ -42,6 +44,9 @@ class TrustedDevicesScreenTest {
     )
     private val legacy = TrustedDevice(name = "Laptop", fingerprint = "AA:BB", lastHost = "192.0.2.20")
     private val signed = legacy.copy(pairingSecurity = PairingSecurity.SignedHybridRequired)
+    private val qrEvents = MutableSharedFlow<QrPairingEvent>(extraBufferCapacity = 1)
+    private val replacementWarning =
+        "This replaces the saved pairing \"Laptop\". If this is a different device, change the name first."
 
     @Test
     fun `manual pairing needs all four matching rows before confirmation`() = runComposeUiTest {
@@ -51,6 +56,7 @@ class TrustedDevicesScreenTest {
         onNodeWithText("Start pairing").performScrollTo().performClick()
         onNode(hasSetTextAction()).performScrollTo().performTextInput(legacy.name)
 
+        onNodeWithText("This replaces the saved pairing", substring = true).assertDoesNotExist()
         onAllNodes(isToggleable()).assertCountEquals(4)
         for (row in rows) {
             onNodeWithText("Confirm pairing").assertIsNotEnabled()
@@ -66,6 +72,7 @@ class TrustedDevicesScreenTest {
         showDevices(verifiedViaQr = true)
 
         onNodeWithText("Verified via QR", substring = true).performScrollTo().assertIsDisplayed()
+        onNodeWithText("This replaces the saved pairing", substring = true).assertDoesNotExist()
         onNodeWithText(rows.joinToString("\n")).assertExists()
         onAllNodes(isToggleable()).assertCountEquals(0)
     }
@@ -104,6 +111,50 @@ class TrustedDevicesScreenTest {
         onNodeWithText("Pairing again with \"Laptop\".", substring = true).assertIsDisplayed()
     }
 
+    @Test
+    fun `a verified re-pair warns about replacement until the name is edited`() = runComposeUiTest {
+        showDevices(devices = listOf(legacy))
+        onNodeWithText("Upgrade pairing security").performScrollTo().performClick()
+        runOnIdle {
+            assertTrue(qrEvents.tryEmit(QrPairingEvent.VerifiedInbound(rows.joinToString(" "), legacy.lastHost)))
+        }
+
+        onNodeWithText("Verified via QR", substring = true).performScrollTo().assertIsDisplayed()
+        onNodeWithText(replacementWarning).performScrollTo().assertIsDisplayed()
+        onNode(hasSetTextAction()).performScrollTo().performTextReplacement("Tablet")
+
+        onNode(hasSetTextAction() and hasText("Tablet")).assertExists()
+        onNodeWithText("This replaces the saved pairing", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `a typed re-pair warns about replacement under the saved name`() = runComposeUiTest {
+        showDevices(devices = listOf(legacy))
+        onNodeWithText("Upgrade pairing security").performScrollTo().performClick()
+        onNodeWithText("Enter address manually").performScrollTo().performClick()
+        onNodeWithText("Start pairing").performScrollTo().performClick()
+
+        onNodeWithText(replacementWarning).performScrollTo().assertIsDisplayed()
+        onNodeWithText("Stop re-pairing").assertDoesNotExist()
+        onNodeWithText("Cancel").assertExists()
+    }
+
+    @Test
+    fun `stopping a manual re-pair removes the notice and leaves an empty address field`() = runComposeUiTest {
+        showDevices(devices = listOf(legacy))
+        onNodeWithText("Upgrade pairing security").performScrollTo().performClick()
+        onNodeWithText("Enter address manually").performScrollTo().performClick()
+
+        onNodeWithText("start pairing on both devices", substring = true).performScrollTo().assertIsDisplayed()
+        onNode(hasSetTextAction() and hasText(legacy.lastHost)).assertExists()
+        onNodeWithText("Stop re-pairing").performScrollTo().performClick()
+
+        onNodeWithText("Pairing again with", substring = true).assertDoesNotExist()
+        onNodeWithText("Stop re-pairing").assertDoesNotExist()
+        onNode(hasSetTextAction() and hasText("")).assertExists()
+        onNodeWithText("Start pairing").assertIsNotEnabled()
+    }
+
     private fun ComposeUiTest.showDevices(
         devices: List<TrustedDevice> = emptyList(),
         verifiedViaQr: Boolean = false,
@@ -135,9 +186,7 @@ class TrustedDevicesScreenTest {
             stopPairingServer = mockk(relaxed = true),
             generatePairingQrPayload = mockk { coEvery { this@mockk.invoke(any()) } returns Outcome.Success(code) },
             dismissPairingQr = mockk(relaxed = true),
-            observeQrPairingEvents = mockk {
-                coEvery { this@mockk.invoke(Unit) } returns MutableSharedFlow<QrPairingEvent>()
-            },
+            observeQrPairingEvents = mockk { coEvery { this@mockk.invoke(Unit) } returns qrEvents },
             getArmedQrPairing = mockk {
                 coEvery { this@mockk.invoke(Unit) } returns pending.takeIf { verifiedViaQr }
             },

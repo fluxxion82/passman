@@ -157,6 +157,7 @@ class TrustedDevicesViewModel(
     val pairName = MutableStateFlow("")
     private val _rePairing = MutableStateFlow<String?>(null)
     val rePairing: StateFlow<String?> = _rePairing.asStateFlow()
+    private var prefilledPairAddress: String? = null
 
     /** The rows the user compared on both screens, reset on every new ceremony. */
     private val _comparedRows = MutableStateFlow<Set<Int>>(emptySet())
@@ -425,6 +426,7 @@ class TrustedDevicesViewModel(
 
     fun onPairNameChanged(value: String) {
         _rePairing.value = null
+        prefilledPairAddress = null
         pairName.value = value
     }
 
@@ -699,6 +701,8 @@ class TrustedDevicesViewModel(
         // Abandon whatever ceremony operation is mid-flight (a hung fetch included) before
         // discarding the exchange; a cancelled begin must never publish its late result.
         ceremonyJob?.cancel()
+        // A replacement address or pasted code belongs to the user, even after they stop re-pairing.
+        if (pairAddress.value == prefilledPairAddress) pairAddress.value = ""
         clearPrefilledPairName()
         ceremonyJob = viewModelScope.launch {
             cancelDevicePairing()
@@ -731,6 +735,7 @@ class TrustedDevicesViewModel(
     fun onUpgradePairingClick(device: TrustedDevice) {
         // A dropped re-pair must not leave its name or address on another peer's pairing.
         if (ceremonyJob?.isActive == true) return
+        prefilledPairAddress = device.lastHost
         pairAddress.value = device.lastHost
         pairName.value = device.name
         _rePairing.value = device.name

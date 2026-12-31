@@ -786,6 +786,40 @@ class TrustedDevicesViewModelTest {
     }
 
     @Test
+    fun `stopping a manual re-pair clears the saved name and unedited address`() = runTest {
+        val vm = newVm()
+        vm.onUpgradePairingClick(confirmedDevice("Laptop"))
+        vm.onEnterManualMode()
+        assertEquals(PEER_HOST, vm.pairAddress.value)
+        assertEquals("Laptop", vm.pairName.value)
+        assertEquals("Laptop", vm.rePairing.value)
+
+        vm.onCancelPairingClick()
+
+        assertEquals(TrustedDevicesViewModel.PairingEntryMode.MANUAL, vm.entryMode.value)
+        assertIs<TrustedDevicesViewModel.PairingState.Idle>(vm.pairingState.value)
+        assertNull(vm.rePairing.value)
+        assertEquals("", vm.pairName.value)
+        assertEquals("", vm.pairAddress.value)
+    }
+
+    @Test
+    fun `stopping a manual re-pair keeps an address the user edited`() = runTest {
+        val vm = newVm()
+        vm.onUpgradePairingClick(confirmedDevice("Laptop"))
+        vm.onEnterManualMode()
+        vm.onPairAddressChanged(QR_HOST)
+
+        vm.onCancelPairingClick()
+
+        assertEquals(TrustedDevicesViewModel.PairingEntryMode.MANUAL, vm.entryMode.value)
+        assertIs<TrustedDevicesViewModel.PairingState.Idle>(vm.pairingState.value)
+        assertNull(vm.rePairing.value)
+        assertEquals("", vm.pairName.value)
+        assertEquals(QR_HOST, vm.pairAddress.value)
+    }
+
+    @Test
     fun `show QR after turning to manual entry leaves the re-pair behind`() = runTest {
         val vm = newVm()
         vm.onUpgradePairingClick(confirmedDevice("Laptop"))

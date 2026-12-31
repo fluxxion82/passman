@@ -214,6 +214,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
 
                 PairingEntryMode.MANUAL -> PairingEntry(
                     pairAddress = pairAddress,
+                    rePairing = rePairing,
                     busy = false,
                     error = null,
                     presenter = presenter,
@@ -237,6 +238,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
 
                 PairingEntryMode.MANUAL -> PairingEntry(
                     pairAddress = pairAddress,
+                    rePairing = rePairing,
                     busy = false,
                     error = null,
                     presenter = presenter,
@@ -260,6 +262,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
 
                 PairingEntryMode.MANUAL -> PairingEntry(
                     pairAddress = pairAddress,
+                    rePairing = rePairing,
                     busy = true,
                     error = null,
                     presenter = presenter,
@@ -278,6 +281,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
 
                 PairingEntryMode.MANUAL -> PairingEntry(
                     pairAddress = pairAddress,
+                    rePairing = rePairing,
                     busy = false,
                     error = state.message,
                     presenter = presenter,
@@ -288,6 +292,7 @@ fun TrustedDevicesScreen(navController: NavController, presenter: TrustedDevices
             is PairingState.CompareSafetyNumber -> CompareSafetyNumberCard(
                 state = state,
                 pairName = pairName,
+                rePairing = rePairing,
                 comparedRows = comparedRows,
                 canConfirm = canConfirm,
                 presenter = presenter,
@@ -366,6 +371,18 @@ private fun OwnIdentityCard(
     }
 }
 
+@Composable
+private fun RePairingNotice(deviceName: String, instructions: String, onStop: (() -> Unit)?) {
+    Text(text = "Pairing again with \"$deviceName\". $instructions")
+    if (onStop != null) {
+        PassmanSecondaryButton(
+            text = "Stop re-pairing",
+            onClick = onStop,
+            modifier = Modifier.fillMaxWidth(),
+        )
+    }
+}
+
 /**
  * Manual address entry — the secondary way in, for a peer whose code cannot be scanned or pasted.
  * The QR card is what the screen rests on; this is reached by asking for it and left by "Show QR
@@ -374,16 +391,25 @@ private fun OwnIdentityCard(
 @Composable
 private fun PairingEntry(
     pairAddress: String,
+    rePairing: String?,
     busy: Boolean,
     error: String?,
     presenter: TrustedDevicesViewModel,
     onScanClick: () -> Unit,
 ) {
-    Text(
-        text = "Enter the peer's address and start pairing. Both devices must keep this screen " +
-            "open; each side starts pairing toward the other, then compares the same safety number.",
-        color = MaterialTheme.colorScheme.onSurface,
-    )
+    if (rePairing != null) {
+        RePairingNotice(
+            deviceName = rePairing,
+            instructions = "Paste that device's code, or enter its address and start pairing on both devices.",
+            onStop = presenter::onCancelPairingClick,
+        )
+    } else {
+        Text(
+            text = "Enter the peer's address and start pairing. Both devices must keep this screen " +
+                "open; each side starts pairing toward the other, then compares the same safety number.",
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+    }
 
     OutlinedTextField(
         value = pairAddress,
@@ -469,17 +495,11 @@ private fun PairingQrCard(
             // promising a code over an empty square is a header that lied.
             Text(text = "Pair with this device", fontWeight = FontWeight.SemiBold)
             if (rePairing != null) {
-                Text(
-                    text = "Pairing again with \"$rePairing\". Scan this code on that device, " +
-                        "or scan or paste its code here.",
+                RePairingNotice(
+                    deviceName = rePairing,
+                    instructions = "Scan this code on that device, or scan or paste its code here.",
+                    onStop = if (onCancel == null) onStopRePairing else null,
                 )
-                if (onCancel == null) {
-                    PassmanSecondaryButton(
-                        text = "Stop re-pairing",
-                        onClick = onStopRePairing,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
             }
             // Padding sits outside the aspect ratio so the square is the drawn code, not the code
             // plus its inset. Capped and centred because a full-width QR on a desktop window is a
@@ -593,6 +613,7 @@ private fun PairingFailedCard(message: String, onShowQr: () -> Unit, onEnterManu
 private fun CompareSafetyNumberCard(
     state: PairingState.CompareSafetyNumber,
     pairName: String,
+    rePairing: String?,
     comparedRows: Set<Int>,
     canConfirm: Boolean,
     presenter: TrustedDevicesViewModel,
@@ -694,6 +715,13 @@ private fun CompareSafetyNumberCard(
         singleLine = true,
         modifier = Modifier.fillMaxWidth(),
     )
+    if (rePairing != null) {
+        Text(
+            text = "This replaces the saved pairing \"$rePairing\". " +
+                "If this is a different device, change the name first.",
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+    }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
