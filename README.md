@@ -89,7 +89,7 @@ Open **Settings → Sync Activity** to see what this device tried to sync, with 
 - Deleted entries stay deleted for 90 days (see above); deleted PGP keys and keystores still resurrect — delete those on both devices.
 - Whole-artifact transfers, no deltas.
 - Incoming PGP and keystore bundles are limited to 1,024 entries and 50 MiB of uncompressed data.
-- **Older vault copies can still use RSA.** Retained files and `.bak` can contain RSA-protected content until replaced or removed. Review retained files in **Settings → Remove older vault copies**. After conversion, going back to 1.0.7 requires a full backup made before the update.
+- **Older vault copies can still use RSA.** Retained files and `.bak` can contain RSA-protected content until replaced or removed. Review retained files in **Settings → Remove older vault copies**. After conversion, going back to an older version requires a full backup made before the update.
 - Both devices must run the same build; cross-version sync is unsupported. A build old enough to predate entry history will drop the tombstone on a deleted entry and sync it back alive.
 - **PGP key algorithms are part of that.** Keys can be created with RSA (3072 or 4096 bits) or one of the
   elliptic-curve options (Ed25519 + Curve25519, NIST ECDSA + ECDH, Ed25519 + X25519, Ed448 + X448).
