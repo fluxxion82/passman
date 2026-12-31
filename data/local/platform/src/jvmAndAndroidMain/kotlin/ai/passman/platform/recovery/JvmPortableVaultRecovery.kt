@@ -16,6 +16,12 @@ import ai.passman.repo.Platform
 import ai.passman.repo.io.SecureFiles
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -56,6 +62,7 @@ class JvmPortableVaultRecovery(
         if (current.format == PortableVaultRecoveryFormat.Bip39English24) {
             return access(username, current)
         }
+        check(current.recordVersion == LEGACY_RECORD_VERSION) { "cannot downgrade the portable recovery record" }
 
         val phrase = Bip39RecoveryPhrase.generate(random)
         val replacement = LowPbePkcs12Writer.encode(
@@ -114,11 +121,17 @@ class JvmPortableVaultRecovery(
         if (materialFile(username).isFile) open(username, sessionKey) else create(username, sessionKey)
 
     internal fun open(username: String, sessionKey: VaultSessionKey): RecoveryKeyMaterial {
-        // Fail closed, but name the cause: the record is sealed under this device's master key, so
-        // "authentication failed" here almost always means the record is another device's — a
-        // keystore sync from before DirectoryBundler excluded the recovery artifacts replaced it
-        // (and the P12/certificate beside it) with the peer's copies, which this device can never
-        // open. A bare envelope failure points an operator at nothing.
+        val record = readRecord(username, sessionKey)
+        val store = try {
+            keyStore(username, record.p12Password)
+        } catch (failure: Exception) {
+            if (!backupFile(username).isFile) throw failure
+            return restoreBackup(username, sessionKey)
+        }
+        return pinnedMaterial(store, record)
+    }
+
+    internal fun readRecord(username: String, sessionKey: VaultSessionKey): RecoveryRecord {
         val record = try {
             KeyFileEnvelope.open(materialFile(username).readBytes(), KeyFilePurpose.RECOVERY_PASSWORD, sessionKey)
         } catch (failure: Exception) {
@@ -126,34 +139,33 @@ class JvmPortableVaultRecovery(
                 "cannot open ${materialFile(username).name} for $username: the record is sealed under this " +
                     "device's master key and this copy does not open. Most likely a keystore sync from before " +
                     "the recovery-file exclusions replaced it — along with ${p12File(username).name} and " +
-                    "${certificateFile(username).name} — with a peer's device-sealed copies. Recovery for this " +
-                    "profile stays broken until those files are removed from ${directory(username)}; removing " +
-                    "all three lets the next access create fresh recovery material.",
+                    "${certificateFile(username).name} — with a peer's device-sealed copies. " +
+                    "Keep the files, restore them from a backup, or open the vault file with the saved phrase.",
                 failure,
             )
         }
-        val decoded = decodeRecord(record)
-        record.fill(0)
         return try {
-            val keyStore = try {
-                keyStore(p12File(username), decoded.password)
-            } catch (failure: Throwable) {
-                if (decoded.format != PortableVaultRecoveryFormat.LegacyBase64Url || !backupFile(username).isFile) {
-                    throw failure
-                }
-                restoreBackup(username, decoded.password, decoded.certificateFingerprint)
-            }
-            val certificate = keyStore.getCertificate(ALIAS) as? X509Certificate
-                ?: error("portable recovery P12 has no certificate")
-            check(MessageDigest.getInstance("SHA-256").digest(certificate.encoded).contentEquals(decoded.certificateFingerprint)) {
+            decodeRecord(record)
+        } finally {
+            record.fill(0)
+        }
+    }
+
+    private fun pinnedMaterial(store: KeyStore, record: RecoveryRecord): RecoveryKeyMaterial {
+        val certificate = store.getCertificate(ALIAS) as? X509Certificate
+            ?: error("portable recovery P12 has no certificate")
+        val expected = checkNotNull(record.legacyCertPin) { "portable recovery record has no certificate pin" }
+        val pin = Base64.getDecoder().decode(expected)
+        try {
+            check(MessageDigest.getInstance("SHA-256").digest(certificate.encoded).contentEquals(pin)) {
                 "portable recovery certificate does not match its keyring pin"
             }
-            val privateKey = keyStore.getKey(ALIAS, decoded.password.toCharArray()) as? PrivateKey
-                ?: error("portable recovery P12 has no private key")
-            RecoveryKeyMaterial(decoded.password, decoded.format, privateKey, certificate)
         } finally {
-            decoded.certificateFingerprint.fill(0)
+            pin.fill(0)
         }
+        val privateKey = store.getKey(ALIAS, record.p12Password.toCharArray()) as? PrivateKey
+            ?: error("portable recovery P12 has no private key")
+        return RecoveryKeyMaterial(record.secret, record.recoveryFormat, privateKey, certificate, record.version)
     }
 
     private fun create(username: String, sessionKey: VaultSessionKey): RecoveryKeyMaterial =
@@ -196,7 +208,13 @@ class JvmPortableVaultRecovery(
             val verified = keyStore(username, password)
             check(verified.getKey(ALIAS, password.toCharArray()) is PrivateKey) { "recovery P12 verification failed" }
             writeRecord(username, password, PortableVaultRecoveryFormat.Bip39English24, certificate, sessionKey)
-            return RecoveryKeyMaterial(password, PortableVaultRecoveryFormat.Bip39English24, keyPair.private, certificate)
+            return RecoveryKeyMaterial(
+                password,
+                PortableVaultRecoveryFormat.Bip39English24,
+                keyPair.private,
+                certificate,
+                BIP39_RECORD_VERSION,
+            )
         } catch (failure: Throwable) {
             // Do not delete a P12 after a failed post-write verification: preserving it is safer than
             // pretending a user's recovery key never existed.  The missing sealed record fails closed.
@@ -253,14 +271,67 @@ class JvmPortableVaultRecovery(
         }
     }
 
-    /**
-     * Restores the verified pre-upgrade P12 if a replacement was written before its record.
-     *
-     * The only write reachable from [open], and a read-modify-write at that: the bytes published come
-     * from the backup read here, so a sync landing in between would be reverted by the publish.
-     * Locked at this level rather than by wrapping [open], which is the hot read path — see
-     * [material].
-     */
+    internal fun raiseRecord(username: String, sessionKey: VaultSessionKey): RecoveryRecord =
+        ArtifactDirectoryLock.withLock(directory(username)) {
+            val current = readRecord(username, sessionKey)
+            if (current.version == RecoveryRecord.VERSION) return@withLock current
+
+            stageRecord(username, current, sessionKey) { target, temporary ->
+                // A failed raise must leave the old record intact.
+                Files.move(temporary.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            }
+            readRecord(username, sessionKey)
+        }
+
+    internal fun publishNewRecord(
+        username: String,
+        record: RecoveryRecord,
+        sessionKey: VaultSessionKey,
+        link: (File, File) -> Unit = { target, temporary -> Files.createLink(target.toPath(), temporary.toPath()) },
+    ): RecoveryRecord = ArtifactDirectoryLock.withLock(directory(username)) {
+        stageRecord(username, record, sessionKey) { target, temporary ->
+            try {
+                link(target, temporary)
+            } catch (_: FileAlreadyExistsException) {
+                // The on-disk record wins.
+            } catch (_: UnsupportedOperationException) {
+                renameIfAbsent(temporary, target)
+            } catch (_: SecurityException) {
+                renameIfAbsent(temporary, target)
+            } catch (_: IOException) {
+                renameIfAbsent(temporary, target)
+            }
+        }
+        readRecord(username, sessionKey)
+    }
+
+    private fun renameIfAbsent(temporary: File, target: File) {
+        if (Files.notExists(target.toPath(), NOFOLLOW_LINKS)) {
+            Files.move(temporary.toPath(), target.toPath(), ATOMIC_MOVE)
+        }
+    }
+
+    private fun stageRecord(
+        username: String,
+        record: RecoveryRecord,
+        sessionKey: VaultSessionKey,
+        publish: (File, File) -> Unit,
+    ) {
+        val bytes = record.encodeV3()
+        val sealed = try {
+            KeyFileEnvelope.seal(bytes, KeyFilePurpose.RECOVERY_PASSWORD, sessionKey)
+        } finally {
+            bytes.fill(0)
+        }
+        val target = materialFile(username)
+        try {
+            withSyncedTempFile(target, sealed) { temporary -> publish(target, temporary) }
+            DurableFiles.syncDirectory(target.parentFile)
+        } finally {
+            sealed.fill(0)
+        }
+    }
+
     private fun restoreBackup(username: String, password: String, expectedCertificate: X509Certificate): KeyStore =
         ArtifactDirectoryLock.withLock(directory(username)) {
             restoreBackupLocked(username, password, expectedCertificate)
@@ -286,23 +357,27 @@ class JvmPortableVaultRecovery(
         return keyStore
     }
 
-    private fun restoreBackup(username: String, password: String, expectedPin: ByteArray): KeyStore {
-        val backup = backupFile(username)
-        val keyStore = keyStore(backup, password)
-        val certificate = keyStore.getCertificate(ALIAS) as? X509Certificate
-            ?: error("portable recovery backup has no certificate")
-        check(MessageDigest.getInstance("SHA-256").digest(certificate.encoded).contentEquals(expectedPin)) {
-            "portable recovery backup certificate mismatch"
+    private fun restoreBackup(username: String, sessionKey: VaultSessionKey): RecoveryKeyMaterial =
+        ArtifactDirectoryLock.withLock(directory(username)) {
+            // Another reader or an upgrade may have finished while we waited.
+            val record = readRecord(username, sessionKey)
+            val store = try {
+                keyStore(username, record.p12Password)
+            } catch (failure: Exception) {
+                val backup = backupFile(username)
+                if (!backup.isFile) throw failure
+                val bytes = backup.readBytes()
+                try {
+                    val material = pinnedMaterial(keyStore(bytes, record.p12Password), record)
+                    writeAtomicallyLocked(p12File(username), bytes)
+                    backup.delete()
+                    return@withLock material
+                } finally {
+                    bytes.fill(0)
+                }
+            }
+            pinnedMaterial(store, record)
         }
-        val bytes = backup.readBytes()
-        try {
-            writeAtomically(username, p12File(username), bytes)
-        } finally {
-            bytes.fill(0)
-        }
-        backup.delete()
-        return keyStore
-    }
 
     private fun pem(certificate: X509Certificate): String = buildString {
         append("-----BEGIN CERTIFICATE-----\n")
@@ -316,16 +391,27 @@ class JvmPortableVaultRecovery(
         return byteArrayOf(recordVersion(format), bytes.size.toByte()) + bytes + pin
     }
 
-    private fun decodeRecord(bytes: ByteArray): DecodedRecord {
+    private fun decodeRecord(bytes: ByteArray): RecoveryRecord {
+        if (bytes.isNotEmpty() && bytes[0] == RecoveryRecord.VERSION) return RecoveryRecord.decodeV3(bytes)
         require(bytes.size >= 2 + PIN_BYTES) { "invalid portable recovery record" }
-        val format = recordFormat(bytes[0]) ?: error("invalid portable recovery record")
+        val format = when (bytes[0]) {
+            LEGACY_RECORD_VERSION -> RecoveryRecord.BASE64_URL
+            BIP39_RECORD_VERSION -> RecoveryRecord.BIP39
+            else -> error("invalid portable recovery record")
+        }
         val passwordLength = bytes[1].toInt() and 0xFF
         require(bytes.size == 2 + passwordLength + PIN_BYTES) { "invalid portable recovery record length" }
-        return DecodedRecord(
-            password = bytes.copyOfRange(2, 2 + passwordLength).decodeToString(),
-            format = format,
-            certificateFingerprint = bytes.copyOfRange(2 + passwordLength, bytes.size),
-        )
+        val pin = bytes.copyOfRange(2 + passwordLength, bytes.size)
+        try {
+            return RecoveryRecord(
+                format = format,
+                secret = bytes.decodeToString(2, 2 + passwordLength),
+                legacyCertPin = Base64.getEncoder().encodeToString(pin),
+                version = bytes[0],
+            )
+        } finally {
+            pin.fill(0)
+        }
     }
 
     private fun recordVersion(format: PortableVaultRecoveryFormat): Byte = when (format) {
@@ -333,19 +419,12 @@ class JvmPortableVaultRecovery(
         PortableVaultRecoveryFormat.Bip39English24 -> BIP39_RECORD_VERSION
     }
 
-    private fun recordFormat(version: Byte): PortableVaultRecoveryFormat? = when (version) {
-        LEGACY_RECORD_VERSION -> PortableVaultRecoveryFormat.LegacyBase64Url
-        BIP39_RECORD_VERSION -> PortableVaultRecoveryFormat.Bip39English24
-        else -> null
-    }
-
     /**
      * Publish [bytes] at [target], holding **[username]'s account directory** lock.
      *
      * `keystore/<user>/` is a directory sync unbundles into, so every write here has to be ordered
-     * against `unbundle`'s displace-then-install pair. Taken in this one method because every write
-     * in this class funnels through it, which makes the wrap unmissable; the multi-file operations
-     * take it again at their own level so their writes land as one, and it is reentrant.
+     * against `unbundle`'s displace-then-install pair. Multi-file operations also take this
+     * reentrant lock around the whole operation.
      *
      * Keyed on `directory(username)`, never on `target.parentFile`, and the difference is not
      * theoretical: usernames are gated on trimmed length alone, so `team/a` is a legal account and
@@ -367,6 +446,13 @@ class JvmPortableVaultRecovery(
         }
 
     private fun writeAtomicallyLocked(target: File, bytes: ByteArray) {
+        withSyncedTempFile(target, bytes) { temporary ->
+            DurableFiles.replace(temporary, target)
+            SecureFiles.ownerOnly(target)
+        }
+    }
+
+    private fun withSyncedTempFile(target: File, bytes: ByteArray, publish: (File) -> Unit) {
         val parent = checkNotNull(target.parentFile)
         parent.mkdirs()
         SecureFiles.ownerOnlyDir(parent)
@@ -377,8 +463,7 @@ class JvmPortableVaultRecovery(
                 output.flush()
                 output.fd.sync()
             }
-            DurableFiles.replace(temporary, target)
-            SecureFiles.ownerOnly(target)
+            publish(temporary)
         } finally {
             temporary.delete()
         }
@@ -403,16 +488,12 @@ class JvmPortableVaultRecovery(
     private fun vaultFile(username: String) =
         File("${platform.getLocalPath()}/database/${username.hashCode()}_encrypted_passman.database")
 
-    private data class DecodedRecord(
-        val password: String,
-        val format: PortableVaultRecoveryFormat,
-        val certificateFingerprint: ByteArray,
-    )
-    internal data class RecoveryKeyMaterial(
+    internal class RecoveryKeyMaterial(
         val password: String,
         val format: PortableVaultRecoveryFormat,
         val privateKey: PrivateKey,
         val certificate: X509Certificate,
+        val recordVersion: Byte,
     )
 
     /** Registration and by-name resolution both go through the one guard. See [BouncyCastleRegistry]. */
@@ -421,7 +502,7 @@ class JvmPortableVaultRecovery(
     private companion object {
         const val ALIAS = "passmanRecovery"
         const val RSA_BITS = 3072
-        const val PIN_BYTES = 32
+        const val PIN_BYTES = RecoveryRecord.PIN_BYTES
         const val LEGACY_RECORD_VERSION: Byte = 1
         const val BIP39_RECORD_VERSION: Byte = 2
     }

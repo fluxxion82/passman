@@ -1,8 +1,9 @@
 package ai.passman.platform.recovery
 
-import ai.passman.crypto.vault.PasswordVaultCipher
+import ai.passman.crypto.io.ArtifactDirectoryLock
 import ai.passman.crypto.keyring.KeyFileEnvelope
 import ai.passman.crypto.keyring.KeyFilePurpose
+import ai.passman.crypto.vault.PasswordVaultCipher
 import ai.passman.crypto.vault.VaultSessionKey
 import ai.passman.domain.settings.model.PortableVaultRecoveryFormat
 import ai.passman.keystore.LowPbePkcs12Writer
@@ -17,14 +18,19 @@ import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.Security
 import java.security.cert.X509Certificate
-import org.bouncycastle.jce.provider.BouncyCastleProvider
+import java.util.Base64
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import org.bouncycastle.jce.provider.BouncyCastleProvider
 
 class JvmPortableVaultRecoveryTest {
 
@@ -190,6 +196,7 @@ class JvmPortableVaultRecoveryTest {
             assertTrue(File(first.pkcs12Path).isFile)
             assertTrue(File(first.certificatePath).isFile)
             assertTrue(File(root, "keystore/work/portable-recovery.pmk").isFile)
+            assertEquals(2.toByte(), recovery.readRecord("work", session).version)
             assertEquals(
                 File(root, "database/${"work".hashCode()}_encrypted_passman.database").absolutePath,
                 first.vaultPath,
@@ -229,6 +236,7 @@ class JvmPortableVaultRecoveryTest {
 
             assertEquals(PortableVaultRecoveryFormat.Bip39English24, upgraded.recoveryFormat)
             assertTrue(Bip39RecoveryPhrase.isValid(upgraded.recoveryPassword))
+            assertEquals(2.toByte(), recovery.readRecord(fixture.username, session).version)
             assertContentEquals(
                 fixture.certificate.encoded,
                 (openP12(File(upgraded.pkcs12Path), upgraded.recoveryPassword).getCertificate("passmanRecovery") as X509Certificate).encoded,
@@ -268,6 +276,170 @@ class JvmPortableVaultRecoveryTest {
         }
     }
 
+    @Test
+    fun restoresPinnedPreviousForVersionTwoAndBothVersionThreePasswords() {
+        val session = PasswordVaultCipher().createSession("login-password").sessionKey
+        try {
+            val fixture = createLegacyFixture("work", session)
+            val recovery = JvmPortableVaultRecovery(platform(root), JvmSecureRandomService())
+            val profile = File(root, "keystore/work")
+            val previous = File(profile, "portable-recovery.previous")
+            val live = File(profile, "work.recovery.p12")
+            val phrase = List(23) { "abandon" }.plus("art").joinToString(" ")
+            val phraseP12 = fixture.p12WithPassword(phrase)
+            val pin = MessageDigest.getInstance("SHA-256").digest(fixture.certificate.encoded)
+            val encodedPin = Base64.getEncoder().encodeToString(pin)
+
+            fun restore(record: ByteArray, expected: ByteArray) {
+                val sealed = installRecord(profile, record, session)
+                previous.writeBytes(expected)
+                live.writeBytes(byteArrayOf(0))
+
+                val access = recovery.access("work", session)
+
+                assertEquals(phrase, access.recoveryPassword)
+                assertEquals(PortableVaultRecoveryFormat.Bip39English24, access.recoveryFormat)
+                assertContentEquals(expected, live.readBytes())
+                assertContentEquals(sealed, File(profile, "portable-recovery.pmk").readBytes())
+                assertFalse(previous.exists())
+            }
+
+            val versionTwo = assertNotNull(javaClass.getResourceAsStream("/recovery/record-v2.bin"))
+                .use { it.readBytes() }
+            pin.copyInto(versionTwo, versionTwo.size - pin.size)
+            restore(versionTwo, phraseP12)
+            val current = RecoveryRecord("bip39-en-24-v1", phrase, legacyCertPin = encodedPin)
+            restore(current.encodeV3(), phraseP12)
+            val upgraded = RecoveryRecord("bip39-en-24-v1", phrase, fixture.password, encodedPin)
+            restore(upgraded.encodeV3(), fixture.p12)
+        } finally {
+            session.destroy()
+        }
+    }
+
+    @Test
+    fun oldUpgradeCannotDowngradeAVersionThreeBase64Record() {
+        val session = PasswordVaultCipher().createSession("login-password").sessionKey
+        try {
+            val fixture = createLegacyFixture("work", session)
+            val profile = File(root, "keystore/work")
+            val recovery = JvmPortableVaultRecovery(platform(root), JvmSecureRandomService())
+            val pin = MessageDigest.getInstance("SHA-256").digest(fixture.certificate.encoded)
+            val encodedPin = Base64.getEncoder().encodeToString(pin)
+            val record = RecoveryRecord("base64url-v1", fixture.password, legacyCertPin = encodedPin)
+            val sealed = installRecord(profile, record.encodeV3(), session)
+            assertEquals(fixture.password, recovery.access("work", session).recoveryPassword)
+
+            assertFailsWith<IllegalStateException> { recovery.upgrade("work", session) }
+
+            assertContentEquals(sealed, File(profile, "portable-recovery.pmk").readBytes())
+            assertContentEquals(fixture.p12, File(profile, "work.recovery.p12").readBytes())
+            assertFalse(File(profile, "portable-recovery.previous").exists())
+        } finally {
+            session.destroy()
+        }
+    }
+
+    @Test
+    fun refusesToRestoreWithoutAMatchingPinAndPreservesBothFiles() {
+        val session = PasswordVaultCipher().createSession("login-password").sessionKey
+        try {
+            val fixture = createLegacyFixture("work", session)
+            val recovery = JvmPortableVaultRecovery(platform(root), JvmSecureRandomService())
+            val profile = File(root, "keystore/work")
+            val previous = File(profile, "portable-recovery.previous")
+            val live = File(profile, "work.recovery.p12")
+            previous.writeBytes(fixture.p12)
+            live.writeBytes(byteArrayOf(0))
+            for (pin in listOf(null, Base64.getEncoder().encodeToString(ByteArray(32)))) {
+                val record = RecoveryRecord("base64url-v1", fixture.password, legacyCertPin = pin)
+                installRecord(profile, record.encodeV3(), session)
+                assertFailsWith<IllegalStateException> { recovery.open("work", session) }
+                assertContentEquals(byteArrayOf(0), live.readBytes())
+                assertContentEquals(fixture.p12, previous.readBytes())
+            }
+        } finally {
+            session.destroy()
+        }
+    }
+
+    @Test
+    fun delayedReaderUsesTheRecordAndLiveP12ThatWonTheLock() {
+        val session = PasswordVaultCipher().createSession("login-password").sessionKey
+        try {
+            val fixture = createLegacyFixture("work", session)
+            val recovery = JvmPortableVaultRecovery(platform(root), JvmSecureRandomService())
+            val profile = File(root, "keystore/work")
+            val previous = File(profile, "portable-recovery.previous")
+            val live = File(profile, "work.recovery.p12")
+            val phrase = Bip39RecoveryPhrase.fromEntropy(ByteArray(32))
+            val replacement = fixture.p12WithPassword(phrase)
+            val pin = MessageDigest.getInstance("SHA-256").digest(fixture.certificate.encoded)
+            val encodedPin = Base64.getEncoder().encodeToString(pin)
+            val current = RecoveryRecord("bip39-en-24-v1", phrase, legacyCertPin = encodedPin)
+            previous.writeBytes(fixture.p12)
+            live.writeBytes(byteArrayOf(0))
+
+            val result = delayedRead(profile, { recovery.open("work", session).password }) {
+                live.writeBytes(replacement)
+                installRecord(profile, current.encodeV3(), session)
+            }
+
+            assertEquals(phrase, result.getOrThrow())
+            assertContentEquals(replacement, live.readBytes())
+            assertContentEquals(fixture.p12, previous.readBytes())
+        } finally {
+            session.destroy()
+        }
+    }
+
+    @Test
+    fun delayedReaderRechecksThePreviousFileBeforeRestoring() {
+        val session = PasswordVaultCipher().createSession("login-password").sessionKey
+        try {
+            val fixture = createLegacyFixture("work", session)
+            val profile = File(root, "keystore/work")
+            val previous = File(profile, "portable-recovery.previous")
+            val live = File(profile, "work.recovery.p12")
+            val recovery = JvmPortableVaultRecovery(platform(root), JvmSecureRandomService())
+            previous.writeBytes(fixture.p12)
+            live.writeBytes(byteArrayOf(0))
+
+            val result = delayedRead(profile, { recovery.open("work", session).password }) {
+                previous.writeBytes(byteArrayOf(1))
+            }
+
+            assertTrue(result.isFailure)
+            assertContentEquals(byteArrayOf(0), live.readBytes())
+            assertContentEquals(byteArrayOf(1), previous.readBytes())
+        } finally {
+            session.destroy()
+        }
+    }
+
+    @Test
+    fun delayedRaiseLeavesANewerVersionThreeRecordIntact() {
+        val session = PasswordVaultCipher().createSession("login-password").sessionKey
+        try {
+            val profile = File(root, "keystore/work").apply { mkdirs() }
+            val recovery = JvmPortableVaultRecovery(platform(root), JvmSecureRandomService())
+            val old = assertNotNull(javaClass.getResourceAsStream("/recovery/record-v1.bin")).use { it.readBytes() }
+            installRecord(profile, old, session)
+            val phrase = Bip39RecoveryPhrase.fromEntropy(ByteArray(32))
+            val current = RecoveryRecord("bip39-en-24-v1", phrase)
+            lateinit var winner: ByteArray
+
+            val result = delayedRead(profile, { recovery.raiseRecord("work", session).secret }) {
+                winner = installRecord(profile, current.encodeV3(), session)
+            }
+
+            assertEquals(phrase, result.getOrThrow())
+            assertContentEquals(winner, File(profile, "portable-recovery.pmk").readBytes())
+        } finally {
+            session.destroy()
+        }
+    }
+
     /**
      * A record sealed under another device's master key — exactly what a keystore sync from before
      * the recovery-file exclusions left behind. The failure must stay a failure (fail closed; no
@@ -290,11 +462,49 @@ class JvmPortableVaultRecoveryTest {
             assertTrue("portable-recovery.pmk" in message, "must name the sealed record, was: $message")
             assertTrue("synced.recovery.p12" in message, "must name the recovery P12, was: $message")
             assertTrue("synced.recovery.crt" in message, "must name the certificate, was: $message")
+            val advice = "Keep the files, restore them from a backup, or open the vault file with the saved phrase."
+            assertTrue(advice in message)
+            assertFalse("remov" in message)
+            assertFalse("delet" in message)
         } finally {
             peerSession.destroy()
             localSession.destroy()
         }
     }
+
+    private fun delayedRead(
+        profile: File,
+        read: () -> String,
+        change: () -> Unit,
+    ): Result<String> {
+        val result = AtomicReference<Result<String>>()
+        val worker = ArtifactDirectoryLock.withLock(profile) {
+            val reader = thread { result.set(runCatching { read() }) }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+            while (reader.stackTrace.none { it.className == ArtifactDirectoryLock::class.java.name }) {
+                assertTrue(reader.isAlive && System.nanoTime() < deadline, "reader did not reach the artifact lock")
+                Thread.sleep(5)
+            }
+            change()
+            reader
+        }
+        worker.join(TimeUnit.SECONDS.toMillis(60))
+        assertFalse(worker.isAlive)
+        return result.get()
+    }
+
+    private fun installRecord(profile: File, bytes: ByteArray, session: VaultSessionKey): ByteArray {
+        try {
+            val sealed = KeyFileEnvelope.seal(bytes, KeyFilePurpose.RECOVERY_PASSWORD, session)
+            File(profile, "portable-recovery.pmk").writeBytes(sealed)
+            return sealed
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    private fun LegacyFixture.p12WithPassword(password: String): ByteArray =
+        LowPbePkcs12Writer.encode("passmanRecovery", keyPair.private, listOf(certificate), password.toCharArray())
 
     private fun createLegacyFixture(username: String, session: VaultSessionKey): LegacyFixture {
         val password = "K5M75bFE9Vqapxvt_KiOv0_9k7tKEtQJ1-aNSkN0KpQ"
