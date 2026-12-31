@@ -18,6 +18,8 @@ import ai.passman.domain.user.repository.UserPreferences
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import java.io.File
 import java.nio.file.Files
@@ -48,8 +50,10 @@ internal class VaultReconciler(
     private val portableVaultFormat: PortableVaultFormat? = null,
 ) {
 
-    suspend fun executeReconcileAction(reconcileAction: ReconcileAction): Outcome<Unit> {
-        return when (reconcileAction) {
+    private val reconcileMutex = Mutex()
+
+    suspend fun executeReconcileAction(reconcileAction: ReconcileAction): Outcome<Unit> = reconcileMutex.withLock {
+        when (reconcileAction) {
             ReconcileAction.Delete -> {
                 // Only staged vaults. This directory is also k2k's upload temp dir, and it
                 // requires its `.part` file to still be there when the transfer completes — wiping
@@ -68,6 +72,8 @@ internal class VaultReconciler(
                 val tmpDirFile = File(tmpDir)
                 val user = userPreferences.getUser() as AppUser.LoggedIn
                 var failedCount = 0
+                var unreadableCount = 0
+                var vaultUpdated = false
 
                 if (passwordDatabaseStorage.exists(user.userName)) {
                     // Captured by rename before a single byte is read, because the delete at the
@@ -88,11 +94,12 @@ internal class VaultReconciler(
                         }
                     val merging = reconcileAction == ReconcileAction.Merge
                     val pending = if (merging) oldestFirst else oldestFirst.asReversed()
-                    var overwritePublished = false
                     pending.forEach { newDb ->
+                        var opened = false
                         val result = runCatching reconcile@{
                             val newEntries = entriesOf(newDb.readBytes(), allowEmpty = merging)
-                            if (overwritePublished) {
+                            opened = true
+                            if (!merging && vaultUpdated) {
                                 // Publishing an older copy would rotate the user's original vault out of .bak.
                                 check(newDb.delete())
                                 return@reconcile
@@ -158,7 +165,7 @@ internal class VaultReconciler(
                                 }
                                 if (passwordDatabaseStorage.replaceIfUnchanged(user.userName, existing, sealed)) {
                                     published = true
-                                    if (!merging) overwritePublished = true
+                                    vaultUpdated = true
                                 } else {
                                     KLogger.w {
                                         "reconcile: the vault changed underneath this action - applying it to the " +
@@ -178,13 +185,16 @@ internal class VaultReconciler(
                             if (it is CancellationException) throw it
                             KLogger.e { "failed to reconcile staged password database ${newDb.name} (${it::class.simpleName})" }
                         }
-                        if (result.isFailure) failedCount++
+                        if (result.isFailure) {
+                            failedCount++
+                            if (!opened) unreadableCount++
+                        }
                     }
                 }
-                if (failedCount == 0) {
-                    Outcome.Success(Unit)
-                } else {
-                    Outcome.Error(
+                when {
+                    failedCount == 0 -> Outcome.Success(Unit)
+                    vaultUpdated -> partialFailure(failedCount, unreadableCount)
+                    else -> Outcome.Error(
                         "Failed to reconcile $failedCount staged password database(s)",
                         TransferFailure.GeneralTransferFailure,
                     )
@@ -196,6 +206,16 @@ internal class VaultReconciler(
                 Outcome.Error("failed to reconcile password databases", TransferFailure.GeneralTransferFailure)
             }
         }
+    }
+
+    private fun partialFailure(failed: Int, unreadable: Int): Outcome.Error {
+        val detail = when {
+            failed != unreadable && failed == 1 -> "1 received vault still needs attention."
+            failed != unreadable -> "$failed received vaults still need attention."
+            failed == 1 -> "1 received vault could not be opened and was kept."
+            else -> "$failed received vaults could not be opened and were kept."
+        }
+        return Outcome.Error("Your vault was updated. $detail", TransferFailure.PartialReconciliation)
     }
 
     /**

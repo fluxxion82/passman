@@ -41,6 +41,7 @@ import ai.passman.domain.password.model.PasswordEvent
 import ai.passman.domain.password.persistence.PasswordEventPersistence
 import ai.passman.domain.pgp.model.PgpEvent
 import ai.passman.domain.pgp.persistence.PgpEventPersistence
+import ai.passman.domain.settings.ExecuteReconcileAction
 import ai.passman.domain.settings.model.ReconcileAction
 import ai.passman.domain.settings.model.TransferEvent
 import ai.passman.domain.settings.persistence.TransferEventPersistence
@@ -61,14 +62,19 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import org.bouncycastle.util.encoders.Hex
 import org.koin.core.context.startKoin
@@ -538,8 +544,13 @@ class TransferVaultFormatTest {
         val vault = vaultCipher.encryptVault(json(entry("gmail")), sessionKey)
         storage.create(user, vault)
         stage("shredded".encodeToByteArray())
+        val events = RecordingPasswordEvents()
+        val execute = ExecuteReconcileAction(repository(), events)
 
-        assertIs<Outcome.Error>(repository().executeReconcileAction(ReconcileAction.Merge))
+        val error = assertIs<Outcome.Error>(execute(ReconcileAction.Merge))
+
+        assertEquals("Failed to reconcile 1 staged password database(s)", error.message)
+        assertTrue(events.recorded.isEmpty())
 
         assertContentEquals(vault, storage.read(user), "an unreadable staged file must not cost the user their vault")
     }
@@ -1035,8 +1046,14 @@ class TransferVaultFormatTest {
     @Test
     fun `an unreadable newest capture stays and the older one is applied`() = unreadableCapture(newest = true)
 
-    private fun unreadableCapture(newest: Boolean) = runBlocking<Unit> {
+    @Test
+    fun `a partial merge refreshes the list and reports the unreadable capture`() =
+        unreadableCapture(newest = true, action = ReconcileAction.Merge)
+
+    private fun unreadableCapture(newest: Boolean, action: ReconcileAction = ReconcileAction.Overwrite) = runBlocking<Unit> {
         val repo = repository()
+        val events = RecordingPasswordEvents()
+        val execute = ExecuteReconcileAction(repo, events)
         val live = vaultCipher.encryptVault(json(entry("local")), sessionKey)
         storage.create(user, live)
         val damaged = byteArrayOf(9, 8, 7)
@@ -1044,16 +1061,34 @@ class TransferVaultFormatTest {
         if (newest) stageCaptures(readable, damaged) else stageCaptures(damaged, readable)
         val failed = captures().single { it.readBytes().contentEquals(damaged) }
 
-        val error = assertIs<Outcome.Error>(repo.executeReconcileAction(ReconcileAction.Overwrite))
+        val error = assertIs<Outcome.Error>(execute(action))
 
-        assertEquals("Failed to reconcile 1 staged password database(s)", error.message)
-        assertEquals(listOf("peer"), entryNames(storage.read(user)))
+        assertEquals("Your vault was updated. 1 received vault could not be opened and was kept.", error.message)
+        assertEquals(listOf<PasswordEvent>(PasswordEvent.Updated), events.recorded)
+        val expected = if (action == ReconcileAction.Merge) listOf("local", "peer") else listOf("peer")
+        assertEquals(expected, entryNames(storage.read(user)))
         assertContentEquals(live, File(root, "database/${user.hashCode()}_encrypted_passman.database.bak").readBytes())
         assertEquals(listOf(failed), captures())
         assertContentEquals(damaged, failed.readBytes())
         assertTrue(repo.hasStagedVault())
         assertIs<Outcome.Success<Unit>>(repo.executeReconcileAction(ReconcileAction.Delete))
         assertFalse(failed.exists())
+    }
+
+    @Test
+    fun `a partial merge counts every unreadable capture and sends one update`() = runBlocking<Unit> {
+        val events = RecordingPasswordEvents()
+        val execute = ExecuteReconcileAction(repository(), events)
+        storage.create(user, vaultCipher.encryptVault(json(entry("local")), sessionKey))
+        stageCaptures(byteArrayOf(1), byteArrayOf(2))
+        stageInbound(vaultCipher.encryptVault(json(entry("peer")), sessionKey))
+
+        val error = assertIs<Outcome.Error>(execute(ReconcileAction.Merge))
+
+        assertEquals("Your vault was updated. 2 received vaults could not be opened and were kept.", error.message)
+        assertEquals(listOf<PasswordEvent>(PasswordEvent.Updated), events.recorded)
+        assertEquals(listOf("local", "peer"), entryNames(storage.read(user)))
+        assertEquals(2, captures().size)
     }
 
     @Test
@@ -1073,9 +1108,12 @@ class TransferVaultFormatTest {
         val newer = vaultCipher.encryptVault(json(entry("newer")), sessionKey)
         stageCaptures(vaultCipher.encryptVault(json(entry("older")), sessionKey), newer)
 
-        val error = assertIs<Outcome.Error>(repo.executeReconcileAction(ReconcileAction.Overwrite))
+        val events = RecordingPasswordEvents()
+        val execute = ExecuteReconcileAction(repo, events)
+        val error = assertIs<Outcome.Error>(execute(ReconcileAction.Overwrite))
 
-        assertEquals("Failed to reconcile 1 staged password database(s)", error.message)
+        assertEquals("Your vault was updated. 1 received vault still needs attention.", error.message)
+        assertEquals(listOf<PasswordEvent>(PasswordEvent.Updated), events.recorded)
         assertEquals(listOf("older"), entryNames(storage.read(user)))
         assertContentEquals(live, File(root, "database/${user.hashCode()}_encrypted_passman.database.bak").readBytes())
         assertContentEquals(newer, captures().single().readBytes())
@@ -1097,6 +1135,66 @@ class TransferVaultFormatTest {
         assertEquals("earlier", rows.single { it.entryName == "shared" }.password)
         assertTrue(captures().isEmpty())
         assertFalse(repo.hasStagedVault())
+    }
+
+    @Test
+    fun `concurrent overwrites publish once and preserve the original backup`() = overlappingActions(cancelFirst = false)
+
+    @Test
+    fun `cancelling an overwrite lets a waiting merge apply its capture`() = overlappingActions(cancelFirst = true)
+
+    private fun overlappingActions(cancelFirst: Boolean) = runBlocking<Unit> {
+        val live = vaultCipher.encryptVault(json(entry("local")), sessionKey)
+        storage.create(user, live)
+        stageInbound(vaultCipher.encryptVault(json(entry("peer")), sessionKey))
+        var publications = 0
+        val files = object : PasswordDatabaseStorage by storage {
+            override fun replaceIfUnchanged(
+                username: String, expected: ByteArray, replacement: ByteArray, rotateBackup: Boolean,
+            ): Boolean {
+                val replaced = storage.replaceIfUnchanged(username, expected, replacement, rotateBackup)
+                if (replaced) publications++
+                return replaced
+            }
+        }
+        val release = CompletableDeferred<Unit>()
+        var pause = true
+        val reconciler = VaultReconciler(
+            files, prefs, vaultCipher, PasswordEntryIdentity(JvmSha256Service()), File(root, "database/tmp").absolutePath,
+            sessionKey = {
+                if (pause) {
+                    pause = false
+                    release.await()
+                }
+                sessionKey
+            },
+            legacyKeyHandle = { { rsaPrivate } },
+        )
+
+        withTimeout(10_000) {
+            val first = async(start = CoroutineStart.UNDISPATCHED) {
+                reconciler.executeReconcileAction(ReconcileAction.Overwrite)
+            }
+            assertEquals(1, captures().size)
+            val second = async(start = CoroutineStart.UNDISPATCHED) {
+                reconciler.executeReconcileAction(if (cancelFirst) ReconcileAction.Merge else ReconcileAction.Overwrite)
+            }
+            assertFalse(second.isCompleted)
+            assertEquals(0, publications)
+            if (cancelFirst) {
+                first.cancelAndJoin()
+            } else {
+                release.complete(Unit)
+                assertIs<Outcome.Success<Unit>>(first.await())
+            }
+            assertIs<Outcome.Success<Unit>>(second.await())
+        }
+
+        assertEquals(1, publications)
+        val expected = if (cancelFirst) listOf("local", "peer") else listOf("peer")
+        assertEquals(expected, entryNames(storage.read(user)))
+        assertContentEquals(live, File(root, "database/${user.hashCode()}_encrypted_passman.database.bak").readBytes())
+        assertFalse(reconciler.hasStagedVault())
     }
 
     private fun stageCaptures(older: ByteArray, newer: ByteArray) {
@@ -1290,6 +1388,14 @@ class TransferVaultFormatTest {
     private object NoopTransferEvents : TransferEventPersistence {
         override fun events(): Flow<TransferEvent> = emptyFlow()
         override suspend fun update(event: TransferEvent) = Unit
+    }
+
+    private class RecordingPasswordEvents : PasswordEventPersistence by NoopPasswordEvents {
+        val recorded = mutableListOf<PasswordEvent>()
+
+        override suspend fun update(event: PasswordEvent) {
+            recorded += event
+        }
     }
 
     private object NoopPasswordEvents : PasswordEventPersistence {

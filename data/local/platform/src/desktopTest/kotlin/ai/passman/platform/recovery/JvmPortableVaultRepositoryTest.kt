@@ -131,8 +131,9 @@ class JvmPortableVaultRepositoryTest {
             storage.create("work", live)
             val error = assertIs<Outcome.Error>(repository.getAccess())
             assertEquals(
-                "The recovery record cannot be opened on this device. Keep the files and restore them from a backup, " +
-                    "or open the vault file with your saved phrase.",
+                "The recovery record cannot be opened on this device. Keep the files and restore them from a backup. " +
+                    "Your saved recovery phrase or password can still open a copy of the vault file. " +
+                    "A vault last saved by 1.0.7 or older also needs its P12 file.",
                 error.message,
             )
             assertContentEquals(live, storage.read("work"))

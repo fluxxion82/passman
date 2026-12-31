@@ -24,8 +24,9 @@ internal class MissingRecoveryRecord(kind: VaultKind) : RecoveryRecordFailure(
 internal class NewerRecoveryRecordRequired : RecoveryRecordFailure("This vault needs a newer recovery record")
 
 internal class UnreadableRecoveryRecord(diagnostic: String, cause: Throwable) : RecoveryRecordFailure(
-    "The recovery record cannot be opened on this device. Keep the files and restore them from a backup, " +
-        "or open the vault file with your saved phrase.",
+    "The recovery record cannot be opened on this device. Keep the files and restore them from a backup. " +
+        "Your saved recovery phrase or password can still open a copy of the vault file. " +
+        "A vault last saved by 1.0.7 or older also needs its P12 file.",
     diagnostic,
     cause,
 )

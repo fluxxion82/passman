@@ -5,6 +5,7 @@ import ai.passman.domain.exception.Failure
 sealed class TransferFailure {
     data object PublicKeyFetchFailure: Failure.FeatureFailure()
     data object GeneralTransferFailure: Failure.FeatureFailure()
+    data object PartialReconciliation: Failure.FeatureFailure()
     data class PeerUnreachable(val host: String): Failure.FeatureFailure()
     data object NoSavedAddress: Failure.FeatureFailure()
     /** [deviceName] shares its fingerprint with the pairings in [otherNames]. */
