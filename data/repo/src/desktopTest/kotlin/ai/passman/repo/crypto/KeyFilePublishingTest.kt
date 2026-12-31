@@ -1,18 +1,25 @@
 package ai.passman.repo.crypto
 
 import java.io.File
+import java.nio.file.AccessDeniedException
 import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
- * The two O_EXCL primitives the PQ key managers publish through.
+ * The quarantine and first-publication claims used by the PQ key managers.
  *
  * Both exist because a check-then-write can be split by another process — the desktop app has no
  * single-instance lock — and both failure modes destroy exactly the material they handle:
@@ -22,8 +29,8 @@ import kotlin.test.assertTrue
  *   move silently destroyed the first preserved copy — in the one code path whose entire purpose is
  *   preserving it. The claim hands each caller a name the kernel guaranteed was fresh.
  * - Two processes generating a first keypair could both pass `file.exists()` and both publish; the
- *   loser's rename won, orphaning the public key the winner had already handed out. `CREATE_NEW`
- *   lets the kernel pick exactly one winner.
+ *   loser's rename won, orphaning the public key the winner had already handed out. Desktop's hard
+ *   link lets the kernel pick one winner. Android's rename runs under an in-process lock.
  */
 class KeyFilePublishingTest {
 
@@ -94,6 +101,84 @@ class KeyFilePublishingTest {
 
         assertFalse(KeyFilePublishing.publishNew(target, byteArrayOf(5)))
         assertEquals(0L, target.length())
+    }
+
+    @Test
+    fun `rename publishes the complete owner-only file and removes the staging name`() {
+        val target = File(dir, "hybrid.key")
+        val bytes = byteArrayOf(1, 2, 3, 4)
+
+        assertTrue(KeyFilePublishing.publishNew(target, bytes, useRename = true) { _, _ ->
+            error("rename publication must skip the hard-link attempt")
+        })
+
+        assertContentEquals(bytes, target.readBytes())
+        if (Files.getFileStore(target.toPath()).supportsFileAttributeView("posix")) {
+            assertEquals(PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(target.toPath()))
+        }
+        assertEquals(listOf(target.name), dir.list()?.toList())
+    }
+
+    @Test
+    fun `rename refuses an existing file and preserves its bytes`() {
+        val original = byteArrayOf(9, 9, 9)
+        val target = File(dir, "hybrid.key").apply { writeBytes(original) }
+
+        assertFalse(KeyFilePublishing.publishNew(target, byteArrayOf(1), useRename = true))
+
+        assertContentEquals(original, target.readBytes())
+        assertEquals(listOf(target.name), dir.list()?.toList())
+    }
+
+    @Test
+    fun `rename refuses an existing empty file and leaves it in place`() {
+        val target = File(dir, "mldsa.key").apply { createNewFile() }
+
+        assertFalse(KeyFilePublishing.publishNew(target, byteArrayOf(5), useRename = true))
+
+        assertContentEquals(byteArrayOf(), target.readBytes())
+        assertEquals(listOf(target.name), dir.list()?.toList())
+    }
+
+    @Test
+    fun `concurrent rename publishers have exactly one winner`() {
+        val target = File(dir, "hybrid.key")
+        val payloads = List(16) { byteArrayOf(it.toByte()) }
+        val ready = CountDownLatch(payloads.size)
+        val start = CountDownLatch(1)
+        val executor = Executors.newFixedThreadPool(payloads.size)
+        try {
+            val attempts = payloads.map { bytes ->
+                executor.submit<Boolean> {
+                    ready.countDown()
+                    check(start.await(10, SECONDS))
+                    KeyFilePublishing.publishNew(target, bytes, useRename = true)
+                }
+            }
+            assertTrue(ready.await(10, SECONDS))
+            start.countDown()
+
+            val winners = attempts.indices.filter { attempts[it].get(10, SECONDS) }
+            assertEquals(1, winners.size)
+            assertContentEquals(payloads[winners.single()], target.readBytes())
+            assertEquals(listOf(target.name), dir.list()?.toList())
+        } finally {
+            executor.shutdownNow()
+            executor.awaitTermination(10, SECONDS)
+        }
+    }
+
+    @Test
+    fun `denied desktop hard link propagates and leaves no target or staging file`() {
+        val target = File(dir, "hybrid.key")
+        val denial = AccessDeniedException(target.path)
+
+        val failure = assertFailsWith<AccessDeniedException> {
+            KeyFilePublishing.publishNew(target, byteArrayOf(5), useRename = false) { _, _ -> throw denial }
+        }
+
+        assertSame(denial, failure)
+        assertEquals(emptyList(), dir.list()?.toList())
     }
 
     /**

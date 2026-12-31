@@ -270,6 +270,18 @@ def execute_pgp(action):
     tap(f"execute {action}", scroll_to(button))
 
 
+def pairing_code_button(nodes):
+    for node in nodes:
+        for label in (node["text"], node["content-desc"]):
+            # The address and public identity show placeholders while their lookups run.
+            if label in ("Unavailable", "Unavailable (sign in first)"):
+                continue
+            message = label.lower()
+            if "pairing failed" in message or "unavailable" in message:
+                raise RuntimeError(f"Could not generate a pairing code: {label}")
+    return text(nodes, "Copy code")
+
+
 def has_pgp_fixtures():
     # The working tree built the APK. The script can come from a newer revision.
     files = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", "HEAD"], text=True).splitlines()
@@ -285,8 +297,6 @@ def has_pgp_fixtures():
 
 def pgp_smoke():
     with step("Import RFC 9980 test key through PGP Tools"):
-        shell("input", "keyevent", "4")
-        home()
         tap("navigation drawer", drawer_button)
         tap_text("PGP Tools")
         ui("PGP key list", lambda nodes: description(nodes, "Sync PGP keys"))
@@ -365,6 +375,18 @@ def smoke():
         tap_text(ENTRY, VAULT_TIMEOUT)
         ui(f"entry username {LOGIN}", lambda nodes: text(nodes, LOGIN), VAULT_TIMEOUT)
 
+    with step("Verify pairing code"):
+        shell("input", "keyevent", "4")
+        home()
+        tap("navigation drawer", drawer_button)
+        tap_text("Settings")
+        tap("Manage Paired Devices", scroll_to(lambda nodes: text(nodes, "Manage Paired Devices")))
+        ui("Copy code on Manage Paired Devices", scroll_to(pairing_code_button), VAULT_TIMEOUT)
+        shell("input", "keyevent", "4")
+        ui("Settings after pairing", lambda nodes: text(nodes, "Manage Paired Devices"))
+        shell("input", "keyevent", "4")
+        home()
+
     run_pgp = has_pgp_fixtures()
     if run_pgp:
         pgp_smoke()
@@ -405,7 +427,7 @@ def main():
             diagnostics()
         return 1
     pgp_status = "PGP steps passed" if ran_pgp else "PGP steps skipped"
-    print(f"OK: verified {ENTRY} after restart and login, {pgp_status}")
+    print(f"OK: verified {ENTRY} after restart and login, pairing code available, {pgp_status}")
     return 0
 
 

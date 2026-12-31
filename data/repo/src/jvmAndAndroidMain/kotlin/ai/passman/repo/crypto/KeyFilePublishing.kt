@@ -9,29 +9,30 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
 
+internal expect val publishKeyFilesByRename: Boolean
+
 /**
- * `O_EXCL` publication for the PQ key managers, chosen over a shared advisory lock deliberately.
+ * Exclusive first publication and quarantine claims for the PQ key managers.
  *
- * The races here are cross-*process* — the desktop app ships with no single-instance lock — and a
- * lock file is the wrong tool for this directory twice over: `keystore/<user>/` is a keystore-sync
- * bundle source, so a lock artifact there needs a `DirectoryBundler` exclusion or it ships to a
- * peer; and advisory `FileLock` is exactly what the network mounts this codebase already anticipates
- * are allowed to refuse. `CREATE_NEW` needs no extra artifact, cannot be refused piecemeal, and is
- * the same mechanism `KeyringStore.createNew` already uses for the same failure shape — the kernel
- * picks exactly one winner, and the loser is told rather than silently overwriting.
+ * Desktop can have multiple app processes, so it uses filesystem claims for cross-process
+ * exclusion. A lock file in `keystore/<user>/` would need a sync bundle exclusion, and network
+ * mounts may refuse advisory `FileLock`.
  */
 internal object KeyFilePublishing {
 
     private val OWNER_ONLY = setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
+    private val renameLock = Any()
 
     /**
      * Publish [bytes] at [file] if and only if no file exists there — the first-generation path.
      *
-     * A `false` return means another process claimed the name first: its published identity may
+     * A `false` return means the name was already claimed: its published identity may
      * already be in a peer's hands, so the caller must discard the key it was about to install and
      * fail the load; the next load reads the winner's file. Never retry with an overwriting write.
      *
@@ -39,10 +40,11 @@ internal object KeyFilePublishing {
      * needs a check-then-write two racers could both pass. The managers' zero-length quarantine path
      * disposes of the husk on the next load instead.
      *
-     * The content is staged under a [DirectoryBundler.TEMP_FILE_SUFFIX] name and *linked* into
-     * place rather than written straight through `CREATE_NEW`. `link(2)` is atomic and fails when
-     * the target exists, so it keeps the exactly-one-winner property `CREATE_NEW` gave — a rename
-     * would not, because it replaces unconditionally and so cannot lose to a racer.
+     * The content is staged and synced under a [DirectoryBundler.TEMP_FILE_SUFFIX] name before
+     * publication. Desktop uses `link(2)` to publish the finished file and claim the target in
+     * one operation. Android's SELinux policy forbids hard links in app data, so Android checks
+     * that the target is absent under an in-process lock and renames the staged file into place.
+     * Both paths make the target visible only with its full contents and staged permissions.
      *
      * Writing through `CREATE_NEW` claimed the name and *then* wrote, leaving the target at zero
      * length for the duration of the write. That is indistinguishable from a crashed claimer's husk,
@@ -50,17 +52,24 @@ internal object KeyFilePublishing {
      * generated a second identity, and published that instead. The first process finished writing
      * into an unlinked descriptor and handed its caller a keypair that was not on disk, orphaning
      * every peer it then paired with — the one outcome the key managers document as never allowed to
-     * happen. Linking a fully-written file makes the target visible only in its final state, so the
-     * window does not exist.
+     * happen.
      *
      * A crash now leaves a `.tmp` husk rather than a truncated key file, and the bundler already
      * filters that suffix in both directions, so it never goes on the wire.
      *
-     * Volumes without hard links (some removable and network filesystems) fall back to the original
-     * `CREATE_NEW` write. That path still has the window described above, but is no worse than the
-     * behaviour it replaces.
+     * On desktop, only `UnsupportedOperationException` from the hard-link path enables the
+     * original `CREATE_NEW` fallback on volumes without hard-link support. That path still has
+     * the window described above.
      */
-    fun publishNew(file: File, bytes: ByteArray): Boolean {
+    fun publishNew(file: File, bytes: ByteArray): Boolean =
+        publishNew(file, bytes, useRename = publishKeyFilesByRename)
+
+    internal fun publishNew(
+        file: File,
+        bytes: ByteArray,
+        useRename: Boolean,
+        link: (File, File) -> Unit = { target, staged -> Files.createLink(target.toPath(), staged.toPath()) },
+    ): Boolean {
         // Owner-only from creation rather than chmod-ed afterwards: `File.createTempFile` opens at
         // 0666 and lets the umask narrow it to 0644, so the old form had an interval in which the
         // file existed world-readable and a *second* call had to succeed to close it.
@@ -71,8 +80,10 @@ internal object KeyFilePublishing {
                 while (buffer.hasRemaining()) channel.write(buffer) // write() is allowed to be short
                 channel.force(true) // content on stable storage before the name is claimed
             }
+            if (useRename) return publishByRename(file, staged)
+
             return try {
-                Files.createLink(file.toPath(), staged.toPath())
+                link(file, staged)
                 SecureFiles.ownerOnly(file)
                 true
             } catch (_: FileAlreadyExistsException) {
@@ -97,6 +108,16 @@ internal object KeyFilePublishing {
             }
             DurableFiles.syncDirectory(file.parentFile)
         }
+    }
+
+    private fun publishByRename(file: File, staged: File): Boolean = synchronized(renameLock) {
+        // The check and rename are separate. The key managers serialize first use, and this lock
+        // also serializes direct publishers in Android's single app process. Two desktop processes
+        // could both pass the check because they would hold separate locks.
+        val target = file.toPath()
+        if (!Files.notExists(target, NOFOLLOW_LINKS)) return@synchronized false
+        Files.move(staged.toPath(), target, ATOMIC_MOVE)
+        true
     }
 
     /** The pre-link publish: claims the name, then writes. Only for volumes without hard links. */
