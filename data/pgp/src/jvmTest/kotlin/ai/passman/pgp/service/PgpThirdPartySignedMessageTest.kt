@@ -7,6 +7,7 @@ import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.pgp.service.PgpMessageFixtures.Layout
 import ai.passman.pgp.utils.PgpHelper
+import ai.passman.pgp.utils.PgpEncryptionKeys
 import ai.passman.pgp.utils.PgpKeys
 import java.io.File
 import java.nio.file.Files
@@ -328,7 +329,9 @@ class PgpThirdPartySignedMessageTest {
         val signedAt = Date(original.certificate.publicKey.creationTime.time + 6 * DAY * 1000)
         val message = fixtures.message(text, signers = listOf(original), created = signedAt)
         val olderCopy = PgpKeys.readCertificates(File(original.secretPath))
-        val encrypted = client.encryptPgpMessage(text, refreshed.publicPath.singleKeyRef(), olderCopy)
+        val encrypted = client.encryptPgpMessage(
+            text, refreshed.publicPath.singleKeyRef(), PgpEncryptionKeys(secretCertificates = olderCopy),
+        )
         val verified = verify(message, listOf(original.secretPath, refreshed.publicPath))
 
         // Report both failures even when the old expiry blocks encryption.

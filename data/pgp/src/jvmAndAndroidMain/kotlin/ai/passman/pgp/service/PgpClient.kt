@@ -7,6 +7,7 @@ import ai.passman.pgp.toPgpOutcome
 import ai.passman.pgp.unlocking
 import ai.passman.domain.base.catchingCancellable
 import ai.passman.pgp.utils.KeyRingSlot
+import ai.passman.pgp.utils.PgpEncryptionKeys
 import ai.passman.pgp.utils.PgpGenerationException
 import ai.passman.pgp.utils.PgpHelper
 import ai.passman.pgp.utils.UNSAFE_KEY_EDIT
@@ -90,7 +91,7 @@ class PgpClient(
     fun encryptPgpMessage(
         plainText: String,
         recipient: PgpKeyRef,
-        account: List<PGPPublicKeyRing> = emptyList(),
+        account: PgpEncryptionKeys = PgpEncryptionKeys(),
     ): Outcome<String> {
         return catchingCancellable {
             KLogger.d { "encryptPgpMessage" }
@@ -130,7 +131,7 @@ class PgpClient(
         filePath: String,
         newFilePath: String,
         recipient: PgpKeyRef,
-        account: List<PGPPublicKeyRing> = emptyList(),
+        account: PgpEncryptionKeys = PgpEncryptionKeys(),
     ): Outcome<String> {
         return catchingCancellable {
             KLogger.d { "encrypt: $filePath" }
@@ -328,10 +329,10 @@ class PgpClient(
         recipient: PgpKeyRef,
         signer: PgpKeyRef,
         keyPassword: String,
-        account: List<PGPPublicKeyRing> = emptyList(),
+        account: PgpEncryptionKeys = PgpEncryptionKeys(),
     ): Outcome<String> {
         return catchingCancellable {
-            val privateKeyIn = PgpKeys.readSecretKey(signer, account)
+            val privateKeyIn = PgpKeys.readSecretKey(signer, account.certificates)
             val publicKeyIn = PgpKeys.readPublicKey(recipient, account)
 
             Outcome.Success(
@@ -349,10 +350,10 @@ class PgpClient(
         recipient: PgpKeyRef,
         signer: PgpKeyRef,
         keyPassword: String,
-        account: List<PGPPublicKeyRing> = emptyList(),
+        account: PgpEncryptionKeys = PgpEncryptionKeys(),
     ): Outcome<String> {
         return catchingCancellable {
-            val privateKeyIn = PgpKeys.readSecretKey(signer, account)
+            val privateKeyIn = PgpKeys.readSecretKey(signer, account.certificates)
             val publicKeyIn = PgpKeys.readPublicKey(recipient, account)
 
             val plainFile = File(plainFilePath)

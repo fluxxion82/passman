@@ -9,6 +9,7 @@ import ai.passman.pgp.singleKeyRef
 import ai.passman.domain.base.model.Outcome
 import ai.passman.domain.pgp.model.PgpDecryption
 import ai.passman.pgp.utils.PgpHelper
+import ai.passman.pgp.utils.PgpEncryptionKeys
 import ai.passman.pgp.utils.PgpKeys
 import org.bouncycastle.bcpg.ArmoredOutputStream
 import org.bouncycastle.bcpg.BCPGOutputStream
@@ -287,7 +288,10 @@ class PgpSelectedCertificateTest {
         val signer = sender.secretPath.singleKeyRef()
         assertIs<Outcome.Error>(client.clearSign("text", signer, sender.password, copies))
         assertIs<Outcome.Error>(
-            client.signAndEncrypt("text", fixtures.recipient.publicPath.singleKeyRef(), signer, sender.password, copies),
+            client.signAndEncrypt(
+                "text", fixtures.recipient.publicPath.singleKeyRef(), signer, sender.password,
+                PgpEncryptionKeys(publicRings = copies),
+            ),
         )
     }
 }

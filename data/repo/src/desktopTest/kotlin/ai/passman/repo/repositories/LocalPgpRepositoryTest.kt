@@ -65,9 +65,11 @@ import org.bouncycastle.bcpg.SymmetricKeyAlgorithmTags
 import org.bouncycastle.bcpg.TrustPacket
 import org.bouncycastle.bcpg.UserIDPacket
 import org.bouncycastle.bcpg.sig.KeyFlags
+import org.bouncycastle.openpgp.PGPEncryptedDataList
 import org.bouncycastle.openpgp.PGPKeyPair
 import org.bouncycastle.openpgp.PGPObjectFactory
 import org.bouncycastle.openpgp.PGPPublicKey
+import org.bouncycastle.openpgp.PGPPublicKeyEncryptedData
 import org.bouncycastle.openpgp.PGPPublicKeyRing
 import org.bouncycastle.openpgp.PGPUtil
 import org.bouncycastle.openpgp.PGPSecretKey
@@ -846,7 +848,7 @@ class LocalPgpRepositoryTest {
         }
     }
 
-    private fun saveWithMlKemSubkey(name: String, public: PGPPublicKeyRing, secret: PGPSecretKeyRing) {
+    private fun saveWithMlKemSubkey(name: String, public: PGPPublicKeyRing, secret: PGPSecretKeyRing): PGPPublicKey {
         val generator = BcPGPKeyPairGeneratorProvider().get(4, Date())
         val primary = PGPKeyPair(public.publicKey, PgpKeys.getPrivateKey(secret.secretKey, "test-password"))
         val flags = PGPSignatureSubpacketGenerator()
@@ -866,6 +868,123 @@ class LocalPgpRepositoryTest {
         PgpKeys.savePublicKeyRingToFile(
             PGPPublicKeyRing.insertPublicKey(public, subkey.publicKey), File(pgpUserDir, "${name}_public_ring.asc").path,
         )
+        return subkey.publicKey
+    }
+
+    private fun assertRecipient(message: String, expected: PGPPublicKey) {
+        PGPUtil.getDecoderStream(message.byteInputStream()).use { input ->
+            val recipients = PGPEncryptedDataList(input)
+            assertEquals(1, recipients.size())
+            val packet = assertIs<PGPPublicKeyEncryptedData>(recipients[0])
+            assertEquals(expected.algorithm, packet.algorithm)
+            assertEquals(expected.keyID, packet.keyIdentifier.keyId)
+        }
+    }
+
+    private suspend fun encryptTo(recipient: PgpKeyRef): String =
+        assertIs<Outcome.Success<String>>(repository.encryptPgpMessage("message", recipient)).value
+
+    @Test
+    fun encryptPgpMessage_onlyTheAddedMlKemSubkeyCanDecryptOnEachPrimaryFamily() = runBlocking {
+        for ((algorithm, length) in listOf(EDDSA to 256, RSA to 3072, ECDSA to 384)) {
+            val generator = PgpKeys.createPgpKeyRingGenerator(
+                userId = "$algorithm <user@example.com>",
+                algorithm = algorithm,
+                length = length,
+                expirationInSeconds = 0,
+                password = "test-password",
+                s2kCount = 0x60,
+            )
+            val public = generator.generatePublicKeyRing()
+            val secret = generator.generateSecretKeyRing()
+            val classical = File(localDir, "classical.gpg").apply { writeBytes(secret.encoded) }
+            val added = saveWithMlKemSubkey("key", public, secret)
+            assertEquals(35, added.algorithm)
+            val encrypted = encryptTo(publicRingFile.ref(public.publicKey))
+            assertRecipient(encrypted, added)
+            val missing = repository.decryptPgpMessage(encrypted, classical.ref(public.publicKey), "test-password")
+            assertEquals(PgpFailure.NotEncryptedToKey, assertIs<Outcome.Error>(missing).cause)
+            val opened = repository.decryptPgpMessage(encrypted, secretRingFile.ref(public.publicKey), "test-password")
+            assertEquals("message", assertIs<Outcome.Success<PgpDecryption>>(opened).value.output)
+        }
+    }
+
+    @Test
+    fun encryption_usesALaterPublicCopyForTextFilesAndSignedMessagesWithoutChangingEitherCopy() = runBlocking {
+        val old = publicRingFile.copyTo(File(pgpUserDir, "aaa_old.asc"))
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        val before = old.readBytes()
+        val updated = publicRingFile.readBytes()
+        val pair = repository.getKeys().single()
+        assertEquals(old.path, pair.publicKey.path)
+        val recipient = old.ref(publicRing.publicKey)
+        val signer = secretRingFile.ref(publicRing.publicKey)
+        val plain = File(localDir, "message.txt").apply { writeText("message") }
+
+        assertRecipient(encryptTo(recipient), added)
+        val file = assertIs<Outcome.Success<String>>(repository.encryptPgpFile(plain.path, recipient)).value
+        assertRecipient(File(file).readText(), added)
+        val signed = repository.signAndEncrypt("message", recipient, signer, "test-password")
+        assertRecipient(assertIs<Outcome.Success<String>>(signed).value, added)
+        val signedFile = repository.signAndEncryptFile(plain.path, recipient, signer, "test-password")
+        assertRecipient(File(assertIs<Outcome.Success<String>>(signedFile).value).readText(), added)
+        assertContentEquals(before, old.readBytes())
+        assertContentEquals(updated, publicRingFile.readBytes())
+    }
+
+    @Test
+    fun encryption_usesTheLastSecretFileAndRequiresANonEmptyMatchingSubkey() = runBlocking {
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        val recipient = publicRingFile.ref(publicRing.publicKey)
+        val old = File(pgpUserDir, "zzz_old.gpg").apply { writeBytes(secretRing.encoded) }
+        assertEquals(old.path, assertNotNull(repository.getKeys().single().secretKey).path)
+        assertRecipient(encryptTo(recipient), originalSubkey().publicKey)
+
+        val stub = PGPSecretKey(
+            SecretSubkeyPacket(
+                added.publicKeyPacket, SymmetricKeyAlgorithmTags.NULL, SecretKeyPacket.USAGE_SHA1,
+                S2K.gnuDummyS2K(S2K.GNUDummyParams.noPrivateKey()), null, null,
+            ),
+            added,
+        )
+        old.writeBytes(PGPSecretKeyRing.insertSecretKey(secretRing, stub).encoded)
+        assertTrue(PgpKeys.loadSecretKeyRing(old.path).getSecretKey(added.fingerprint).isPrivateKeyEmpty)
+        assertRecipient(encryptTo(recipient), originalSubkey().publicKey)
+        old.copyTo(File(pgpUserDir, "aaa_old.gpg"))
+        check(old.delete())
+        assertRecipient(encryptTo(recipient), added)
+
+        saveWithMlKemSubkey("zzz", publicRing, secretRing)
+        check(File(pgpUserDir, "zzz_public_ring.asc").delete())
+        assertRecipient(encryptTo(recipient), originalSubkey().publicKey)
+    }
+
+    @Test
+    fun encryption_neverPublishesASubkeyFromASecretFileOrReusesARemovedSecret() = runBlocking {
+        val added = saveWithMlKemSubkey("key", publicRing, secretRing)
+        val recipient = publicRingFile.ref(publicRing.publicKey)
+        val published = publicRingFile.readBytes()
+        publicRingFile.writeBytes(publicRing.encoded)
+        assertRecipient(encryptTo(recipient), originalSubkey().publicKey)
+        assertRecipient(encryptTo(secretRingFile.ref(publicRing.publicKey)), originalSubkey().publicKey)
+
+        File(pgpUserDir, "zzz_public.asc").writeBytes(published)
+        assertRecipient(encryptTo(recipient), added)
+        secretRingFile.writeBytes(secretRing.encoded)
+        assertRecipient(encryptTo(recipient), originalSubkey().publicKey)
+        check(secretRingFile.delete())
+        assertRecipient(encryptTo(recipient), added)
+    }
+
+    @Test
+    fun encryption_doesNotBorrowClassicalSubkeysOrMlKemFromAnotherPrimary() = runBlocking {
+        saveWithMlKemSubkey("key", publicRing, secretRing)
+        val other = otherKeyForDeletion()
+        val foreign = other.generatePublicKeyRing()
+        val bare = File(pgpUserDir, "aaa_primary.gpg").apply { writeBytes(foreign.publicKey.encoded) }
+        File(pgpUserDir, "other.gpg").writeBytes(foreign.encoded)
+        val outcome = repository.encryptPgpMessage("message", bare.ref(foreign.publicKey))
+        assertEquals(PgpFailure.EncryptFailure, assertIs<Outcome.Error>(outcome).cause)
     }
 
     @Test

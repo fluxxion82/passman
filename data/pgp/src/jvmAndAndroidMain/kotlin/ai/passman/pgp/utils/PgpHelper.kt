@@ -2,6 +2,7 @@ package ai.passman.pgp.utils
 
 import ai.passman.domain.pgp.model.PgpSignatureStatus
 import ai.passman.domain.pgp.model.PgpVerifiedText
+import ai.passman.pgp.EncryptionKeyUnavailableException
 import ai.passman.pgp.unlocking
 import ai.passman.pgp.MessageNotSignedException
 import ai.passman.pgp.NotSignedBySelectedKeyException
@@ -32,9 +33,7 @@ object PgpHelper {
     var BOUNCY_PROVIDER = BouncyCastleProvider()
 
     fun encryptFile(outStream: OutputStream, plaintext: File, encKey: PGPPublicKey, armor: Boolean, withIntegrityCheck: Boolean) {
-        if (encKey.isEncryptionKey.not()){
-            return
-        }
+        if (!encKey.isEncryptionKey) throw EncryptionKeyUnavailableException()
 
         val out = if (armor) { ArmoredOutputStream(outStream) } else { outStream }
         val bOut = ByteArrayOutputStream()

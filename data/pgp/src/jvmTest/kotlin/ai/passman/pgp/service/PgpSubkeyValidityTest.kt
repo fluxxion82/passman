@@ -6,6 +6,7 @@ import ai.passman.pgp.EncryptionKeyUnavailableException
 import ai.passman.pgp.SigningKeyUnavailableException
 import ai.passman.pgp.singleKeyRef
 import ai.passman.pgp.utils.PgpHelper
+import ai.passman.pgp.utils.PgpEncryptionKeys
 import ai.passman.pgp.utils.PgpKeys
 import java.io.File
 import java.nio.file.Files
@@ -166,7 +167,10 @@ class PgpSubkeyValidityTest {
         val recipient = ring.publicPath.singleKeyRef()
         val key = PgpKeys.readPublicKey(recipient)
         val copy = fixtures.secretCopyWithPublicOnly(ring, key)
-        val account = PgpKeys.readCertificates(File(ring.publicPath)) + PgpKeys.readCertificates(File(copy))
+        val account = PgpEncryptionKeys(
+            publicRings = PgpKeys.readCertificates(File(ring.publicPath)),
+            secretCertificates = PgpKeys.readCertificates(File(copy)),
+        )
         assertFailsWith<EncryptionKeyUnavailableException> { PgpKeys.readPublicKey(recipient, account) }
     }
 
