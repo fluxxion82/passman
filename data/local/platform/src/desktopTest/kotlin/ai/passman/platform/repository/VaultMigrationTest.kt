@@ -310,6 +310,29 @@ class VaultMigrationTest {
     }
 
     @Test
+    fun aRecordSealedOnAnotherDeviceGivesRecoveryAdviceInThePasswordList() = runBlocking<Unit> {
+        val peer = vaultCipher.createSession("peer").sessionKey
+        try {
+            val vault = format.seal(user, Json.encodeToString(entries("bank")).encodeToByteArray(), peer)
+            storage.create(user, vault)
+            val file = File(root, "keystore/$user/portable-recovery.pmk")
+            val record = file.readBytes()
+            val repo = repository(portableVaultFormat = format)
+            var notice: String? = null
+            assertTrue(repo.getPasswordEntries { notice = it }.isEmpty())
+            assertEquals(
+                "The recovery record cannot be opened on this device. Keep the files and restore them from a backup, " +
+                    "or open the vault file with your saved phrase.",
+                notice,
+            )
+            assertContentEquals(record, file.readBytes())
+            assertContentEquals(vault, storage.read(user))
+        } finally {
+            peer.destroy()
+        }
+    }
+
+    @Test
     fun convertingAnEditOrRenumberRequiresRetentionAndVerifiedContent() = runBlocking<Unit> {
         val wrong = object : PortableVaultFormat by format {
             override fun seal(username: String, plaintext: ByteArray, sessionKey: VaultSessionKey): ByteArray =
@@ -368,6 +391,20 @@ class VaultMigrationTest {
     }
 
     @Test
+    fun aSuiteFiveImportConvertsWithoutReplacingAnOccupiedDowngradeSlot() = runBlocking<Unit> {
+        val earlier = vaultCipher.encryptVault(Json.encodeToString(entries("mail")).encodeToByteArray(), sessionKey)
+        val imported = vaultCipher.encryptVault(Json.encodeToString(entries("bank")).encodeToByteArray(), sessionKey)
+        storage.create(user, imported)
+        preMigrationFile().writeBytes(earlier)
+        val repo = repository(portableVaultFormat = format)
+        assertEquals("bank", repo.getPasswordEntries().single().entryName)
+        assertEquals(VaultKind.Current, format.kind(storage.read(user)))
+        assertEquals("bank", repo.getPasswordEntries().single().entryName)
+        assertContentEquals(earlier, preMigrationFile().readBytes())
+        assertEquals(listOf(preMigrationFile()), live.parentFile!!.listFiles()!!.filter { ".premigration." in it.name })
+    }
+
+    @Test
     fun restoredOldRecordBlocksSavingAndOverwriteMustKeepTheUnreadableVaultThroughTheNextSave() = runBlocking<Unit> {
         installPortable()
         val record = legacy.record.readBytes()
@@ -395,7 +432,8 @@ class VaultMigrationTest {
         val blocked = reconciler(FailingStorage(storage, failRetain = true))
         assertIs<Outcome.Error>(blocked.executeReconcileAction(ReconcileAction.Overwrite))
         assertContentEquals(upgraded, storage.read(user))
-        assertContentEquals(incoming, File(tmp, VaultStaging.RECONCILING_VAULT).readBytes())
+        val capture = tmp.listFiles()!!.single { it.name.startsWith("${VaultStaging.RECONCILING_VAULT}.") }
+        assertContentEquals(incoming, capture.readBytes())
         assertIs<Outcome.Success<Unit>>(reconciler(storage).executeReconcileAction(ReconcileAction.Overwrite))
         assertTrue(repo.addPasswordEntry(entryData("saved")))
         assertEquals(listOf("peer", "saved"), repo.getPasswordEntries().map { it.entryName })

@@ -179,6 +179,32 @@ class JvmOlderVaultCopiesRepositoryTest {
     }
 
     @Test
+    fun `a deletion still covers a later edit of the only live row with that UUID`() = runTest {
+        writeLive(mail.copy(dateCreated = 2).tombstoned(3))
+        val file = keep(mail.copy(dateCreated = 5, password = "edited"))
+        val review = review()
+        val item = review.files.single()
+        assertEquals(0, item.extraEntryCount)
+        assertEquals(OlderVaultCopyStatus.Ready, item.status)
+        assertEquals(OlderVaultCopyStatus.Removed, confirm(review)[file.name]?.status)
+        assertFalse(file.exists())
+    }
+
+    @Test
+    fun `one deleted row covers only one of two different rows with the same UUID`() = runTest {
+        writeLive(mail.copy(dateCreated = 2).tombstoned(3))
+        val first = mail.copy(dateCreated = 5, password = "first")
+        val file = keep(first, first.copy(id = "2", password = "second"))
+        val review = review()
+        val item = review.files.single()
+        assertEquals(2, item.entryCount)
+        assertEquals(1, item.extraEntryCount)
+        assertEquals(OlderVaultCopyStatus.HasOwnEntries, item.status)
+        assertEquals(OlderVaultCopyStatus.Kept, confirm(review)[file.name]?.status)
+        assertTrue(file.exists())
+    }
+
+    @Test
     fun `a deleted twin cannot cover a newer password for the surviving row`() = runTest {
         val a = mail.copy(uuid = "", dateCreated = 2, createdAt = 1)
         val b = a.copy(id = "2", password = "surviving", dateCreated = 5)
@@ -321,8 +347,12 @@ class JvmOlderVaultCopiesRepositoryTest {
         val a = mail.copy(uuid = "", dateCreated = 2, createdAt = 1)
         val b = a.copy(id = "2", password = "second", dateCreated = 9)
         val edited = a.copy(password = "edited", dateCreated = 5)
-        writeLive(a, b)
+        writeLive(b, a)
         val single = keep(edited)
+        val reversed = review().files.single()
+        assertEquals(1, reversed.extraEntryCount)
+        assertEquals(OlderVaultCopyStatus.HasOwnEntries, reversed.status)
+        writeLive(a, b)
         val both = keep(edited, b.copy(password = "older", dateCreated = 1))
         val matching = keep(b.copy(id = "7"), a.copy(id = "8"))
         val review = review()

@@ -28,8 +28,8 @@ private enum class Confirmation(
         title = "Overwrite this device's vault?",
         message = "The received side is kept and the vault on this device is replaced. Entries that exist only " +
             "on this device are removed, and changes you make here before the overwrite finishes are replaced " +
-            "too. If more than one received vault is waiting, they are not combined: each one that is applied " +
-            "replaces the one before it.",
+            "too. If several vaults are waiting, Passman tries the newest first. After one replaces your vault, " +
+            "older copies that can be opened are discarded. Unreadable copies are kept.",
         confirmLabel = "Overwrite",
     ),
     DISCARD(

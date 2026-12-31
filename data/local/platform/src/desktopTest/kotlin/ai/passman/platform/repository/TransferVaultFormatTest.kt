@@ -495,7 +495,7 @@ class TransferVaultFormatTest {
         // The staged payload is still there, so the user can simply try again — under the working
         // name, because a reconcile captures the file by rename before it reads it. What matters is
         // that a failed action never destroys the peer's vault, not which name it is holding.
-        assertTrue(File(root, "database/tmp/${VaultStaging.RECONCILING_VAULT}").isFile)
+        assertTrue(captures().single().isFile)
         assertIs<Outcome.Success<Unit>>(repository().executeReconcileAction(ReconcileAction.Merge))
         assertTrue(isSuiteFive(storage.read(user)))
     }
@@ -642,6 +642,21 @@ class TransferVaultFormatTest {
         )
     }
 
+    @Test
+    fun `a push received while applying the oldest capture waits for the next reconcile`() = runBlocking<Unit> {
+        storage.create(user, vaultCipher.encryptVault(json(entry("local")), sessionKey))
+        stageInbound(vaultCipher.encryptVault(json(entry("second")), sessionKey))
+        val first = File(root, "database/tmp/${VaultStaging.RECONCILING_VAULT}")
+        first.writeBytes(vaultCipher.encryptVault(json(entry("first")), sessionKey))
+        assertTrue(first.setLastModified(1_700_000_000_000L))
+        val next = vaultCipher.encryptVault(json(entry("third")), sessionKey)
+        val interfering = InterferingStorage(storage) { stageInbound(next) }
+
+        assertIs<Outcome.Success<Unit>>(repository(interfering).executeReconcileAction(ReconcileAction.Merge))
+        assertEquals(listOf("first", "local", "second"), entryNames(storage.read(user)))
+        assertContentEquals(next, File(root, "database/tmp/${VaultStaging.INBOUND_VAULT}").readBytes())
+    }
+
     /** An upload that died mid-write leaves a temp file, and Delete is what clears it. */
     @Test
     fun `delete also clears a partial upload left behind by a crash`() = runBlocking<Unit> {
@@ -664,12 +679,26 @@ class TransferVaultFormatTest {
     fun `delete removes the staged vault and leaves an in-flight upload alone`() = runBlocking<Unit> {
         storage.create(user, vaultCipher.encryptVault(json(entry("gmail")), sessionKey))
         stageInbound(vaultCipher.encryptVault(json(entry("from-peer")), sessionKey))
+        val tmp = File(root, "database/tmp")
+        for (name in listOf(
+            VaultStaging.RECONCILING_VAULT,
+            "${VaultStaging.RECONCILING_VAULT}.first",
+            "${VaultStaging.RECONCILING_VAULT}.second",
+            "${VaultStaging.CHECKING_PREFIX}pending",
+            user.hashCode().toString(),
+        )) {
+            File(tmp, name).writeBytes(byteArrayOf(9))
+        }
         val inFlight = File(root, "database/tmp/passwords.1234.part").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+
+        val partial = File(tmp, "${VaultStaging.RECONCILING_VAULT}.1234.part").apply { writeBytes(byteArrayOf(4)) }
 
         assertIs<Outcome.Success<Unit>>(repository().executeReconcileAction(ReconcileAction.Delete))
 
         assertFalse(File(root, "database/tmp/${VaultStaging.INBOUND_VAULT}").exists())
         assertTrue(inFlight.isFile, "another transfer's temp file is not this action's to delete")
+        assertEquals(setOf(inFlight, partial), tmp.listFiles()!!.toSet())
+        assertFalse(repository().hasStagedVault())
     }
 
     /**
@@ -784,6 +813,7 @@ class TransferVaultFormatTest {
             assertContentEquals(byteArrayOf(7), backup.readBytes())
             assertFalse(File(root, "database/tmp/${VaultStaging.INBOUND_VAULT}").exists())
             assertFalse(File(root, "database/tmp/${VaultStaging.RECONCILING_VAULT}").exists())
+            assertTrue(captures().isEmpty())
         }
     }
 
@@ -796,7 +826,7 @@ class TransferVaultFormatTest {
         val repo = repository()
         assertIs<Outcome.Error>(repo.executeReconcileAction(ReconcileAction.Merge))
         assertContentEquals(damaged, storage.read(user))
-        assertContentEquals(incoming, File(root, "database/tmp/${VaultStaging.RECONCILING_VAULT}").readBytes())
+        assertContentEquals(incoming, captures().single().readBytes())
         val empty = vaultCipher.encryptVault(ByteArray(0), sessionKey)
         storage.write(user, empty)
         assertIs<Outcome.Success<Unit>>(repo.executeReconcileAction(ReconcileAction.Merge))
@@ -815,7 +845,7 @@ class TransferVaultFormatTest {
         assertIs<Outcome.Error>(repo.executeReconcileAction(ReconcileAction.Overwrite))
         assertContentEquals(live, storage.read(user))
         assertContentEquals(byteArrayOf(7), backup.readBytes())
-        val staged = File(root, "database/tmp/${VaultStaging.RECONCILING_VAULT}")
+        val staged = captures().single()
         assertContentEquals(incoming, staged.readBytes())
         staged.writeBytes(vaultCipher.encryptVault(json(), sessionKey))
         assertIs<Outcome.Success<Unit>>(repo.executeReconcileAction(ReconcileAction.Overwrite))
@@ -833,7 +863,7 @@ class TransferVaultFormatTest {
         val blocked = repository(FailingRetentionStorage(storage), format)
         assertIs<Outcome.Error>(blocked.executeReconcileAction(ReconcileAction.Overwrite))
         assertContentEquals(damaged, storage.read(user))
-        assertContentEquals(incoming, File(root, "database/tmp/${VaultStaging.RECONCILING_VAULT}").readBytes())
+        assertContentEquals(incoming, captures().single().readBytes())
 
         val repo = repository(portableVaultFormat = format)
         assertIs<Outcome.Success<Unit>>(repo.executeReconcileAction(ReconcileAction.Overwrite))
@@ -886,10 +916,201 @@ class TransferVaultFormatTest {
         val repo = repository(portableVaultFormat = format)
         assertIs<Outcome.Error>(repo.executeReconcileAction(ReconcileAction.Overwrite))
         assertContentEquals(live, storage.read(user))
-        assertContentEquals(incoming, File(root, "database/tmp/${VaultStaging.RECONCILING_VAULT}").readBytes())
+        assertContentEquals(incoming, captures().single().readBytes())
         assertFalse(record.exists())
         assertFalse(File(root, "database").listFiles()!!.any { ".unreadable." in it.name })
     }
+
+    @Test
+    fun `two failed overwrites keep both vaults until the record is restored`() = retryOverwrites(restart = false)
+
+    @Test
+    fun `both failed overwrites survive reopening the repository`() = retryOverwrites(restart = true)
+
+    private fun retryOverwrites(restart: Boolean) = runBlocking<Unit> {
+        fun format() = JvmPortableCmsVaultFormat(JvmPortableVaultRecovery(platform, JvmSecureRandomService()))
+        val live = format().seal(user, json(entry("local")), sessionKey)
+        storage.create(user, live)
+        val record = File(root, "keystore/$user/portable-recovery.pmk")
+        val saved = record.readBytes()
+        assertTrue(record.delete())
+        val repo = repository(portableVaultFormat = format())
+        fun reopen() = if (restart) repository(portableVaultFormat = format()) else repo
+        val first = vaultCipher.encryptVault(json(entry("first")), sessionKey)
+        val second = vaultCipher.encryptVault(json(entry("second")), sessionKey)
+        stageInbound(first)
+        assertIs<Outcome.Error>(repo.executeReconcileAction(ReconcileAction.Overwrite))
+        val captured = captures().single()
+        assertContentEquals(first, captured.readBytes())
+        assertTrue(captured.setLastModified(1_700_000_000_000L))
+        assertTrue(reopen().hasStagedVault())
+
+        stageInbound(second)
+        assertIs<Outcome.Error>(reopen().executeReconcileAction(ReconcileAction.Overwrite))
+        assertEquals(2, captures().size)
+        assertContentEquals(first, captured.readBytes())
+        assertContentEquals(second, captures().single { it != captured }.readBytes())
+        assertContentEquals(live, storage.read(user))
+        assertFalse(record.exists())
+
+        record.writeBytes(saved)
+        val retry = reopen()
+        assertTrue(retry.hasStagedVault())
+        assertIs<Outcome.Success<Unit>>(retry.executeReconcileAction(ReconcileAction.Overwrite))
+        val backup = File(root, "database/${user.hashCode()}_encrypted_passman.database.bak")
+        fun applied(bytes: ByteArray): String {
+            val plaintext = format().open(user, bytes, sessionKey)
+            return try {
+                Json.decodeFromString<List<PasswordEntry>>(plaintext.decodeToString()).single().entryName
+            } finally {
+                plaintext.fill(0)
+            }
+        }
+        assertContentEquals(live, backup.readBytes())
+        assertEquals("second", applied(storage.read(user)))
+        assertTrue(retainedVaults().isEmpty())
+        assertFalse(retry.hasStagedVault())
+        assertTrue(captures().isEmpty())
+    }
+
+    @Test
+    fun `overwrite orders captures by time in either directory order and breaks ties by name`() = runBlocking<Unit> {
+        val repo = repository()
+        storage.create(user, vaultCipher.encryptVault(json(entry("local")), sessionKey))
+        val tmp = File(root, "database/tmp")
+        val fixed = File(tmp, VaultStaging.RECONCILING_VAULT)
+        val other = File(tmp, "${VaultStaging.RECONCILING_VAULT}.other")
+        val backup = File(root, "database/${user.hashCode()}_encrypted_passman.database.bak")
+        for (order in listOf("forward", "reverse", "tied")) {
+            fixed.writeBytes(vaultCipher.encryptVault(json(entry("fixed")), sessionKey))
+            other.writeBytes(vaultCipher.encryptVault(json(entry("other")), sessionKey))
+            val listed = tmp.listFiles()!!
+            val first = when (order) {
+                "forward" -> listed.first()
+                "reverse" -> listed.last()
+                else -> fixed
+            }
+            val last = listed.single { it != first }
+            assertTrue(first.setLastModified(1_700_000_000_000L))
+            assertTrue(last.setLastModified(if (order == "tied") first.lastModified() else 1_700_000_010_000L))
+            val live = storage.read(user)
+            val later = entryNames(last.readBytes())
+            assertIs<Outcome.Success<Unit>>(repo.executeReconcileAction(ReconcileAction.Overwrite))
+            assertContentEquals(live, backup.readBytes())
+            assertEquals(later, entryNames(storage.read(user)))
+            assertTrue(tmp.listFiles()!!.isEmpty())
+        }
+    }
+
+    @Test
+    fun `overwrite replaces the original RSA vault once and discards the older readable capture`() = runBlocking<Unit> {
+        val writer = LegacyVaultWriter(root, user)
+        writer.install(2, sessionKey)
+        val live = writer.seal(json(entry("local")))
+        storage.create(user, live)
+        val format = JvmPortableCmsVaultFormat(JvmPortableVaultRecovery(platform, JvmSecureRandomService()))
+        val repo = repository(portableVaultFormat = format)
+        stageCaptures(
+            vaultCipher.encryptVault(json(entry("first")), sessionKey),
+            vaultCipher.encryptVault(json(entry("second")), sessionKey),
+        )
+
+        assertIs<Outcome.Success<Unit>>(repo.executeReconcileAction(ReconcileAction.Overwrite))
+
+        val plain = format.open(user, storage.read(user), sessionKey)
+        try {
+            assertEquals("second", Json.decodeFromString<List<PasswordEntry>>(plain.decodeToString()).single().entryName)
+        } finally {
+            plain.fill(0)
+        }
+        assertContentEquals(live, File(root, "database/${user.hashCode()}_encrypted_passman.database.bak").readBytes())
+        assertContentEquals(live, retainedVaults().single().readBytes())
+        assertTrue(captures().isEmpty())
+        assertFalse(repo.hasStagedVault())
+    }
+
+    @Test
+    fun `an unreadable older capture stays after the newest is applied`() = unreadableCapture(newest = false)
+
+    @Test
+    fun `an unreadable newest capture stays and the older one is applied`() = unreadableCapture(newest = true)
+
+    private fun unreadableCapture(newest: Boolean) = runBlocking<Unit> {
+        val repo = repository()
+        val live = vaultCipher.encryptVault(json(entry("local")), sessionKey)
+        storage.create(user, live)
+        val damaged = byteArrayOf(9, 8, 7)
+        val readable = vaultCipher.encryptVault(json(entry("peer")), sessionKey)
+        if (newest) stageCaptures(readable, damaged) else stageCaptures(damaged, readable)
+        val failed = captures().single { it.readBytes().contentEquals(damaged) }
+
+        val error = assertIs<Outcome.Error>(repo.executeReconcileAction(ReconcileAction.Overwrite))
+
+        assertEquals("Failed to reconcile 1 staged password database(s)", error.message)
+        assertEquals(listOf("peer"), entryNames(storage.read(user)))
+        assertContentEquals(live, File(root, "database/${user.hashCode()}_encrypted_passman.database.bak").readBytes())
+        assertEquals(listOf(failed), captures())
+        assertContentEquals(damaged, failed.readBytes())
+        assertTrue(repo.hasStagedVault())
+        assertIs<Outcome.Success<Unit>>(repo.executeReconcileAction(ReconcileAction.Delete))
+        assertFalse(failed.exists())
+    }
+
+    @Test
+    fun `opening the newest capture cannot supersede the older one until publication succeeds`() = runBlocking<Unit> {
+        val live = vaultCipher.encryptVault(json(entry("local")), sessionKey)
+        storage.create(user, live)
+        var attempts = 0
+        val busy = object : PasswordDatabaseStorage by storage {
+            override fun replaceIfUnchanged(
+                username: String, expected: ByteArray, replacement: ByteArray, rotateBackup: Boolean,
+            ): Boolean {
+                if (++attempts <= 3) return false
+                return storage.replaceIfUnchanged(username, expected, replacement, rotateBackup)
+            }
+        }
+        val repo = repository(busy)
+        val newer = vaultCipher.encryptVault(json(entry("newer")), sessionKey)
+        stageCaptures(vaultCipher.encryptVault(json(entry("older")), sessionKey), newer)
+
+        val error = assertIs<Outcome.Error>(repo.executeReconcileAction(ReconcileAction.Overwrite))
+
+        assertEquals("Failed to reconcile 1 staged password database(s)", error.message)
+        assertEquals(listOf("older"), entryNames(storage.read(user)))
+        assertContentEquals(live, File(root, "database/${user.hashCode()}_encrypted_passman.database.bak").readBytes())
+        assertContentEquals(newer, captures().single().readBytes())
+    }
+
+    @Test
+    fun `merge applies both captures oldest first and keeps the first value on a tie`() = runBlocking<Unit> {
+        val repo = repository()
+        storage.create(user, vaultCipher.encryptVault(json(entry("local")), sessionKey))
+        stageCaptures(
+            vaultCipher.encryptVault(json(entry("first"), entry("shared", password = "earlier")), sessionKey),
+            vaultCipher.encryptVault(json(entry("second"), entry("shared", password = "later")), sessionKey),
+        )
+
+        assertIs<Outcome.Success<Unit>>(repo.executeReconcileAction(ReconcileAction.Merge))
+
+        val rows = storedEntries()
+        assertEquals(listOf("first", "local", "second", "shared"), rows.map { it.entryName })
+        assertEquals("earlier", rows.single { it.entryName == "shared" }.password)
+        assertTrue(captures().isEmpty())
+        assertFalse(repo.hasStagedVault())
+    }
+
+    private fun stageCaptures(older: ByteArray, newer: ByteArray) {
+        val tmp = File(root, "database/tmp")
+        val first = File(tmp, "${VaultStaging.RECONCILING_VAULT}.z")
+        val second = File(tmp, "${VaultStaging.RECONCILING_VAULT}.a")
+        first.writeBytes(older)
+        second.writeBytes(newer)
+        assertTrue(first.setLastModified(1_700_000_000_000L))
+        assertTrue(second.setLastModified(1_700_000_010_000L))
+    }
+
+    private fun retainedVaults(): List<File> =
+        File(root, "database").listFiles()!!.filter { ".premigration." in it.name || ".unreadable." in it.name }
 
     @Test
     fun reconcileRefusesASealThatOpensToDifferentEntries() = runBlocking<Unit> {
@@ -951,6 +1172,9 @@ class TransferVaultFormatTest {
         File(root, "database/tmp").mkdirs()
         File(root, "database/tmp/${user.hashCode()}").writeBytes(bytes)
     }
+
+    private fun captures(): List<File> =
+        File(root, "database/tmp").listFiles()!!.filter { it.name.startsWith("${VaultStaging.RECONCILING_VAULT}.") }
 
     /** Where the receive handler actually puts an inbound password database — see [VaultStaging]. */
     private fun stageInbound(bytes: ByteArray) {

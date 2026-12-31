@@ -112,7 +112,9 @@ class ReconcileScreenTest {
 
         assertWarningContains("The received side is kept and the vault on this device is replaced.")
         assertWarningContains("changes you make here before the overwrite finishes are replaced too.")
-        assertWarningContains("they are not combined: each one that is applied replaces the one before it.")
+        assertWarningContains("Passman tries the newest first.")
+        assertWarningContains("After one replaces your vault, older copies that can be opened are discarded.")
+        assertWarningContains("Unreadable copies are kept.")
     }
 
     @Test

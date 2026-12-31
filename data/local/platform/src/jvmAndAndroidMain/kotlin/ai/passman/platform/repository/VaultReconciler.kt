@@ -21,6 +21,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.encodeToString
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.nio.file.StandardCopyOption
 
 /**
@@ -50,7 +51,7 @@ internal class VaultReconciler(
     suspend fun executeReconcileAction(reconcileAction: ReconcileAction): Outcome<Unit> {
         return when (reconcileAction) {
             ReconcileAction.Delete -> {
-                // Only the staged vault. This directory is also k2k's upload temp dir, and it
+                // Only staged vaults. This directory is also k2k's upload temp dir, and it
                 // requires its `.part` file to still be there when the transfer completes — wiping
                 // the directory made an unrelated push fail with a 400 the peer could not explain.
                 val user = userPreferences.getUser() as? AppUser.LoggedIn
@@ -68,22 +69,34 @@ internal class VaultReconciler(
                 val user = userPreferences.getUser() as AppUser.LoggedIn
                 var failedCount = 0
 
-                tmpDirFile.listFiles()?.forEach { staged ->
-                    if (VaultStaging.isStagedVault(staged.name, user.userName) && passwordDatabaseStorage.exists(user.userName)) {
-                        // Captured by rename before a single byte is read, because the delete at the
-                        // end of this block removes a file by name and the receive handler writes to
-                        // that same name. A push landing mid-reconcile would otherwise be deleted
-                        // unread, after k2k had already answered its sender 200. After the rename
-                        // every decision here is about a file no other writer knows the name of, and
-                        // a new arrival is simply the next reconcile's payload.
-                        val newDb = capture(staged)
-                        if (newDb == null) {
-                            KLogger.w { "reconcile: could not capture ${staged.name}; another pass has it" }
-                            return@forEach
+                if (passwordDatabaseStorage.exists(user.userName)) {
+                    // Captured by rename before a single byte is read, because the delete at the
+                    // end of this block removes a file by name and the receive handler writes to
+                    // that same name. A push landing mid-reconcile would otherwise be deleted
+                    // unread, after k2k had already answered its sender 200. After the rename
+                    // every decision here is about a file no other writer knows the name of, and
+                    // a new arrival is simply the next reconcile's payload.
+                    val oldestFirst = tmpDirFile.listFiles().orEmpty()
+                        .filter { it.isFile && VaultStaging.isStagedVault(it.name, user.userName) }
+                        .sortedWith(compareBy<File>({ it.lastModified() }, { it.name }))
+                        .mapNotNull { staged ->
+                            runCatching { VaultStaging.capture(staged) }.onFailure {
+                                if (it is CancellationException) throw it
+                                if (it !is NoSuchFileException) failedCount++
+                                KLogger.w { "reconcile: could not capture ${staged.name} (${it::class.simpleName})" }
+                            }.getOrNull()
                         }
+                    val merging = reconcileAction == ReconcileAction.Merge
+                    val pending = if (merging) oldestFirst else oldestFirst.asReversed()
+                    var overwritePublished = false
+                    pending.forEach { newDb ->
                         val result = runCatching reconcile@{
-                            val merging = reconcileAction == ReconcileAction.Merge
                             val newEntries = entriesOf(newDb.readBytes(), allowEmpty = merging)
+                            if (overwritePublished) {
+                                // Publishing an older copy would rotate the user's original vault out of .bak.
+                                check(newDb.delete())
+                                return@reconcile
+                            }
                             if (merging && newEntries.isEmpty()) {
                                 // Keying the live rows by UUID can collapse twins even with nothing to merge.
                                 entriesOf(passwordDatabaseStorage.read(user.userName))
@@ -145,6 +158,7 @@ internal class VaultReconciler(
                                 }
                                 if (passwordDatabaseStorage.replaceIfUnchanged(user.userName, existing, sealed)) {
                                     published = true
+                                    if (!merging) overwritePublished = true
                                 } else {
                                     KLogger.w {
                                         "reconcile: the vault changed underneath this action - applying it to the " +
@@ -159,7 +173,7 @@ internal class VaultReconciler(
                             check(published) {
                                 "reconcile gave up after $PUBLISH_ATTEMPTS attempts - nothing was written"
                             }
-                            newDb.delete()
+                            check(newDb.delete())
                         }.onFailure {
                             if (it is CancellationException) throw it
                             KLogger.e { "failed to reconcile staged password database ${newDb.name} (${it::class.simpleName})" }
@@ -193,8 +207,8 @@ internal class VaultReconciler(
      * walk the loop without entering it and then report Success - the silent no-op that made a whole
      * class of reconciles look like they had worked.
      *
-     * `isFile` rather than name alone, which is what the loop tests: a *directory* under one of those
-     * names is not a vault, and offering it gets it renamed to the working name and then failed on
+     * `isFile` rather than name alone: a *directory* under one of those names is not a vault,
+     * and offering it would get it renamed to the working name and then failed on
      * `readBytes`. Nothing this app writes creates one, so this is a guard against the directory
      * being there for some reason outside the app, not against a path through it.
      *
@@ -338,20 +352,6 @@ internal class VaultReconciler(
         }
         val legacyKey = legacyKeyHandle()
         return vaultCipher.decryptVault(bytes, sessionKey(), legacyKey).plaintext
-    }
-
-    /**
-     * Move a staged vault aside so this reconcile owns it.
-     *
-     * Returns null when the rename fails, which means the file is gone or another pass took it —
-     * either way this pass has nothing to do with it. A file already under the working name is a
-     * capture from a run that died before it could publish; it is taken as it stands rather than
-     * renamed onto itself.
-     */
-    private fun capture(staged: File): File? {
-        if (staged.name == VaultStaging.RECONCILING_VAULT) return staged
-        val working = File(staged.parentFile, VaultStaging.RECONCILING_VAULT)
-        return if (staged.renameTo(working)) working else null
     }
 
     /**

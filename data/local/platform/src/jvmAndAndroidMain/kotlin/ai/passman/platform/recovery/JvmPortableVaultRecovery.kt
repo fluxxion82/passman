@@ -12,6 +12,7 @@ import ai.passman.platform.crypto.SecureRandomService
 import ai.passman.platform.transfer.DirectoryBundler
 import ai.passman.platform.vault.CmsKekVaultCodec
 import ai.passman.platform.vault.MissingRecoveryRecord
+import ai.passman.platform.vault.UnreadableRecoveryRecord
 import ai.passman.platform.vault.VaultKind
 import ai.passman.platform.vault.openLegacyVault
 import ai.passman.platform.vault.vaultKind
@@ -190,7 +191,8 @@ class JvmPortableVaultRecovery(
         val record = try {
             KeyFileEnvelope.open(bytes, KeyFilePurpose.RECOVERY_PASSWORD, sessionKey)
         } catch (failure: Exception) {
-            throw IllegalStateException(
+            if (failure is CancellationException) throw failure
+            throw UnreadableRecoveryRecord(
                 "cannot open ${materialFile(username).name} for $username: the record is sealed under this " +
                     "device's master key and this copy does not open. Most likely a keystore sync from before " +
                     "the recovery-file exclusions replaced it — along with ${p12File(username).name} and " +

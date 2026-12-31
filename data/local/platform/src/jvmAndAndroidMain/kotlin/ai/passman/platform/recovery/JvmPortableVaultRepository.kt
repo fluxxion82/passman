@@ -13,8 +13,7 @@ import ai.passman.domain.settings.exception.PortableVaultFailure
 import ai.passman.domain.user.models.AppUser
 import ai.passman.domain.user.repository.UserPreferences
 import ai.passman.platform.storage.PasswordDatabaseStorage
-import ai.passman.platform.vault.MissingRecoveryRecord
-import ai.passman.platform.vault.NewerRecoveryRecordRequired
+import ai.passman.platform.vault.RecoveryRecordFailure
 import ai.passman.platform.vault.PortableVaultFormat
 import ai.passman.repo.di.VAULT_SESSION_HANDLE
 import kotlinx.coroutines.withContext
@@ -55,7 +54,7 @@ class JvmPortableVaultRepository(
 
     private fun failure(error: Throwable, fallback: String): Outcome.Error {
         val message = when (error) {
-            is MissingRecoveryRecord, is NewerRecoveryRecordRequired -> error.message ?: fallback
+            is RecoveryRecordFailure -> error.userMessage
             else -> fallback
         }
         return Outcome.Error(message, PortableVaultFailure())

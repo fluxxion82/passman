@@ -121,6 +121,28 @@ class JvmPortableVaultRepositoryTest {
     }
 
     @Test
+    fun aRecordSealedOnAnotherDeviceGivesRecoveryAdviceInSettings() = runTest {
+        preferences.user.complete(AppUser.LoggedIn("work", Password("h", "s")))
+        val cipher = PasswordVaultCipher()
+        val peer = cipher.createSession("peer").sessionKey
+        session.bind(cipher.createSession("local").sessionKey)
+        try {
+            val live = format.seal("work", "[]".encodeToByteArray(), peer)
+            storage.create("work", live)
+            val error = assertIs<Outcome.Error>(repository.getAccess())
+            assertEquals(
+                "The recovery record cannot be opened on this device. Keep the files and restore them from a backup, " +
+                    "or open the vault file with your saved phrase.",
+                error.message,
+            )
+            assertContentEquals(live, storage.read("work"))
+        } finally {
+            session.destroy()
+            peer.destroy()
+        }
+    }
+
+    @Test
     fun missingRecordExplainsHowToOpenEachPortableFormatOffline() = runTest {
         preferences.user.complete(AppUser.LoggedIn("work", Password("h", "s")))
         val cipher = PasswordVaultCipher()

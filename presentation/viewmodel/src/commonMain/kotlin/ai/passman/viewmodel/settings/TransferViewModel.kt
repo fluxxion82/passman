@@ -91,10 +91,10 @@ open class TransferViewModel(
     /**
      * Navigate to the reconcile prompt at most once for this screen's lifetime.
      *
-     * Both callers above describe the same single staged file - there is one staging slot, by design
-     * (see `VaultStaging`) - so a push landing while the directory check is already navigating must
-     * not navigate again. The reconcile destination pops this screen off the back stack, so a second
-     * navigation would stack a second dialog over a vault the first one is already consuming.
+     * Both callers above open one prompt covering all staged vaults, so a push landing while
+     * the directory check is already navigating must not navigate again. The reconcile destination
+     * pops this screen off the back stack, so a second navigation would stack a second dialog
+     * over a vault the first one is already consuming.
      */
     private suspend fun promptReconcile() {
         if (reconcilePrompted) return

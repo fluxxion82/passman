@@ -1,5 +1,9 @@
 package ai.passman.platform.repository
 
+import java.io.File
+import java.nio.file.Files
+import kotlin.uuid.Uuid
+
 /**
  * What an inbound password database is called while it waits in `database/tmp` for the user to
  * choose Merge, Overwrite or Delete.
@@ -15,6 +19,7 @@ package ai.passman.platform.repository
  * One fixed name rather than one per peer, deliberately. Only one staged vault can be acted on — the
  * reconcile screen offers a single choice, not a list — so keeping a file per sender would grow a
  * directory of stale sealed vaults that a later Merge could resurrect rows from.
+ * Captures from a failed or interrupted action are the exception and keep their own names.
  */
 internal object VaultStaging {
 
@@ -22,7 +27,7 @@ internal object VaultStaging {
     const val INBOUND_VAULT = "inbound-vault"
 
     /**
-     * Where a staged vault is moved the moment a reconcile decides to consume it.
+     * The old fixed capture name. New captures append a unique suffix.
      *
      * **Capture first, act second** — the same rule the conflict store follows. A reconcile reads the
      * staged bytes, spends a decrypt and a merge on them, and then deletes the file; without the
@@ -50,23 +55,41 @@ internal object VaultStaging {
     const val CHECKING_PREFIX = "inbound-vault.checking."
 
     /** True for a partial upload's temp file — never reconcilable, but the user's Delete clears it. */
-    fun isIncoming(fileName: String): Boolean = fileName.startsWith(INCOMING_PREFIX)
+    fun isIncoming(fileName: String): Boolean = fileName.startsWith(INCOMING_PREFIX) && !fileName.endsWith(".part")
+
+    private fun isCapture(name: String): Boolean =
+        name == RECONCILING_VAULT || name.startsWith("$RECONCILING_VAULT.")
+
+    /**
+     * Move a staged vault aside so this reconcile owns it.
+     *
+     * A file already under a working name is a capture from an earlier attempt.
+     * Keep its name and its place among equal timestamps.
+     */
+    fun capture(staged: File): File {
+        if (isCapture(staged.name)) return staged
+        val working = File(staged.parentFile, "$RECONCILING_VAULT.${Uuid.random()}")
+        Files.move(staged.toPath(), working.toPath())
+        return working
+    }
 
     /**
      * True for a file the reconcile action should consider.
      *
-     * Four names, for four reasons. [INBOUND_VAULT] is what the receive handler writes.
-     * [RECONCILING_VAULT] is a capture that never finished — the process died mid-merge — and it is
+     * [INBOUND_VAULT] is what the receive handler writes. A [RECONCILING_VAULT] name
+     * is a capture that never finished — the process died mid-merge — and it is
      * still the peer's vault, so a later pass must be able to pick it up rather than leave it
      * stranded; a [CHECKING_PREFIX] name is the same thing for the redundancy check. The
      * receiver-hash name is what builds before this fix wrote, which is reconcilable only when the
      * two devices' usernames happened to match.
      */
-    fun isStagedVault(fileName: String, userName: String): Boolean =
-        fileName == INBOUND_VAULT ||
-            fileName == RECONCILING_VAULT ||
+    fun isStagedVault(fileName: String, userName: String): Boolean {
+        if (fileName.endsWith(".part")) return false
+        return fileName == INBOUND_VAULT ||
+            isCapture(fileName) ||
             fileName.startsWith(CHECKING_PREFIX) ||
             fileName == userName.hashCode().toString()
+    }
 }
 
 /**
