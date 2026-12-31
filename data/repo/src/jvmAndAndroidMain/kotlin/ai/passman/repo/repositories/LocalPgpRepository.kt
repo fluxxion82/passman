@@ -399,8 +399,10 @@ internal class LocalPgpRepository(
             if (matching.count { it.secret } > inventory.secrets.count { it.packets != null }) unreadable += file.name
             inventory.secrets.mapTo(copies) { SecretCopy(file, it) }
         }
-        fun Outcome.Error.withWarnings(): Outcome.Error =
-            if (unreadable.isEmpty()) this else copy(message = "$message Could not fully check ${unreadable.joinToString()}.")
+        fun Outcome.Error.withWarnings(): Outcome.Error {
+            if (unreadable.isEmpty()) return this
+            return copy(message = "${message.removeSuffix(".")}. Could not fully check ${unreadable.joinToString()}.")
+        }
 
         if (refusal != null) return refusal.withWarnings()
         if (copies.isEmpty()) {

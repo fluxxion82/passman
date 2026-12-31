@@ -57,6 +57,12 @@ object DurableFiles : DurableWriter {
             setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
         )
 
+    private val PUBLIC_FILE = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-rw-rw-"))
+
+    /** As [write], with ordinary creation permissions subject to the user's umask. */
+    fun writePublicFile(target: File, block: (OutputStream) -> Unit) =
+        writeStaged(target, publicFile = true, onTempCreated = {}, block = block)
+
     /**
      * Write [target] by streaming into a sibling temp file, fsyncing it, and atomically replacing.
      *
@@ -103,14 +109,22 @@ object DurableFiles : DurableWriter {
      *   be applied before key material lands in it. `SecureFiles` lives in `data:repo`, which this
      *   module cannot depend on, so tightening permissions has to be the caller's to pass in.
      */
-    override fun write(target: File, onTempCreated: (File) -> Unit, block: (OutputStream) -> Unit) {
+    override fun write(target: File, onTempCreated: (File) -> Unit, block: (OutputStream) -> Unit) =
+        writeStaged(target, publicFile = false, onTempCreated = onTempCreated, block = block)
+
+    private fun writeStaged(
+        target: File,
+        publicFile: Boolean,
+        onTempCreated: (File) -> Unit,
+        block: (OutputStream) -> Unit,
+    ) {
         // Resolved first. `File("ring.asc").parentFile` is null, which would send the temp to the
         // system temp directory instead of beside the target - a cross-filesystem move, so `replace`
         // takes its non-atomic fallback for every write, and `syncDirectory` gets nothing to sync.
         val absolute = target.absoluteFile
         val directory = absolute.parentFile
         directory?.mkdirs()
-        val tmp = createTemp(absolute.name, directory)
+        val tmp = createTemp(absolute.name, directory, publicFile)
         try {
             onTempCreated(tmp)
             FileOutputStream(tmp).use { out ->
@@ -127,7 +141,7 @@ object DurableFiles : DurableWriter {
     }
 
     /**
-     * A sibling temp, owner-only where that is supported.
+     * A sibling temp, owner-only where supported unless explicitly writing a public file.
      *
      * Sibling so [replace] gets a same-filesystem move and never silently degrades to its
      * cross-device fallback. The suffix matches `DirectoryBundler.TEMP_FILE_SUFFIX` by value — that
@@ -140,15 +154,15 @@ object DurableFiles : DurableWriter {
      * produces a name no filesystem will accept — Android's implementation concatenates rather than
      * shortening, so it fails rather than coping.
      */
-    private fun createTemp(targetName: String, directory: File?): File {
+    private fun createTemp(targetName: String, directory: File?, publicFile: Boolean): File {
         val prefix = targetName.take(MAX_PREFIX_CHARS) + ".dur"
         val parent = directory?.toPath()
         if (parent != null) {
             try {
-                return Files.createTempFile(parent, prefix, TEMP_SUFFIX, OWNER_ONLY).toFile()
+                val permissions = if (publicFile) PUBLIC_FILE else OWNER_ONLY
+                return Files.createTempFile(parent, prefix, TEMP_SUFFIX, permissions).toFile()
             } catch (_: UnsupportedOperationException) {
-                // Not a POSIX filesystem (Windows). Fall through: the file is still created inside a
-                // directory the app owns, which is the protection available there.
+                // On non-POSIX filesystems the temp inherits the destination directory's permissions.
             }
         }
         return File.createTempFile(prefix, TEMP_SUFFIX, directory)

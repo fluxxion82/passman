@@ -314,9 +314,31 @@ fun looksLikeSecretKeyFile(bytes: ByteArray): Boolean {
     val header = bytes.firstOrNull()?.toInt() ?: return false
     if (header and 0x80 != 0) {
         val tag = packetTag(header)
-        if (tag == TAG_SECRET_KEY || tag == TAG_SECRET_SUBKEY) return true
+        if (tag == TAG_SECRET_KEY || tag == TAG_SECRET_SUBKEY) return !hasUnsupportedSecretPrimary(bytes)
     }
-    return Regex("-----BEGIN [^\\r\\n-]*PRIVATE KEY BLOCK-----").containsMatchIn(bytes.toString(Charsets.ISO_8859_1))
+    val text = bytes.toString(Charsets.ISO_8859_1)
+    val first = Regex("-----BEGIN [^\\r\\n-]*PRIVATE KEY BLOCK-----").find(text) ?: return false
+    return armoredBlocks(bytes, text, first).any { (packets, intact) ->
+        !intact || !hasUnsupportedSecretPrimary(packets)
+    }
+}
+
+// A complete primary of another version or algorithm cannot be a copy of the selected key.
+private fun hasUnsupportedSecretPrimary(packets: ByteArray): Boolean {
+    val reader = PacketReader(packets)
+    try {
+        while (true) {
+            val packet = reader.next() as? PacketRead.Packet ?: return false
+            if (packet.tag == PacketTags.MARKER || packet.tag == PacketTags.PADDING) continue
+            if (packet.tag != TAG_SECRET_KEY || packet.body.size <= ALGORITHM_OFFSET_V4) return false
+            val version = packet.version ?: return false
+            if (version !in 2..6) return true
+            val algorithm = packet.algorithmId() ?: return false
+            return !packet.supports(algorithm, version)
+        }
+    } catch (_: EOFException) {
+        return false
+    }
 }
 
 fun inspectKeyFileForExport(bytes: ByteArray, keyId: Long): ExportKeyInventory {
@@ -359,14 +381,18 @@ fun inspectKeyFileForExport(bytes: ByteArray, keyId: Long): ExportKeyInventory {
 }
 
 // When armor is present, nothing outside its blocks is a source of export packets.
-private fun exportBlocks(bytes: ByteArray): Sequence<Pair<ByteArray, Boolean>> = sequence {
+private fun exportBlocks(bytes: ByteArray): Sequence<Pair<ByteArray, Boolean>> {
     if (bytes.firstOrNull()?.toInt()?.and(0x80) == 0x80) {
-        yield(bytes to true)
-        return@sequence
+        return sequenceOf(bytes to true)
     }
     val text = bytes.toString(Charsets.ISO_8859_1)
-    var header = Regex("(?m)^-----BEGIN [^\\r\\n]*").find(text)
-    if (header == null) yield(decodeArmor(bytes, 0, bytes.size, headerless = true))
+    val first = Regex("(?m)^-----BEGIN [^\\r\\n]*").find(text)
+        ?: return sequenceOf(decodeArmor(bytes, 0, bytes.size, headerless = true))
+    return armoredBlocks(bytes, text, first)
+}
+
+private fun armoredBlocks(bytes: ByteArray, text: String, first: MatchResult): Sequence<Pair<ByteArray, Boolean>> = sequence {
+    var header: MatchResult? = first
     while (header != null) {
         val next = header.next()
         val end = next?.range?.first ?: bytes.size

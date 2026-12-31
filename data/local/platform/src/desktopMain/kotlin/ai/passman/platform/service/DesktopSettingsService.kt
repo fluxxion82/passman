@@ -14,6 +14,7 @@ import java.io.IOException
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
 import javax.swing.JFileChooser
 import javax.swing.JOptionPane
 import javax.swing.filechooser.FileSystemView
@@ -71,9 +72,13 @@ class DesktopSettingsService(
                     KLogger.e { "shareFile: destination is the source file, nothing to copy" }
                     return@withContext false
                 }
-                DurableFiles.write(target, onTempCreated = { temp ->
-                    if (kind == ShareFileKind.PrivateKey) restrictToOwner(temp)
-                }) { output -> copy(source, output) }
+                if (kind == ShareFileKind.PublicKeyOnly) {
+                    DurableFiles.writePublicFile(target) { output -> copy(source, output) }
+                } else {
+                    DurableFiles.write(target, onTempCreated = { temp ->
+                        if (kind == ShareFileKind.PrivateKey) restrictToOwner(temp)
+                    }) { output -> copy(source, output) }
+                }
                 true
             }
         }.getOrElse {
@@ -90,7 +95,19 @@ class DesktopSettingsService(
         // Resolve each existing link before applying ".." or appending a missing parent.
         for (part in path) {
             val next = resolved.resolve(part).normalize()
-            resolved = if (Files.notExists(next, NOFOLLOW_LINKS)) next else next.toRealPath()
+            if (Files.notExists(next, NOFOLLOW_LINKS)) {
+                resolved = next
+            } else {
+                val real = next.toRealPath()
+                // The macOS data volume can expose the same directory under two real paths.
+                // A link can bypass several ancestors in one step.
+                var ancestor: Path? = real
+                while (ancestor != null && ancestor != resolved) {
+                    if (Files.isSameFile(ancestor, data)) return null
+                    ancestor = ancestor.parent
+                }
+                resolved = real
+            }
             if (resolved.startsWith(data)) return null
         }
         return resolved.toFile()

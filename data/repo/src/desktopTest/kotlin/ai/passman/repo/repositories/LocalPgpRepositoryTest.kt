@@ -2061,6 +2061,44 @@ class LocalPgpRepositoryTest {
     }
 
     @Test
+    fun getSecretKeyPath_skipsIntactUnsupportedPrimariesButWarnsAboutDamagedOnes() = runBlocking {
+        val primary = BCPGInputStream.wrap(secretRing.encoded.inputStream()).readPacket() as SecretKeyPacket
+        val version = primary.encodedContents.apply { this[0] = 99 }
+        val algorithm = primary.encodedContents.apply { this[5] = UNKNOWN_ALGORITHM_ID.toByte() }
+        val future = keyPacket(PacketTags.SECRET_KEY, version)
+        val unknown = keyPacket(PacketTags.SECRET_KEY, algorithm)
+        File(pgpUserDir, "future.gpg").writeBytes(future)
+        val armor = ByteArrayOutputStream()
+        ArmoredOutputStream(armor).use { it.write(unknown) }
+        File(pgpUserDir, "unknown.asc").writeBytes(armor.toByteArray())
+        File(pgpUserDir, "short.gpg").writeBytes(future.copyOf(future.size - 1))
+        File(pgpUserDir, "truncated.gpg").writeBytes(unknown.copyOf(unknown.size - 1))
+        File(pgpUserDir, "broken.gpg").writeBytes(keyPacket(PacketTags.SECRET_KEY, byteArrayOf(4, 0)))
+        File(pgpUserDir, "mixed.asc").writeBytes(armor.toByteArray() +
+            "\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n!!!!\n-----END PGP PRIVATE KEY BLOCK-----".toByteArray())
+
+        val result = privateExport()
+        assertSecretExport(File(result.path), secretRingFile)
+        assertEquals(listOf("broken.gpg", "mixed.asc", "short.gpg", "truncated.gpg"), result.unreadableFiles)
+    }
+
+    @Test
+    fun getSecretKeyPath_separatesWarningsFromTheRefusalWithOneFullStop() = runBlocking {
+        File(pgpUserDir, "damaged.asc").writeText("-----BEGIN PGP PRIVATE KEY BLOCK-----\n")
+        val keyId = secretRing.publicKey.keyID
+        val locked = assertIs<Outcome.Error>(repository.getSecretKeyPath(keyId, "wrong"))
+        assertEquals("the passphrase did not unlock this key. Could not fully check damaged.asc.", locked.message)
+
+        secretRingFile.writeBytes(secretRing.encoded + unknownAlgorithmSubkeyPacket(secret = true))
+        val unsupported = assertIs<Outcome.Error>(repository.getSecretKeyPath(keyId, "test-password"))
+        assertEquals(
+            "${secretRingFile.name} uses algorithm $UNKNOWN_ALGORITHM_ID, which this version cannot read. " +
+                "Could not fully check damaged.asc.",
+            unsupported.message,
+        )
+    }
+
+    @Test
     fun getSecretKeyPath_namesUnidentifiedSecretFilesButNotJunkOrPublicArmor() = runBlocking {
         val damaged = "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n!!!!\n-----END PGP PRIVATE KEY BLOCK-----"
         File(pgpUserDir, "a.asc").writeText(damaged)

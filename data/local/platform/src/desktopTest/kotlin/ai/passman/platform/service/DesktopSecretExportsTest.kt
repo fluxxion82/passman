@@ -177,6 +177,38 @@ class DesktopSecretExportsTest {
     }
 
     @Test
+    fun saveFile_refusesTheMacDataVolumeAliasOfAnExistingAncestor() = runTest {
+        val alias = File("/System/Volumes/Data${data.absolutePath}")
+        if (!alias.isDirectory || !Files.isSameFile(alias.toPath(), data.toPath())) return@runTest
+        stage(public)
+        val request = ShareFileRequest(public.path, "Alice", ShareFileKind.PublicKeyOnly)
+
+        assertFalse(settings().saveFile(request) { _, _ -> File(alias, "new/backup.asc") })
+        assertFalse(File(data, "new").exists())
+        val link = Files.createSymbolicLink(File(root, "nested").toPath(), File(alias, "crypt").toPath())
+        assertFalse(settings().saveFile(request) { _, _ -> link.resolve("backup.asc").toFile() })
+        assertFalse(File(data, "crypt/backup.asc").exists())
+    }
+
+    @Test
+    fun saveFile_usesOrdinaryCreationPermissionsOnlyForPublicKeys() = runTest {
+        if (!Files.getFileStore(root.toPath()).supportsFileAttributeView("posix")) return@runTest
+        val service = settings()
+        val ordinary = File(root, "ordinary").apply { writeText("ordinary file") }
+        val normal = Files.getPosixFilePermissions(ordinary.toPath())
+        val ownerOnly = PosixFilePermissions.fromString("rw-------")
+        for (kind in ShareFileKind.entries) {
+            val isPublic = kind == ShareFileKind.PublicKeyOnly
+            val source = if (isPublic) public else copy
+            stage(source)
+            val request = ShareFileRequest(source.path, "Alice", kind)
+            val saved = File(root, "saved.asc")
+            assertTrue(service.saveFile(request) { _, _ -> saved })
+            assertEquals(if (isPublic) normal else ownerOnly, Files.getPosixFilePermissions(saved.toPath()), kind.name)
+        }
+    }
+
+    @Test
     fun saveFile_partialPrivateCopyLeavesTheDestinationIntactAndNoTemporaryFile() = runTest {
         stage(copy)
         val folder = File(root, "backup").apply { mkdirs() }
