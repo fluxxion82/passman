@@ -7,6 +7,13 @@ import ai.passman.domain.user.models.Password
 interface UserPreferences {
     suspend fun getUser(): AppUser
     suspend fun upsert(user: AppUser)
+
+    /**
+     * Returns once the credential is on disk. If persistence fails, restores the previous values
+     * in memory and throws. The caller must assume either credential could be on disk.
+     */
+    suspend fun upsertDurably(user: AppUser) = upsert(user)
+
     suspend fun getStoredCredentials(username: String): Password?
 
     /**
@@ -36,7 +43,7 @@ interface UserPreferences {
      */
     suspend fun replaceCredential(username: String, expected: Password, replacement: Password): Boolean {
         if (getStoredCredentials(username) != expected) return false
-        upsert(AppUser.LoggedIn(username, replacement))
+        upsertDurably(AppUser.LoggedIn(username, replacement))
         return true
     }
     suspend fun getUserState(): UserState?

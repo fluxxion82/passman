@@ -381,7 +381,9 @@ internal fun encryptedSettings(masterKey: Key, node: Preferences): Settings =
 
 internal class EncryptedPreferencesSettings(
     private val prefs: Preferences,
-) : Settings by PreferencesSettings(prefs) {
+) : FlushableSettings, Settings by PreferencesSettings(prefs) {
+
+    override fun flush() = prefs.flush()
 
     override val keys: Set<String> get() = prefs.keys().filterNotNull().toSet()
     override val size: Int get() = prefs.keys().size

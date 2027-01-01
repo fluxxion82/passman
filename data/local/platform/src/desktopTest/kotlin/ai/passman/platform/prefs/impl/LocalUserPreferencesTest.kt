@@ -1,13 +1,22 @@
 package ai.passman.platform.prefs.impl
 
 import ai.passman.platform.prefs.EncryptionSettingsFactory
+import ai.passman.platform.prefs.WriteBackPreferencesStore
+import ai.passman.platform.prefs.encryptedSettings
 import ai.passman.domain.user.models.AppUser
+import ai.passman.domain.user.models.KdfParams
 import ai.passman.domain.user.models.Password
 import com.russhwolf.settings.MapSettings
+import com.russhwolf.settings.Settings
+import java.util.prefs.BackingStoreException
+import java.util.prefs.Preferences
+import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -31,6 +40,154 @@ class LocalUserPreferencesTest {
     private val credentialA = Password(hash = "hash-a", salt = "salt-a")
     private val credentialB = Password(hash = "hash-b", salt = "salt-b")
     private val credentialC = Password(hash = "hash-c", salt = "salt-c")
+    private val masterKey = SecretKeySpec(ByteArray(32), "AES")
+
+    @Test
+    fun `a signup credential survives an immediate restart`() = runBlocking {
+        val store = WriteBackPreferencesStore()
+
+        prefs(settings(store.open())).upsert(AppUser.AccountCreated("frank", credentialA))
+
+        assertEquals(credentialA, prefs(settings(store.open())).getStoredCredentials("frank"))
+    }
+
+    @Test
+    fun `a credential replaced by upsert survives an immediate restart`() = runBlocking {
+        val store = WriteBackPreferencesStore()
+        val root = store.open()
+        val prefs = prefs(settings(root))
+        prefs.upsert(AppUser.LoggedIn("frank", credentialA))
+        root.flush()
+
+        prefs.upsert(AppUser.LoggedIn("frank", credentialB))
+
+        assertEquals(credentialB, prefs(settings(store.open())).getStoredCredentials("frank"))
+    }
+
+    @Test
+    fun `a conditional replacement survives an immediate restart`() = runBlocking {
+        val store = WriteBackPreferencesStore()
+        val root = store.open()
+        val prefs = prefs(settings(root))
+        prefs.upsert(AppUser.LoggedIn("frank", credentialA))
+        root.flush()
+
+        assertTrue(prefs.replaceCredential("frank", expected = credentialA, replacement = credentialB))
+
+        assertEquals(credentialB, prefs(settings(store.open())).getStoredCredentials("frank"))
+    }
+
+    @Test
+    fun `a failed durable upsert restores a legacy credential and removes its new KDF entry`() = runBlocking {
+        val store = WriteBackPreferencesStore()
+        val root = store.open()
+        val settings = settings(root).apply {
+            putString("user_name", "frank")
+            putString("hash", credentialA.hash)
+            putString("salt", credentialA.salt)
+            putString("stored", """{"frank":{"first":"hash-a","second":"salt-a"}}""")
+        }
+        val prefs = prefs(settings)
+        val oldUser = AppUser.LoggedIn("frank", credentialA)
+        root.flush()
+        assertEquals(credentialA, prefs.getStoredCredentials("frank"))
+        val attemptsBefore = store.flushAttempts
+        repeat(2) { store.enqueueFlush(writeToDisk = false, fail = true) }
+
+        assertFailsWith<BackingStoreException> {
+            prefs.upsertDurably(AppUser.LoggedIn("frank", credentialB.copy(kdf = KdfParams.ARGON2ID_DEFAULT)))
+        }
+
+        assertEquals(attemptsBefore + 2, store.flushAttempts)
+        assertEquals(credentialA, prefs.getStoredCredentials("frank"))
+        assertEquals(oldUser, prefs.getUser())
+        assertNull(settings.getStringOrNull("kdf"))
+        assertNull(settings.getStringOrNull("stored_v2"))
+        root.flush()
+        val restarted = prefs(settings(store.open()))
+        assertEquals(credentialA, restarted.getStoredCredentials("frank"))
+        assertEquals(oldUser, restarted.getUser())
+    }
+
+    @Test
+    fun `a failed conditional replacement flush restores the previous active user and raw settings`() = runBlocking {
+        val store = WriteBackPreferencesStore()
+        val root = store.open()
+        val settings = settings(root)
+        val prefs = prefs(settings)
+        val oldUser = AppUser.LoggedIn("ada", credentialC.copy(kdf = KdfParams.ARGON2ID_DEFAULT))
+        prefs.upsert(AppUser.LoggedIn("frank", credentialA))
+        prefs.upsert(oldUser)
+        settings.putString("stored_v2", settings.getString("stored_v2", "") + "\n")
+        val previous = settings.keys.associateWith { settings.getStringOrNull(it) }
+        root.flush()
+        repeat(2) { store.enqueueFlush(writeToDisk = false, fail = true) }
+
+        assertFailsWith<BackingStoreException> {
+            prefs.replaceCredential("frank", expected = credentialA, replacement = credentialB)
+        }
+
+        assertEquals(credentialA, prefs.getStoredCredentials("frank"))
+        assertEquals(oldUser, prefs.getUser())
+        assertEquals(previous, settings.keys.associateWith { settings.getStringOrNull(it) })
+        root.flush()
+        val restarted = settings(store.open())
+        assertEquals(previous, restarted.keys.associateWith { restarted.getStringOrNull(it) })
+    }
+
+    @Test
+    fun `a failed flush for an unchanged credential leaves the login pending for a later flush`() = runBlocking {
+        val store = WriteBackPreferencesStore()
+        val root = store.open()
+        val prefs = prefs(settings(root))
+        val login = AppUser.LoggedIn("frank", credentialA)
+        val previousLogin = AppUser.LoggedIn("ada", credentialB)
+        prefs.upsert(login)
+        prefs.upsert(previousLogin)
+        root.flush()
+        val attemptsBefore = store.flushAttempts
+        store.enqueueFlush(writeToDisk = false, fail = true)
+
+        prefs.upsert(login)
+
+        assertEquals(attemptsBefore + 1, store.flushAttempts)
+        assertEquals(login, prefs.getUser())
+        assertEquals(previousLogin, prefs(settings(store.open())).getUser())
+        root.flush()
+        assertEquals(login, prefs(settings(store.open())).getUser())
+    }
+
+    @Test
+    fun `a failed flush for a new account leaves its credential pending for a later flush`() = runBlocking {
+        val store = WriteBackPreferencesStore()
+        val root = store.open()
+        val prefs = prefs(settings(root))
+        store.enqueueFlush(writeToDisk = false, fail = true)
+
+        prefs.upsert(AppUser.AccountCreated("frank", credentialA))
+
+        assertEquals(1, store.flushAttempts)
+        assertEquals(credentialA, prefs.getStoredCredentials("frank"))
+        assertNull(prefs(settings(store.open())).getStoredCredentials("frank"))
+        root.flush()
+        assertEquals(credentialA, prefs(settings(store.open())).getStoredCredentials("frank"))
+    }
+
+    @Test
+    fun `a failed signup flush leaves a new credential pending over a stale one`() = runBlocking {
+        val store = WriteBackPreferencesStore()
+        val root = store.open()
+        val prefs = prefs(settings(root))
+        prefs.upsert(AppUser.LoggedIn("frank", credentialA))
+        store.enqueueFlush(writeToDisk = false, fail = true)
+
+        prefs.upsert(AppUser.AccountCreated("frank", credentialB))
+
+        assertEquals(credentialB, prefs.getStoredCredentials("frank"))
+        assertEquals(credentialA, prefs(settings(store.open())).getStoredCredentials("frank"))
+        root.flush()
+        assertEquals(credentialB, prefs(settings(store.open())).getStoredCredentials("frank"))
+    }
 
     @Test
     fun `replaceCredential declines when the stored credential is not the expected one`() = runBlocking {
@@ -156,7 +313,9 @@ class LocalUserPreferencesTest {
         assertEquals(listOf("ada", "zoe"), prefs(settings).getKnownUsernames())
     }
 
-    private fun prefs(settings: MapSettings = MapSettings()) = LocalUserPreferences(
+    private fun settings(root: Preferences) = encryptedSettings(masterKey, root.node("user_info"))
+
+    private fun prefs(settings: Settings = MapSettings()) = LocalUserPreferences(
         encryptedFactory = object : EncryptionSettingsFactory {
             override fun createEncrypted(name: String) = settings
         },

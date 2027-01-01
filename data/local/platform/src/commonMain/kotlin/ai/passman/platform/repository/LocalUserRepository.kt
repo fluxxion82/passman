@@ -289,7 +289,7 @@ class LocalUserRepository(
      * The fix is a second generation, not a different order:
      *
      * 1. stage the rewrapped keyring as `keyring.pmk.next`, leaving the live one alone;
-     * 2. commit the new credential;
+     * 2. commit the new credential, flushed to disk on desktop;
      * 3. promote the staged generation over the live keyring.
      *
      * After (1) the old password still opens everything. After (2) the new password verifies and the
@@ -298,8 +298,7 @@ class LocalUserRepository(
      *
      * The credential is committed *here* rather than by `ChangeUserPassword`, which normally upserts
      * what this returns: that upsert happens after this method has returned, far too late to order a
-     * promotion against. The use case's upsert then repeats a value already on disk, which is a
-     * no-op.
+     * promotion against. The use case's upsert then repeats the committed credential.
      *
      * Costs four Argon2id derivations, not one: verifying [oldPassword], rewrapping under
      * [newPassword], unwrapping the result to prove it opens, and hashing the new credential. The
@@ -346,12 +345,8 @@ class LocalUserRepository(
             // cancelled. The three steps below are one change spread over two files, and each of
             // them is separated from the next by hundreds of milliseconds of Argon2id — which is
             // exactly the window in which a user who taps "log out" (or backgrounds the app on
-            // Android) tears down the scope this is running in. The cancellation is delivered at the
-            // next suspension point, which is the credential write, and the flow's own error
-            // handling then does precisely the wrong thing with it: it reports "could not persist
-            // the new credential", discards the staged keyring and returns an error nobody is left
-            // to read, so the password silently did not change. Every state this section passes
-            // through is recoverable by the next login, but only if it is allowed to reach one.
+            // Android) tears down the scope this is running in. Cancellation at the credential
+            // write would interrupt the change after staging, with nobody left to see the error.
             //
             // The pre-flight above stays cancellable on purpose: it verifies the old password and
             // resolves (and if need be migrates) the identity-store password, and none of it is part
@@ -390,10 +385,10 @@ class LocalUserRepository(
                 // Step 2. The commit. Both generations are on disk while this runs, so a crash inside
                 // it lands on a state the next login can finish either way.
                 val changed = buildLoggedInUser(user.userName, nextPassword)
-                val committed = runCatching { userPreferences.upsert(changed) }
+                val committed = runCatching { userPreferences.upsertDurably(changed) }
                 committed.exceptionOrNull()?.let { failure ->
-                    KLogger.e(failure) { "changeUserPassword: could not persist the new credential - discarding the staged keyring" }
-                    discardStagedKeyring(user.userName)
+                    // Either credential may be on disk. Keep both keyrings until login resolves it.
+                    KLogger.e(failure) { "changeUserPassword: credential commit failed, keeping the staged keyring" }
                     return@withContext Outcome.Error(
                         "failed to persist the new credential",
                         AuthFailure.GeneralAuthFailure("failed to persist the new credential"),

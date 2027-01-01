@@ -14,7 +14,10 @@ import ai.passman.keystore.model.Keystore
 import ai.passman.platform.crypto.JvmSecureRandomService
 import ai.passman.platform.prefs.BiometricUnlockStore
 import ai.passman.platform.prefs.EncryptionSettingsFactory
+import ai.passman.platform.prefs.WriteBackPreferencesStore
+import ai.passman.platform.prefs.encryptedSettings
 import ai.passman.platform.prefs.impl.LocalBiometricUnlockPreferences
+import ai.passman.platform.prefs.impl.LocalUserPreferences
 import ai.passman.platform.recovery.JvmPortableVaultRecovery
 import ai.passman.platform.repository.BiometricUnlock
 import ai.passman.platform.repository.FakeBioAuthService
@@ -56,6 +59,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.prefs.Preferences
+import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.CoroutineContext
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -990,6 +995,65 @@ class KeyringBootstrapTest {
 
     // ------------------------------------- password change: the crash window
 
+    @Test
+    fun `a completed password change survives an immediate restart`() = runBlocking<Unit> {
+        val store = WriteBackPreferencesStore()
+        val root = store.open()
+        val prefs = localPreferences(root)
+        val repository = repository(userPreferences = prefs)
+        assertIs<Outcome.Success<AppUser>>(signup(repository, prefs))
+        root.flush()
+
+        assertIs<Outcome.Success<AppUser>>(repository.changeUserPassword(loginPassword, newPassword))
+        repository.logout()
+
+        val restarted = repository(userPreferences = localPreferences(store.open()))
+        assertIs<Outcome.Success<AppUser>>(restarted.login(user, newPassword))
+        val oldLogin = assertIs<Outcome.Error>(restarted.login(user, loginPassword))
+        assertIs<AuthFailure.InvalidPassword>(oldLogin.cause)
+    }
+
+    @Test
+    fun `a failed credential flush leaves the old password working after restart`() = runBlocking<Unit> {
+        val store = WriteBackPreferencesStore()
+        val root = store.open()
+        val prefs = localPreferences(root)
+        val repository = repository(userPreferences = prefs)
+        assertIs<Outcome.Success<AppUser>>(signup(repository, prefs))
+        root.flush()
+        repeat(2) { store.enqueueFlush(writeToDisk = false, fail = true) }
+
+        assertIs<Outcome.Error>(repository.changeUserPassword(loginPassword, newPassword))
+        assertTrue(stagedKeyringFile().isFile)
+
+        root.flush()
+        repository.logout()
+        val restarted = repository(userPreferences = localPreferences(store.open()))
+        assertIs<Outcome.Success<AppUser>>(restarted.login(user, loginPassword))
+        assertFalse(stagedKeyringFile().exists())
+    }
+
+    @Test
+    fun `a failed flush that wrote the new credential allows recovery on restart`() = runBlocking<Unit> {
+        val store = WriteBackPreferencesStore()
+        val prefs = localPreferences(store.open())
+        val repository = repository(userPreferences = prefs)
+        assertIs<Outcome.Success<AppUser>>(signup(repository, prefs))
+        val attemptsBefore = store.flushAttempts
+        store.enqueueFlush(writeToDisk = true, fail = true)
+        store.enqueueFlush(writeToDisk = false, fail = true)
+
+        assertIs<Outcome.Error>(repository.changeUserPassword(loginPassword, newPassword))
+        assertEquals(attemptsBefore + 2, store.flushAttempts)
+        repository.logout()
+
+        val restarted = repository(userPreferences = localPreferences(store.open()))
+        assertIs<Outcome.Success<AppUser>>(restarted.login(user, newPassword))
+        assertFalse(stagedKeyringFile().exists())
+        restarted.logout()
+        assertIs<Outcome.Success<AppUser>>(restarted.login(user, newPassword))
+    }
+
     /**
      * Crash between staging the rewrapped keyring and committing the credential.
      *
@@ -1333,9 +1397,9 @@ class KeyringBootstrapTest {
             }
         }
         val suspendingPrefs = object : UserPreferences by prefs {
-            override suspend fun upsert(user: AppUser) {
+            override suspend fun upsertDurably(user: AppUser) {
                 yield() // a real credential write suspends; a cancelled caller finds out here
-                prefs.upsert(user)
+                prefs.upsertDurably(user)
             }
         }
         val changing = repository(keyringRepository = announcing, userPreferences = suspendingPrefs)
@@ -1728,8 +1792,18 @@ class KeyringBootstrapTest {
      * Signup as the app performs it: `SignUpUser` upserts the returned credential into preferences,
      * and without that a following login has nothing to verify against.
      */
-    private suspend fun signup(repository: LocalUserRepository): Outcome<AppUser> =
-        repository.signup(user, loginPassword).also { if (it is Outcome.Success) prefs.upsert(it.value) }
+    private suspend fun signup(repository: LocalUserRepository, userPreferences: UserPreferences = prefs): Outcome<AppUser> =
+        repository.signup(user, loginPassword).also { if (it is Outcome.Success) userPreferences.upsert(it.value) }
+
+    private fun localPreferences(root: Preferences): LocalUserPreferences {
+        val masterKey = SecretKeySpec(ByteArray(32), "AES")
+        return LocalUserPreferences(
+            encryptedFactory = object : EncryptionSettingsFactory {
+                override fun createEncrypted(name: String) = encryptedSettings(masterKey, root.node(name))
+            },
+            coroutinesContextFacade = UnconfinedFacade,
+        )
+    }
 
     /**
      * An account created the way the pre-keyring build created one: a `.pfx` sealed with the login

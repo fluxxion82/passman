@@ -1,6 +1,7 @@
 package ai.passman.platform.prefs.impl
 
 import ai.passman.platform.prefs.EncryptionSettingsFactory
+import ai.passman.platform.prefs.FlushableSettings
 import ai.passman.logging.KLogger
 import ai.passman.domain.base.CoroutinesContextFacade
 import ai.passman.domain.initialization.models.UserState
@@ -44,13 +45,17 @@ class LocalUserPreferences(
         AppUser.LoggedIn(userName = userName, password = Password(hash = hash, salt = salt, kdf = kdf))
     }
 
-    override suspend fun upsert(user: AppUser) = withContext(coroutinesContextFacade.io) {
+    override suspend fun upsert(user: AppUser) = upsert(user, durable = false)
+
+    override suspend fun upsertDurably(user: AppUser) = upsert(user, durable = true)
+
+    private suspend fun upsert(user: AppUser, durable: Boolean) = withContext(coroutinesContextFacade.io) {
         val (name, password) = when (user) {
             is AppUser.LoggedIn -> user.userName to user.password
             is AppUser.AccountCreated -> user.userName to user.password
             else -> return@withContext
         }
-        credentialLock.withLock { writeCredential(name, password) }
+        credentialLock.withLock { writeCredential(name, password, durable) }
     }
 
     override suspend fun replaceCredential(
@@ -62,22 +67,61 @@ class LocalUserPreferences(
         // concurrent changes both pass the compare, and the loser then restores a credential the
         // winner just replaced — the exact strand this primitive exists to prevent.
         credentialLock.withLock {
-            if (loadStoredMap()[username] != expected) return@withContext false
-            writeCredential(username, replacement)
+            val stored = loadStoredMap()
+            if (stored[username] != expected) return@withContext false
+            writeCredential(username, replacement, durable = true, stored = stored)
             true
         }
     }
 
-    private fun writeCredential(name: String, password: Password) {
+    private fun writeCredential(
+        name: String,
+        password: Password,
+        durable: Boolean,
+        stored: Map<String, Password> = loadStoredMap(),
+    ) {
+        val flushable = settings as? FlushableSettings
+        val previousValues = if (flushable != null && durable) {
+            listOf(USER_NAME, HASH, SALT, KDF, STORED_CREDS_V2).associateWith(settings::getStringOrNull)
+        } else {
+            null
+        }
+
         settings.putString(USER_NAME, name)
         settings.putString(HASH, password.hash)
         settings.putString(SALT, password.salt)
         if (password.kdf != null) settings.putString(KDF, format.encodeToString(password.kdf)) else settings.remove(KDF)
 
         // Write the full Password (incl. KDF params) under the v2 key; migrate any legacy pair-map.
-        val existing = loadStoredMap().toMutableMap()
+        val existing = stored.toMutableMap()
         existing[name] = password
         settings.putString(STORED_CREDS_V2, format.encodeToString(existing))
+
+        if (flushable == null) return
+        try {
+            flushable.flush()
+        } catch (failure: Exception) {
+            if (previousValues == null) {
+                KLogger.e(failure) { "Could not flush credential preferences. Writes remain pending." }
+                return
+            }
+
+            // Restore the buffered values so a later flush cannot publish the rejected replacement.
+            try {
+                for ((key, value) in previousValues) {
+                    if (value == null) settings.remove(key) else settings.putString(key, value)
+                }
+            } catch (restoreFailure: Exception) {
+                if (restoreFailure !== failure) failure.addSuppressed(restoreFailure)
+                throw failure
+            }
+            try {
+                flushable.flush()
+            } catch (_: Exception) {
+                // Preserve the original flush failure.
+            }
+            throw failure
+        }
     }
 
     override suspend fun getStoredCredentials(username: String): Password? = withContext(coroutinesContextFacade.io) {
