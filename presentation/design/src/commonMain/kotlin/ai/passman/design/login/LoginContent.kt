@@ -92,11 +92,17 @@ fun LoginContent(
     // unfocused screen, and losing focus already clears suggestionsRequested below.
     val usernameMenuExpanded = suggestionsRequested && filteredUsernames.isNotEmpty()
 
-    // Desktop only: land keyboard focus on the username field so a returning user can hit Enter
-    // (or Tab → type → Enter) without touching the mouse. Focus alone no longer opens the
-    // suggestions menu — see onFocusChanged below.
+    var usernameEdited by remember { mutableStateOf(false) }
+    val usernamePrefilled = userName.isNotEmpty() && !usernameEdited
+    // On desktop, focus the password when a remembered username is available before any edits.
     if (autoFocusFormOnShow) {
-        LaunchedEffect(Unit) { usernameFocusRequester.requestFocus() }
+        LaunchedEffect(usernamePrefilled) {
+            if (usernamePrefilled) {
+                passwordFocusRequester.requestFocus()
+            } else if (!usernameEdited) {
+                usernameFocusRequester.requestFocus()
+            }
+        }
     }
 
     Column(
@@ -155,6 +161,7 @@ fun LoginContent(
                     .onFocusChanged { if (!it.isFocused) suggestionsRequested = false },
                 value = userName,
                 onValueChange = {
+                    usernameEdited = true
                     suggestionsRequested = true
                     onUsernameChange(it)
                 },
