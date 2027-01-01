@@ -1,6 +1,6 @@
 package ai.passman.design.pgp
 
-import ai.passman.design.core.Drop
+import ai.passman.design.core.DropdownField
 import ai.passman.design.core.PasswordVisibilityToggle
 import ai.passman.design.core.formKeyboardNavigation
 import ai.passman.design.core.passmanTextFieldColors
@@ -87,20 +87,22 @@ fun AddSubKeyContent(
 
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Key options", style = MaterialTheme.typography.labelLarge)
-            Drop(
+            DropdownField(
                 modifier = Modifier.fillMaxWidth(),
                 enabled = true,
                 label = "Algorithm",
                 value = currentAlgorithm.toItemListName(),
                 items = algorithmList,
+                selectedIndex = algorithmItems.indexOf(currentAlgorithm),
                 onItemSelected = { index, _ -> onAlgorithmSelected(algorithmItems[index]) },
             )
-            Drop(
+            DropdownField(
                 modifier = Modifier.fillMaxWidth(),
                 enabled = true,
                 label = "Length",
                 value = currentLength,
                 items = lengthItems,
+                selectedIndex = lengthItems.indexOf(currentLength),
                 onItemSelected = { _, item -> onLengthSelected(item) },
             )
             Row(verticalAlignment = Alignment.CenterVertically) {

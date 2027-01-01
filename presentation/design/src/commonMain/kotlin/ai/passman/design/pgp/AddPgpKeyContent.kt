@@ -6,7 +6,7 @@ import ai.passman.design.core.button.PassmanPrimaryButton
 import ai.passman.design.core.formKeyboardNavigation
 import ai.passman.design.core.passmanTextFieldColors
 
-import ai.passman.design.core.Drop
+import ai.passman.design.core.DropdownField
 import ai.passman.design.mapper.toPrimaryKeyName
 import ai.passman.domain.pgp.model.PgpKeyAlgorithm
 import androidx.compose.foundation.background
@@ -109,24 +109,26 @@ fun AddPgpKeyContent(
             singleLine = true,
         )
 
-        Drop(
+        DropdownField(
             modifier = Modifier,
             enabled = true,
             label = "Algorithm",
             value = currentAlgorithm.toPrimaryKeyName(),
             items = algorithmList,
-            onItemSelected = { index, item ->
+            selectedIndex = algorithmItems.indexOf(currentAlgorithm),
+            onItemSelected = { index, _ ->
                 onAlgorithmSelected(algorithmItems[index])
             },
         )
 
-        Drop(
+        DropdownField(
             modifier = Modifier,
             enabled = true,
             label = "Length",
             value = currentLength,
             items = lengthItems,
-            onItemSelected = { index, item ->
+            selectedIndex = lengthItems.indexOf(currentLength),
+            onItemSelected = { _, item ->
                 onLengthSelected(item)
             },
         )
