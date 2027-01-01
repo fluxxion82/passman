@@ -6,8 +6,6 @@ import ai.passman.design.core.formKeyboardNavigation
 import ai.passman.design.core.passmanTextFieldColors
 
 import ai.passman.design.core.button.ActionButton
-import ai.passman.design.core.utils.colorizeString
-import ai.passman.design.passmanColors
 import ai.passman.domain.password.GenerateTotpCode
 import ai.passman.domain.password.model.CustomField
 import ai.passman.domain.password.model.EntryActivity
@@ -28,7 +26,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,12 +33,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.text.coerceIn
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -90,9 +84,6 @@ fun PassDetailsContent(
     onCancelClicked: () -> Unit,
     onDeleteClicked: () -> Unit,
 ) {
-    val digitColor = MaterialTheme.colorScheme.primary
-    val letterColor = MaterialTheme.colorScheme.onSurface
-    val symbolColor = MaterialTheme.passmanColors.warning
     // View-mode reveal for the stored password. Edit mode ignores it (see the field below), and
     // keying on editMode resets it synchronously when edit mode flips, so the secret the user was
     // editing does not stay on screen once they are done. Deliberately not rememberSaveable: a
@@ -191,18 +182,7 @@ fun PassDetailsContent(
         }
 
         if (fieldThreeLabel.isNotEmpty()) {
-            val annotatedInitialText = remember(fieldThreeValue, digitColor, letterColor, symbolColor) {
-                colorizeString(fieldThreeValue, digitColor, letterColor, symbolColor)
-            }
-            val fieldThreeTextState = remember { mutableStateOf(TextFieldValue(annotatedInitialText)) }
-            LaunchedEffect(fieldThreeValue, digitColor, letterColor, symbolColor) {
-                val currentSelection = fieldThreeTextState.value.selection.coerceIn(0, fieldThreeValue.length)
-                fieldThreeTextState.value = TextFieldValue(
-                    colorizeString(fieldThreeValue, digitColor, letterColor, symbolColor),
-                    selection = currentSelection,
-                )
-            }
-
+            val passwordColors = rememberPasswordColorTransformation()
             TextField(
                 enabled = editMode, // i guess this is needed to get the tap gesture for long click
                 modifier = Modifier
@@ -216,11 +196,10 @@ fun PassDetailsContent(
                             }
                         )
                     },
-                value = fieldThreeTextState.value,
+                value = fieldThreeValue,
                 onValueChange = {
                     if (editMode) {
-                        fieldThreeTextState.value = it
-                        onFieldThreeChanged(it.text)
+                        onFieldThreeChanged(it)
                     }
                 },
                 colors = passmanTextFieldColors(),
@@ -229,7 +208,7 @@ fun PassDetailsContent(
                 // what is about to be saved (owner decision, 2026-08-22 — same rule as the Add
                 // screen). Don't mask edit mode "for consistency".
                 visualTransformation = if (editMode || passwordVisible) {
-                    VisualTransformation.None
+                    passwordColors
                 } else {
                     PasswordVisualTransformation()
                 },

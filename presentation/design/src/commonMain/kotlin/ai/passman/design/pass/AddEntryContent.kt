@@ -5,8 +5,6 @@ import ai.passman.design.core.formKeyboardNavigation
 import ai.passman.design.core.passmanTextFieldColors
 
 import ai.passman.design.core.button.ActionButton
-import ai.passman.design.core.utils.colorizeString
-import ai.passman.design.passmanColors
 import ai.passman.domain.password.model.CustomField
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -18,15 +16,10 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.coerceIn
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -62,21 +55,6 @@ fun AddEntryContent(
     onReGenPass: () -> Unit,
     onSaveClick: () -> Unit,
 ) {
-    val digitColor = MaterialTheme.colorScheme.primary
-    val letterColor = MaterialTheme.colorScheme.onSurface
-    val symbolColor = MaterialTheme.passmanColors.warning
-    val annotatedInitialText = remember(fieldThreeValue, digitColor, letterColor, symbolColor) {
-        colorizeString(fieldThreeValue, digitColor, letterColor, symbolColor)
-    }
-    val fieldThreeTextState = remember { mutableStateOf(TextFieldValue(annotatedInitialText)) }
-    LaunchedEffect(fieldThreeValue, digitColor, letterColor, symbolColor) {
-        val currentSelection = fieldThreeTextState.value.selection.coerceIn(0, fieldThreeValue.length)
-        fieldThreeTextState.value = TextFieldValue(
-            colorizeString(fieldThreeValue, digitColor, letterColor, symbolColor),
-            selection = currentSelection,
-        )
-    }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -133,13 +111,10 @@ fun AddEntryContent(
                 .fillMaxSize()
                 .padding(0.dp, 5.dp, 0.dp, 5.dp)
             ,
-            value = fieldThreeTextState.value,
-            onValueChange = {
-                // sPassword = it
-                onFieldThreeChanged(it.text)
-                fieldThreeTextState.value = it
-            },
+            value = fieldThreeValue,
+            onValueChange = onFieldThreeChanged,
             colors = passmanTextFieldColors(),
+            visualTransformation = rememberPasswordColorTransformation(),
             // Deliberately unmasked: the user needs to see what is generated and what is saved.
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
             trailingIcon = {
