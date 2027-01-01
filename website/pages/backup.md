@@ -66,7 +66,7 @@ The app's files are in private storage. Passman sets `allowBackup` to `false`, a
 
 If your matching preferences and OS credential-store entry are still available, reinstall Passman if needed and quit it before putting the data directory back where it was. Restore `database/` and `keystore/<user>/` from the same backup. Start Passman and log in with the same username and master password. Passman checks the saved credential before it opens the restored keyring.
 
-Passman 1.0.8 can restore and convert a complete older backup. After conversion, the only way back to 1.0.7 is to restore a full backup made before the update. In data-layer tests, both 1.0.6 and 1.0.7 showed an empty password list and refused to save on a converted profile. The live vault and recovery files stayed intact.
+Passman 1.0.8 can restore and convert a complete older backup. After conversion, the only way back to an older version is to restore a full backup made before the update. In tests, 1.0.5, 1.0.6 and 1.0.7 showed an empty password list and refused to save on a converted profile. The live vault and recovery files stayed intact.
 
 If you restore a `keystore/<user>/` directory from before a phrase upgrade alongside a vault sealed with the new phrase, Passman can report “This vault needs a newer recovery record.” Restore the matching backup of both directories. The saved new phrase can still open that vault file outside Passman.
 
