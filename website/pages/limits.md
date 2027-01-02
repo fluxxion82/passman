@@ -37,7 +37,7 @@ The honest list of what the current app does not do, or does only partly. Where 
 - **Biometric unlock.** Android needs an enrolled strong biometric. On macOS you need Touch ID and a build that can use the Secure Enclave key. Passman offers biometric unlock on those platforms only.
 - **Screenshots are blocked on Android only.** The desktop app leaves the window visible to screenshot and screen-sharing tools.
 - **Clipboard clearing is best-effort.** Clipboard managers and history are outside Passman's control.
-- **Linux downloads.** The published 1.0.5 Linux package is an ARM64 `.deb`. The desktop build packages a `.deb` for the architecture it runs on, so build from source for another architecture. See [Build from source](install.md#build-from-source).
+- **Linux downloads.** The published 1.0.8 Linux package is an ARM64 `.deb`. The desktop build packages a `.deb` for the architecture it runs on, so build from source for another architecture. See [Build from source](install.md#build-from-source).
 - **iOS is unsupported.** Some shared modules declare iOS targets. There is no iOS app with working vault and LAN sync support.
 - **No browser extension.** Copy and paste, with the expiring clipboard.
 

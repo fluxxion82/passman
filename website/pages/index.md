@@ -2,7 +2,7 @@
 
 A local-only password manager for Android and desktop. There is no cloud, no account server, and no telemetry. Your vault lives on the devices you own, and two of them sync directly over your local network.
 
-[Download 1.0.5](install.md){ .md-button .md-button--primary }
+[Download 1.0.8](install.md){ .md-button .md-button--primary }
 [Source on GitHub](https://github.com/fluxxion82/passman){ .md-button }
 
 !!! warning "Alpha software, no audit"
@@ -20,7 +20,7 @@ The longer story of how Passman came about is in [my write-up](https://sterlinga
 
 - **Password vault.** Store usernames, passwords, websites, notes, TOTP seeds for generating codes, and custom fields. Passman encrypts the vault on disk and opens it when you log in with your password or enrolled biometrics.
 - **Direct device sync.** Pair two devices you own by scanning a QR code, pasting a pairing code, or comparing a 60-digit safety number, then sync directly between them behind mutual TLS, with signed post-quantum hybrid encryption on the payload for current pairings. Nothing is uploaded anywhere, because there is nowhere to upload it to. See [Pairing](pairing.md).
-- **Backups you own.** To decrypt a current vault with OpenSSL, keep the vault file and its recovery phrase. New profiles use a 24-word phrase. This applies to Passman 1.0.8 and later. Vaults written by 1.0.7 or older, including the 1.0.5 download, also need the recovery P12, so back up the whole data directory.
+- **Backups you own.** To decrypt a current vault with OpenSSL, keep the vault file and its recovery phrase. New profiles use a 24-word phrase. This applies to Passman 1.0.8 and later. Vaults last saved by an older version also need the recovery P12, so back up the whole data directory.
 - **OpenPGP and keystore tools.** Create and manage PGP keys, encrypt, sign and verify text or files, and keep PKCS#12 keystores in the same place.
 
 ## How it fits together

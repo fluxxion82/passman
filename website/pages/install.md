@@ -2,18 +2,18 @@
 
 ## Downloads
 
-Download Passman 1.0.5 for desktop below. For Android, follow the build-from-source instructions on this page.
+Download Passman 1.0.8 for desktop below. For Android, follow the build-from-source instructions on this page.
 
-This site describes the current source, which will ship as 1.0.8. Some screens and messages in 1.0.5 differ from what these pages describe.
+!!! warning "Updating from 1.0.5 or older"
+    Save your recovery phrase, quit Passman and copy the whole [data directory](#where-your-data-lives) before you update. 1.0.8 converts the vault when you first open the password list, and older versions cannot open it afterwards. Going back with that copy works only on the same computer, where your login is still stored.
 
-!!! warning "Backups of a 1.0.5 vault need one more file"
-    Vaults written by 1.0.5 open outside the app only with the recovery phrase **and** the matching `<user>.recovery.p12`. The phrase and the vault file alone are not enough. Back up the whole [data directory](#where-your-data-lives). See [Vault files and backups made before 1.0.8](recovery.md#vault-files-and-backups-made-before-108).
+    Vaults last saved by an older version open outside the app only with the recovery phrase **and** the matching `<user>.recovery.p12`. The phrase and the vault file alone are not enough. See [Vault files and backups made before 1.0.8](recovery.md#vault-files-and-backups-made-before-108).
 
 | Platform | File | Size |
 | --- | --- | --- |
-| macOS | [PassMan-1.0.5.dmg](https://pub-91e36a392a674d6796d6674016be2cf5.r2.dev/PassMan-1.0.5.dmg) | 144 MB |
-| Windows | [PassMan-1.0.5.msi](https://pub-91e36a392a674d6796d6674016be2cf5.r2.dev/PassMan-1.0.5.msi) | 133 MB |
-| Linux, Debian/Ubuntu on ARM64 | [passman_1.0.5_arm64.deb](https://pub-91e36a392a674d6796d6674016be2cf5.r2.dev/passman_1.0.5_arm64.deb) | 118 MB |
+| macOS | [PassMan-1.0.8.dmg](https://pub-91e36a392a674d6796d6674016be2cf5.r2.dev/PassMan-1.0.8.dmg) | 143 MB |
+| Windows | [PassMan-1.0.8.msi](https://pub-91e36a392a674d6796d6674016be2cf5.r2.dev/PassMan-1.0.8.msi) | 137 MB |
+| Linux, Debian/Ubuntu on ARM64 | [passman_1.0.8_arm64.deb](https://pub-91e36a392a674d6796d6674016be2cf5.r2.dev/passman_1.0.8_arm64.deb) | 126 MB |
 
 The desktop installers bundle their own Java runtime. Passman also requires a working OS credential store. On Linux, make sure your session has a keyring service available through libsecret. Android requires Android 12 or newer. The published Linux package is an ARM64 `.deb`. To build for another architecture, build from source on that architecture or use the Linux packaging helper with the corresponding build platform.
 
@@ -23,26 +23,26 @@ Compare the SHA-256 of the file you downloaded with the value here. They must ma
 
 | File | SHA-256 |
 | --- | --- |
-| `PassMan-1.0.5.dmg` | `5fe03784df306555c412889b5fde1520d192d91d01e147912c4f317742aa1bf4` |
-| `PassMan-1.0.5.msi` | `53f68eee68294e5bfdc1c82cb6829e09ffb806f9961b5ec5815378ebf00c0c90` |
-| `passman_1.0.5_arm64.deb` | `2783258a01a2bb06bd5b7da46808a7bf32918bc795a3c4f307c9c51207007ba5` |
+| `PassMan-1.0.8.dmg` | `c1f298c6de93704250ba8b07f080dd3594271769ef11d5a1722c823c010e81b6` |
+| `PassMan-1.0.8.msi` | `804c26447215f2ce876a45b1eb8c68918a25d8ec1e6f60db1060f9dfdcdb7368` |
+| `passman_1.0.8_arm64.deb` | `d460af0f7303e7aa958753a062932057ae63e1351e61f862167e21bc04de5749` |
 
 === "macOS"
 
     ```bash
-    shasum -a 256 ~/Downloads/PassMan-1.0.5.dmg
+    shasum -a 256 ~/Downloads/PassMan-1.0.8.dmg
     ```
 
 === "Windows"
 
     ```powershell
-    certutil -hashfile PassMan-1.0.5.msi SHA256
+    certutil -hashfile PassMan-1.0.8.msi SHA256
     ```
 
 === "Linux"
 
     ```bash
-    sha256sum passman_1.0.5_arm64.deb
+    sha256sum passman_1.0.8_arm64.deb
     ```
 
 ## Build from source
