@@ -2,7 +2,7 @@
 
 ## Downloads
 
-Download Passman 1.0.8 for desktop below. For Android, follow the build-from-source instructions on this page.
+Download Passman 1.0.8 for your platform below, or [build it from source](#build-from-source).
 
 !!! warning "Updating from 1.0.5 or older"
     Save your recovery phrase, quit Passman and copy the whole [data directory](#where-your-data-lives) before you update. 1.0.8 converts the vault when you first open the password list, and older versions cannot open it afterwards. Going back with that copy works only on the same computer, where your login is still stored.
@@ -14,8 +14,17 @@ Download Passman 1.0.8 for desktop below. For Android, follow the build-from-sou
 | macOS | [PassMan-1.0.8.dmg](https://pub-91e36a392a674d6796d6674016be2cf5.r2.dev/PassMan-1.0.8.dmg) | 143 MB |
 | Windows | [PassMan-1.0.8.msi](https://pub-91e36a392a674d6796d6674016be2cf5.r2.dev/PassMan-1.0.8.msi) | 137 MB |
 | Linux, Debian/Ubuntu on ARM64 | [passman_1.0.8_arm64.deb](https://pub-91e36a392a674d6796d6674016be2cf5.r2.dev/passman_1.0.8_arm64.deb) | 126 MB |
+| Android 12 or newer | [passman-1.0.8.apk](https://github.com/fluxxion82/passman/releases/download/v1.0.8/passman-1.0.8.apk) | 11 MB |
 
-The desktop installers bundle their own Java runtime. Passman also requires a working OS credential store. On Linux, make sure your session has a keyring service available through libsecret. Android requires Android 12 or newer. The published Linux package is an ARM64 `.deb`. To build for another architecture, build from source on that architecture or use the Linux packaging helper with the corresponding build platform.
+The desktop installers bundle their own Java runtime. Passman also requires a working OS credential store. On Linux, make sure your session has a keyring service available through libsecret. The published Linux package is an ARM64 `.deb`. To build for another architecture, build from source on that architecture or use the Linux packaging helper with the corresponding build platform.
+
+### Install on Android
+
+Passman is not publicly available on Google Play. The signed APK comes from the [GitHub release](https://github.com/fluxxion82/passman/releases/tag/v1.0.8). Open the downloaded file, and allow your browser or file manager to install apps when Android asks.
+
+The app does not update itself. To update, install the newer APK over the old one. Your data stays.
+
+Android accepts an update only if it is signed with the same key. A copy from a Google Play test, or one you built yourself, can have a different key, and Android then refuses the APK. Uninstalling that copy deletes its vault, so [sync](sync.md) everything you want to keep to another device first.
 
 ### Verify the download
 
@@ -26,6 +35,7 @@ Compare the SHA-256 of the file you downloaded with the value here. They must ma
 | `PassMan-1.0.8.dmg` | `c1f298c6de93704250ba8b07f080dd3594271769ef11d5a1722c823c010e81b6` |
 | `PassMan-1.0.8.msi` | `804c26447215f2ce876a45b1eb8c68918a25d8ec1e6f60db1060f9dfdcdb7368` |
 | `passman_1.0.8_arm64.deb` | `d460af0f7303e7aa958753a062932057ae63e1351e61f862167e21bc04de5749` |
+| `passman-1.0.8.apk` | `d1b200d563d9f5e738cfc428534702d640c9565940b43c125793c74856074feb` |
 
 === "macOS"
 
@@ -44,6 +54,8 @@ Compare the SHA-256 of the file you downloaded with the value here. They must ma
     ```bash
     sha256sum passman_1.0.8_arm64.deb
     ```
+
+The APK is signed with the certificate whose SHA-256 is `aa48bf3c0d6712649c9826075a04620ee63c5a5b72d5d4b28a59bba15e2911e1`. With the Android SDK build tools you can check that with `apksigner verify --print-certs passman-1.0.8.apk`.
 
 ## Build from source
 
